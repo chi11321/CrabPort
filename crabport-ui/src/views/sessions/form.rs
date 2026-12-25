@@ -658,7 +658,11 @@ fn render_dialog(
             .flex_col()
             .gap_4()
             // Title
-            .child(form_title(t!("connection_form.title").to_string()))
+            .child(form_title(if editing {
+                t!("connection_form.title_edit").to_string()
+            } else {
+                t!("connection_form.title").to_string()
+            }))
             // Name
             .child(div().child(text_field(
                 "name",

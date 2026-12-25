@@ -34,6 +34,7 @@ serial_desc = "Serial port connection"
 
 [connection_form]
 title = "New Connection"
+title_edit = "Edit Connection"
 name = "Name"
 host = "Host"
 port = "Port"

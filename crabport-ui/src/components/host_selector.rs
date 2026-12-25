@@ -15,7 +15,9 @@ use rust_i18n::t;
 use std::rc::Rc;
 
 use crate::color::*;
-use crate::motion::{EASE_LINEAR, RADIUS_LG, RADIUS_SM, duration_base, duration_fast};
+use crate::motion::{
+    EASE_LINEAR, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, duration_base, duration_fast,
+};
 use crate::views::sessions::ConnectionHost;
 use crate::views::sessions::ConnectionKind;
 
@@ -205,6 +207,7 @@ fn render_dialog(
 
     div()
         .id(dialog_id.clone())
+        .relative()
         .w(px(520.0))
         .max_h(px(420.0))
         .bg(rgb(command_bg()))
@@ -216,6 +219,7 @@ fn render_dialog(
         .flex_col()
         .overflow_hidden()
         .opacity(0.0)
+        .top(px(-8.0))
         .when(is_open, |el| {
             el.on_click(|_, _, cx| {
                 cx.stop_propagation();
@@ -225,9 +229,9 @@ fn render_dialog(
         .transition_when_else(
             is_open,
             duration_base(),
-            EASE_LINEAR,
-            |el| el.opacity(1.0),
-            |el| el.opacity(0.0),
+            SPRING_POPOVER,
+            |el| el.opacity(1.0).translate_y(px(0.0)),
+            |el| el.opacity(0.0).translate_y(px(-8.0)),
         )
         // --- Search bar ---
         .child(

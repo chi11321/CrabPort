@@ -13,7 +13,9 @@ use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
 use crate::components::dialog::AlertController;
-use crate::components::list_row::{favorite_star, interactive_card, mono_font};
+use crate::components::list_row::{
+    card_action_button, favorite_star, interactive_card, mono_font,
+};
 use crate::motion::{RADIUS_MD, RADIUS_SM};
 use crate::views::collection::{GroupedListView, render_grouped_list};
 use crate::views::group_rename::{GroupRenameState, GroupRenameView};
@@ -368,9 +370,12 @@ fn host_row(
         ConnectionKind::Serial => ("icons/cpu.svg", "Serial", kind_serial_color()),
     };
 
+    let on_edit_rc = Rc::new(on_edit);
+
     let star = favorite_star(
         "host",
         host_id,
+        is_favorite_copy,
         host_favorite,
         is_highlighted || host_favorite,
         {
@@ -384,41 +389,45 @@ fn host_row(
     )
     .into_any_element();
 
-    let sftp_quick_btn: Option<AnyElement> =
-        (host_kind == ConnectionKind::SSH && is_highlighted).then(|| {
-            let on_sftp = on_sftp_connect.clone();
-            div()
-                .id(ElementId::Name(
-                    format!(
-                        "host-sftp-{}{}",
-                        host_id,
-                        if is_favorite_copy { "-fav" } else { "" }
-                    )
-                    .into(),
-                ))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_6()
-                .rounded(RADIUS_SM)
-                .hover(|s| s.bg(rgb(btn_bg_hover())))
-                .child(
-                    svg()
-                        .path("icons/folder.svg")
-                        .size_3p5()
-                        .text_color(rgb(text_muted())),
+    let edit_quick_btn = card_action_button(
+        ElementId::Name(
+            format!(
+                "host-edit-{}{}",
+                host_id,
+                if is_favorite_copy { "-fav" } else { "" }
+            )
+            .into(),
+        ),
+        "icons/square-pen.svg",
+        is_highlighted,
+        {
+            let on_edit = on_edit_rc.clone();
+            move |w, cx| on_edit(w, cx)
+        },
+    )
+    .into_any_element();
+
+    let sftp_quick_btn: Option<AnyElement> = (host_kind == ConnectionKind::SSH).then(|| {
+        let on_sftp = on_sftp_connect.clone();
+        card_action_button(
+            ElementId::Name(
+                format!(
+                    "host-sftp-{}{}",
+                    host_id,
+                    if is_favorite_copy { "-fav" } else { "" }
                 )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_, w, cx| {
-                    cx.stop_propagation();
-                    if let Some(ref cb) = on_sftp {
-                        cb(host_id, w, cx);
-                    }
-                })
-                .into_any_element()
-        });
+                .into(),
+            ),
+            "icons/folder.svg",
+            is_highlighted,
+            move |w, cx| {
+                if let Some(ref cb) = on_sftp {
+                    cb(host_id, w, cx);
+                }
+            },
+        )
+        .into_any_element()
+    });
 
     let address_text = match host.kind {
         ConnectionKind::Serial => host.host.clone(),
@@ -442,9 +451,9 @@ fn host_row(
                 .flex_shrink_0()
                 .size_8()
                 .rounded(RADIUS_MD)
-                .bg(rgba((kind_color << 8) | 0x1A))
+                .bg(rgba((kind_color << 8) | 0x16))
                 .border_1()
-                .border_color(rgba((kind_color << 8) | 0x38))
+                .border_color(rgba((kind_color << 8) | 0x30))
                 .child(svg().path(kind_icon).size_4().text_color(rgb(kind_color))),
         )
         .child(
@@ -477,9 +486,10 @@ fn host_row(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap_0p5()
                 .flex_shrink_0()
                 .children(sftp_quick_btn)
+                .child(edit_quick_btn)
                 .child(star),
         )
         .into_any_element();
@@ -506,6 +516,7 @@ fn host_row(
         row_id,
         px(280.0),
         is_highlighted,
+        kind_color,
         entity.clone(),
         (host_id, is_favorite_copy),
         |view| &mut view.hovered_host_id,
@@ -520,7 +531,7 @@ fn host_row(
             // only), Favorite, Edit, Delete. Also record which row
             // triggered the menu so it stays highlighted while it's open.
             .on_mouse_down(MouseButton::Right, {
-                let on_edit = Rc::new(on_edit);
+                let on_edit = on_edit_rc;
                 let on_clone = Rc::new(on_clone);
                 let on_remove = Rc::new(on_remove);
                 move |event, _w, cx| {

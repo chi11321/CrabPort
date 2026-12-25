@@ -33,7 +33,9 @@ use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
 use crate::components::dialog::AlertController;
-use crate::components::list_row::{favorite_star, interactive_card, mono_font};
+use crate::components::list_row::{
+    card_action_button, favorite_star, interactive_card, mono_font,
+};
 use crate::motion::{RADIUS_MD, RADIUS_SM};
 use crate::views::collection::{GroupedListView, render_grouped_list};
 use crate::views::group_rename::{GroupRenameState, GroupRenameView};
@@ -283,6 +285,7 @@ fn snippet_row(
     let star = favorite_star(
         "snippet",
         snippet_id,
+        is_favorite_copy,
         is_favorite,
         is_highlighted || is_favorite,
         {
@@ -291,6 +294,28 @@ fn snippet_row(
                 app.update(cx, |app, cx| {
                     app.toggle_snippet_favorite(snippet_id, cx);
                 });
+            }
+        },
+    )
+    .into_any_element();
+
+    let edit_quick_btn = card_action_button(
+        ElementId::Name(
+            format!(
+                "snippet-edit-{}{}",
+                snippet_id,
+                if is_favorite_copy { "-fav" } else { "" }
+            )
+            .into(),
+        ),
+        "icons/square-pen.svg",
+        is_highlighted,
+        {
+            let on_edit = on_edit.clone();
+            move |w, cx| {
+                if let Some(ref cb) = on_edit {
+                    cb(snippet_id, w, cx);
+                }
             }
         },
     )
@@ -311,9 +336,9 @@ fn snippet_row(
                 .flex_shrink_0()
                 .size_7()
                 .rounded(RADIUS_MD)
-                .bg(rgba((badge_color << 8) | 0x1A))
+                .bg(rgba((badge_color << 8) | 0x16))
                 .border_1()
-                .border_color(rgba((badge_color << 8) | 0x38))
+                .border_color(rgba((badge_color << 8) | 0x30))
                 .child(
                     svg()
                         .path("icons/braces.svg")
@@ -337,7 +362,16 @@ fn snippet_row(
                     snippet.name.clone()
                 }),
         )
-        .child(star)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .flex_shrink_0()
+                .child(edit_quick_btn)
+                .child(star),
+        )
         .into_any_element();
 
     let command_row = div()
@@ -361,6 +395,7 @@ fn snippet_row(
         row_id,
         px(280.0),
         is_highlighted,
+        badge_color,
         entity.clone(),
         (snippet_id, is_favorite_copy),
         |view| &mut view.hovered_snippet_id,

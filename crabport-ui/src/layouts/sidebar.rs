@@ -62,6 +62,7 @@ pub fn render_sidebar(
                         // fully transparent on macOS so the sidebar 毛玻璃 reads
                         // through the button; hover / selected keep their colors.
                         .bg(tab_btn_bg_color())
+                        .bg_selected(surface_active())
                         .selected(is_selected)
                         .icon(item.icon())
                         .child(content_follow(

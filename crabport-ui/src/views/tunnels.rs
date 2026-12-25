@@ -34,7 +34,9 @@ use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
 use crate::components::dialog::AlertController;
-use crate::components::list_row::{favorite_star, interactive_card, mono_font};
+use crate::components::list_row::{
+    card_action_button, favorite_star, interactive_card, mono_font,
+};
 use crate::motion::{RADIUS_MD, RADIUS_SM};
 use crate::views::collection::{GroupedListView, render_grouped_list};
 use crate::views::group_rename::{GroupRenameState, GroupRenameView};
@@ -400,6 +402,12 @@ fn tunnel_row(
         .into(),
     );
 
+    let card_glow_accent = if tunnel_running {
+        status_running_color()
+    } else {
+        kind_color
+    };
+
     let header_row = div()
         .flex()
         .flex_row()
@@ -415,9 +423,9 @@ fn tunnel_row(
                 .flex_shrink_0()
                 .size_7()
                 .rounded(RADIUS_MD)
-                .bg(rgba((kind_color << 8) | 0x1A))
+                .bg(rgba((kind_color << 8) | 0x16))
                 .border_1()
-                .border_color(rgba((kind_color << 8) | 0x38))
+                .border_color(rgba((kind_color << 8) | 0x30))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(kind_color))
@@ -481,20 +489,45 @@ fn tunnel_row(
                         .child(status_text),
                 ),
         )
-        .child(favorite_star(
-            "tunnel",
-            tunnel_id,
-            tunnel_favorite,
-            is_highlighted || tunnel_favorite,
-            {
-                let app = app.clone();
-                move |cx| {
-                    app.update(cx, |app, cx| {
-                        app.toggle_tunnel_favorite(tunnel_id, cx);
-                    });
-                }
-            },
-        ))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .flex_shrink_0()
+                .child(card_action_button(
+                    ElementId::Name(
+                        format!(
+                            "tunnel-edit-{}{}",
+                            tunnel_id,
+                            if is_favorite_copy { "-fav" } else { "" }
+                        )
+                        .into(),
+                    ),
+                    "icons/square-pen.svg",
+                    is_highlighted,
+                    {
+                        let on_edit = on_edit_rc.clone();
+                        move |w, cx| on_edit(w, cx)
+                    },
+                ))
+                .child(favorite_star(
+                    "tunnel",
+                    tunnel_id,
+                    is_favorite_copy,
+                    tunnel_favorite,
+                    is_highlighted || tunnel_favorite,
+                    {
+                        let app = app.clone();
+                        move |cx| {
+                            app.update(cx, |app, cx| {
+                                app.toggle_tunnel_favorite(tunnel_id, cx);
+                            });
+                        }
+                    },
+                )),
+        )
         .into_any_element();
 
     // --- Middle row: recessed monospace route strip ---
@@ -543,6 +576,7 @@ fn tunnel_row(
         row_id,
         px(320.0),
         is_highlighted,
+        card_glow_accent,
         entity.clone(),
         (tunnel_id, is_favorite_copy),
         |view| &mut view.hovered_tunnel_id,

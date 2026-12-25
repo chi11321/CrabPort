@@ -189,19 +189,29 @@ fn default_shell() -> Option<(String, Vec<String>)> {
 }
 
 /// Return `Some(())` if `program` resolves on `PATH` (or is an absolute
-/// path that exists), `None` otherwise. On Windows we also try the
-/// PATHEXT extensions (`.EXE`, `.CMD`, …) when looking up a bare name.
+/// path that exists), `None` otherwise. On Windows we try the `PATHEXT`
+/// extensions (`.EXE`, `.CMD`, …) only when `program` has no extension of
+/// its own — appending `PATHEXT` to `"pwsh.exe"` would check non-existent
+/// names like `pwsh.exe.EXE` across every `PATH` directory.
 #[cfg(windows)]
 fn which_executable(program: &str) -> Option<()> {
     // Absolute / relative path with a separator → check the file directly.
     if program.contains('\\') || program.contains('/') {
         return std::path::Path::new(program).is_file().then_some(());
     }
-    // Bare program name → PATHEXT-aware PATH walk.
     let path = std::env::var("PATH").ok()?;
+    let has_ext = std::path::Path::new(program).extension().is_some();
+    if has_ext {
+        for dir in path.split(';').filter(|d| !d.is_empty()) {
+            if std::path::Path::new(dir).join(program).is_file() {
+                return Some(());
+            }
+        }
+        return None;
+    }
     let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE".to_string());
-    for ext in pathext.split(';') {
-        for dir in path.split(';') {
+    for dir in path.split(';').filter(|d| !d.is_empty()) {
+        for ext in pathext.split(';').filter(|e| !e.is_empty()) {
             let candidate = std::path::Path::new(dir).join(format!("{}{}", program, ext));
             if candidate.is_file() {
                 return Some(());
@@ -233,44 +243,102 @@ fn which_executable(program: &str) -> Option<()> {
 // exec, and split panes on an SSH tab already share the parent's monitor
 // state (see `SshBackend::new_channel_backend`).
 struct LocalMetricsCache {
-    /// Cached snapshot. Replaced atomically (via the lock) every refresh tick.
-    snapshot: RwLock<RemoteMetrics>,
-    /// Monotonic millis of the last refresh. Accessed via a mutex alongside
-    /// the refresh itself so only one thread refreshes at a time.
-    last_refresh_ms: AtomicU64,
-    /// Guard so only one thread performs the refresh; other threads just
-    /// read the existing snapshot. Implemented as a Mutex<bool> flag —
-    /// `try_lock` succeeds when no refresh is in progress.
-    refreshing: Mutex<bool>,
-    // sysinfo state is kept inside the cache so it retains its internal
-    // counters between refreshes (sysinfo computes CPU usage as a diff,
-    // so the first refresh after a fresh `System::new()` always returns 0).
-    sys: RwLock<sysinfo::System>,
-    networks: RwLock<sysinfo::Networks>,
-    disks: RwLock<sysinfo::Disks>,
-    /// Previous cumulative network bytes (for computing per-second rate).
-    prev_net_sent: AtomicU64,
-    prev_net_recv: AtomicU64,
+    /// Cached snapshot. Replaced atomically (via the lock) by the background
+    /// collector thread — callers on the UI thread never block on `sysinfo`.
+    snapshot: Arc<RwLock<RemoteMetrics>>,
+    /// Monotonic epoch millis of the last completed refresh.
+    last_refresh_ms: Arc<AtomicU64>,
+    /// Bounded 1-slot wakeup channel for the single background collector
+    /// thread. `try_send(())` coalesces bursts and never blocks the UI thread.
+    wake_tx: std::sync::mpsc::SyncSender<()>,
 }
 
 impl LocalMetricsCache {
     fn new() -> Self {
+        let snapshot = Arc::new(RwLock::new(RemoteMetrics::default()));
+        let last_refresh_ms = Arc::new(AtomicU64::new(0));
+        let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let snap_bg = Arc::clone(&snapshot);
+        let last_bg = Arc::clone(&last_refresh_ms);
+        let _ = std::thread::Builder::new()
+            .name("crabport-local-metrics".to_string())
+            .spawn(move || {
+                // Construct `sysinfo` collectors lazily on this background
+                // thread on the first wakeup. On Windows, enumerating network
+                // adapters, logical disks, and initial CPU performance
+                // counters can take 200–500 ms and MUST NOT run on the UI
+                // thread.
+                let mut sys: Option<sysinfo::System> = None;
+                let mut networks: Option<sysinfo::Networks> = None;
+                let mut disks: Option<sysinfo::Disks> = None;
+                let mut prev_net_sent: u64 = 0;
+                let mut prev_net_recv: u64 = 0;
+
+                while wake_rx.recv().is_ok() {
+                    let now = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    if now.saturating_sub(last_bg.load(AtomicOrdering::Relaxed)) < 1000 {
+                        continue;
+                    }
+
+                    let sys = sys.get_or_insert_with(sysinfo::System::new);
+                    let networks =
+                        networks.get_or_insert_with(sysinfo::Networks::new_with_refreshed_list);
+                    let disks = disks.get_or_insert_with(sysinfo::Disks::new_with_refreshed_list);
+
+                    sys.refresh_memory();
+                    sys.refresh_cpu_usage();
+                    networks.refresh(true);
+                    disks.refresh(true);
+
+                    let memory = MemoryStats {
+                        total: sys.total_memory(),
+                        used: sys.used_memory(),
+                    };
+                    let cpu = CpuStats {
+                        usage_pct: sys.global_cpu_usage(),
+                    };
+
+                    let mut bytes_sent: u64 = 0;
+                    let mut bytes_recv: u64 = 0;
+                    for (_name, network) in networks.iter() {
+                        bytes_sent += network.transmitted();
+                        bytes_recv += network.received();
+                    }
+                    let delta_sent = bytes_sent.saturating_sub(prev_net_sent);
+                    let delta_recv = bytes_recv.saturating_sub(prev_net_recv);
+                    prev_net_sent = bytes_sent;
+                    prev_net_recv = bytes_recv;
+                    let network = NetworkStats {
+                        bytes_sent: delta_sent,
+                        bytes_recv: delta_recv,
+                    };
+
+                    let disk = pick_primary_disk(disks.list());
+
+                    *snap_bg.write() = RemoteMetrics {
+                        latency_ms: None,
+                        memory: Some(memory),
+                        network: Some(network),
+                        cpu: Some(cpu),
+                        disk,
+                    };
+                    last_bg.store(now, AtomicOrdering::Relaxed);
+                }
+            });
+
         Self {
-            snapshot: RwLock::new(RemoteMetrics::default()),
-            last_refresh_ms: AtomicU64::new(0),
-            refreshing: Mutex::new(false),
-            sys: RwLock::new(sysinfo::System::new()),
-            networks: RwLock::new(sysinfo::Networks::new_with_refreshed_list()),
-            disks: RwLock::new(sysinfo::Disks::new_with_refreshed_list()),
-            prev_net_sent: AtomicU64::new(0),
-            prev_net_recv: AtomicU64::new(0),
+            snapshot,
+            last_refresh_ms,
+            wake_tx,
         }
     }
 
-    /// Return the current metrics snapshot, refreshing it first if it's
-    /// older than 1 second. Only one thread performs the refresh; others
-    /// fall through to read the existing snapshot. This keeps the toolbar
-    /// responsive even when N panes all call `metrics()` in the same frame.
+    /// Return the latest cached metrics snapshot without blocking, nudging
+    /// the background collector thread if the snapshot is older than 1 second.
     fn metrics(&self) -> RemoteMetrics {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -278,73 +346,9 @@ impl LocalMetricsCache {
             .as_millis() as u64;
         let last = self.last_refresh_ms.load(AtomicOrdering::Relaxed);
         if now.saturating_sub(last) >= 1000 {
-            // Try to claim the refresh slot. If another thread is already
-            // refreshing, skip — we'll just read the slightly-stale snapshot.
-            if let Some(mut guard) = self.refreshing.try_lock() {
-                if !*guard {
-                    *guard = true;
-                    drop(guard);
-                    self.refresh(now);
-                    *self.refreshing.lock() = false;
-                }
-            }
+            let _ = self.wake_tx.try_send(());
         }
         self.snapshot.read().clone()
-    }
-
-    fn refresh(&self, now: u64) {
-        {
-            let mut sys = self.sys.write();
-            sys.refresh_memory();
-            sys.refresh_cpu_usage();
-        }
-        {
-            let mut networks = self.networks.write();
-            networks.refresh(true);
-        }
-        {
-            let mut disks = self.disks.write();
-            disks.refresh(true);
-        }
-
-        let sys = self.sys.read();
-        let memory = MemoryStats {
-            total: sys.total_memory(),
-            used: sys.used_memory(),
-        };
-        let cpu = CpuStats {
-            usage_pct: sys.global_cpu_usage(),
-        };
-        drop(sys);
-
-        let networks = self.networks.read();
-        let mut bytes_sent: u64 = 0;
-        let mut bytes_recv: u64 = 0;
-        for (_name, network) in networks.iter() {
-            bytes_sent += network.transmitted();
-            bytes_recv += network.received();
-        }
-        let prev_sent = self.prev_net_sent.swap(bytes_sent, AtomicOrdering::Relaxed);
-        let prev_recv = self.prev_net_recv.swap(bytes_recv, AtomicOrdering::Relaxed);
-        let network = NetworkStats {
-            bytes_sent: bytes_sent.saturating_sub(prev_sent),
-            bytes_recv: bytes_recv.saturating_sub(prev_recv),
-        };
-
-        let disk = {
-            let disks_guard = self.disks.read();
-            pick_primary_disk(disks_guard.list())
-        };
-
-        let mut cached = self.snapshot.write();
-        *cached = RemoteMetrics {
-            latency_ms: None,
-            memory: Some(memory),
-            network: Some(network),
-            cpu: Some(cpu),
-            disk,
-        };
-        self.last_refresh_ms.store(now, AtomicOrdering::Relaxed);
     }
 }
 

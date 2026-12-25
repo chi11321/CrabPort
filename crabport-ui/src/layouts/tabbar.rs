@@ -10,6 +10,74 @@ use crate::components::button::Button;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::motion::{EASE_LINEAR, duration_base};
 
+/// Render one tab chip with clear, restrained active-vs-inactive contrast:
+/// - Active: elevated `surface_active()` fill, bright `text_primary()` label &
+///   icon, and a crisp hairline border.
+/// - Inactive: sits flush on `bg_tab_bar()` with muted text/icon so the active
+///   tab stands out cleanly without loud accents.
+fn render_tab_chip(
+    tab: &Tab,
+    is_active: bool,
+    handle: &Entity<CrabportApp>,
+    on_close: &Rc<dyn Fn(u64, &mut Window, &mut App) + 'static>,
+) -> impl IntoElement {
+    let is_home_tab = tab.kind == TabKind::Home;
+    let h2 = handle.clone();
+    let tab_id = tab.id;
+    let wrapper_id = ElementId::Name(format!("tab-wrapper-{}", tab.id).into());
+    let tab_icon = match tab.kind {
+        TabKind::Home => "icons/house.svg",
+        TabKind::Sftp => "icons/folder.svg",
+        TabKind::Terminal => "icons/square-terminal.svg",
+    };
+    let tab_width = match tab.kind {
+        TabKind::Home => px(98.0),
+        TabKind::Sftp => px(100.0),
+        TabKind::Terminal => px(168.0),
+    };
+
+    let mut btn = Button::new(ElementId::Name(format!("tab-{}", tab.id).into()))
+        .tab()
+        .selected(is_active)
+        .icon(tab_icon)
+        .bg_selected(surface_active())
+        .child(tab.title.clone())
+        .h_8()
+        .w_full()
+        .when_else(
+            is_active,
+            |b| {
+                b.border_1()
+                    .border_color(input_border_hover())
+                    .font_weight(FontWeight::MEDIUM)
+            },
+            |b| b.border_0(),
+        )
+        .px_2p5()
+        .text_xs()
+        .on_click(move |_e, _w, cx| {
+            h2.update(cx, |app, _| {
+                app.activate_tab(tab_id);
+            });
+        });
+
+    if !is_home_tab && tab.kind != TabKind::Sftp {
+        let on_close = on_close.clone();
+        btn = btn.on_close(move |w, cx| {
+            on_close(tab_id, w, cx);
+        });
+    }
+
+    div()
+        .id(wrapper_id)
+        .relative()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .w(tab_width)
+        .child(btn)
+}
+
 pub fn render_tab_bar(
     handle: &Entity<CrabportApp>,
     tabs: &[Tab],
@@ -93,28 +161,28 @@ pub fn render_tab_bar(
         // axis is scrollable, so the user gets horizontal scrolling without
         // holding Shift. `overflow_y_hidden` clips any vertical overflow
         // (e.g. tab close-button hit areas) without enabling y-axis scroll.
-        .child(
+        // --- Tabs strip: pinned Home on the far left + scrollable tabs ------
+        // Outer strip animates left inset on macOS to clear traffic lights and
+        // is inset on the right by `right_reserve` to clear `+` and window
+        // controls. Inside it, the Home tab is pinned flush-left outside the
+        // horizontal scroll viewport so it stays reachable no matter how many
+        // terminal tabs are open.
+        .child({
+            let home_tab = tabs.iter().find(|t| t.kind == TabKind::Home);
+            let scroll_tabs: Vec<&Tab> = tabs.iter().filter(|t| t.kind != TabKind::Home).collect();
+
             div()
-                .id("tabbar-scroll")
+                .id("tabbar-strip")
                 .absolute()
                 .top_0()
                 .bottom_0()
                 .right(right_reserve)
                 .flex()
+                .flex_row()
                 .items_center()
                 .gap_1()
                 .py_1()
                 .pl_1()
-                .pr_2()
-                .overflow_x_scroll()
-                .overflow_y_hidden()
-                // Animate the left inset (not padding) between a narrow
-                // (home view) and wide (terminal view) value so tabs clear the
-                // macOS traffic lights. Using `left` (inset) rather than `pl`
-                // (padding) keeps the reserved space *outside* the scroll
-                // viewport, so scrolling the tabs to the right never reveals
-                // content bleeding through the left gutter. On non-macOS
-                // both values are 0, so no left inset is reserved.
                 .with_transition("tabbar-scroll")
                 .transition_when_else(
                     is_home,
@@ -123,89 +191,70 @@ pub fn render_tab_bar(
                     move |el| el.left(pad_narrow),
                     move |el| el.left(pad_wide),
                 )
-                .children(tabs.iter().map(|tab| {
+                // Always-left pinned Home tab + subtle vertical separator.
+                .when_some(home_tab, |el, tab| {
                     let is_active = tab.id == active_tab_id;
-                    let is_home_tab = tab.kind == TabKind::Home;
-                    let h2 = handle.clone();
-                    let tab_id = tab.id;
-                    let wrapper_id = ElementId::Name(format!("tab-wrapper-{}", tab.id).into());
-                    let on_close = on_close.clone();
-                    let tab_icon = match tab.kind {
-                        TabKind::Home => "icons/monitor-cloud.svg",
-                        TabKind::Sftp => "icons/folder.svg",
-                        TabKind::Terminal => "icons/square-terminal.svg",
-                    };
-                    // Ghostty-style stable tab widths: no resizing jump when
-                    // switching between tabs.
-                    let tab_width = match tab.kind {
-                        TabKind::Home | TabKind::Sftp => px(104.0),
-                        TabKind::Terminal => px(164.0),
-                    };
+                    el.child(render_tab_chip(tab, is_active, handle, &on_close))
+                        .child(
+                            div()
+                                .w_px()
+                                .h(px(16.0))
+                                .mx_0p5()
+                                .flex_shrink_0()
+                                .bg(rgb(border())),
+                        )
+                })
+                // Horizontally scrollable non-Home tabs + trailing drag strip.
+                .child(
                     div()
-                        .id(wrapper_id)
-                        .relative()
+                        .id("tabbar-scroll")
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
                         .flex()
                         .items_center()
-                        .flex_shrink_0()
-                        .w(tab_width)
-                        .child({
-                            let mut btn =
-                                Button::new(ElementId::Name(format!("tab-{}", tab.id).into()))
-                                    .tab()
-                                    .selected(is_active)
-                                    .icon(tab_icon)
-                                    .bg_selected(bg_base())
-                                    .child(tab.title.clone())
-                                    .h_8()
-                                    .w_full()
-                                    .when_else(
-                                        is_active,
-                                        |b| b.border_1().border_color(border()),
-                                        |b| b.border_0(),
+                        .gap_1()
+                        .pr_2()
+                        .overflow_x_scroll()
+                        .overflow_y_hidden()
+                        .children(scroll_tabs.into_iter().map(|tab| {
+                            let is_active = tab.id == active_tab_id;
+                            render_tab_chip(tab, is_active, handle, &on_close)
+                        }))
+                        // Empty trailing drag strip inside the tab bar so the user
+                        // can drag / double-click-maximize from the blank space after
+                        // the tabs without sitting behind the tab chips themselves.
+                        .when(cfg!(not(target_os = "macos")), |el| {
+                            el.child(
+                                div()
+                                    .id("tabbar-drag-spacer")
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .window_control_area(WindowControlArea::Drag)
+                                    .occlude()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_: &MouseDownEvent, window, _cx| {
+                                            crate::components::window_controls::start_window_move(
+                                                window,
+                                            );
+                                        },
                                     )
-                                    .px_2p5()
-                                    .text_xs()
-                                    .on_click(move |_e, _w, cx| {
-                                        h2.update(cx, |app, _| {
-                                            app.activate_tab(tab_id);
-                                        });
-                                    });
-                            if !is_home_tab && tab.kind != TabKind::Sftp {
-                                let tab_id = tab.id;
-                                let on_close = on_close.clone();
-                                btn = btn.on_close(move |w, cx| {
-                                    on_close(tab_id, w, cx);
-                                });
-                            }
-                            btn
-                        })
-                }))
-                // Empty trailing drag strip inside the tab bar so the user
-                // can drag / double-click-maximize from the blank space after
-                // the tabs without sitting behind the tab chips themselves.
-                .when(cfg!(not(target_os = "macos")), |el| {
-                    el.child(
-                        div()
-                            .id("tabbar-drag-spacer")
-                            .flex_1()
-                            .h_full()
-                            .min_w_0()
-                            .window_control_area(WindowControlArea::Drag)
-                            .occlude()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_: &MouseDownEvent, window, _cx| {
-                                    crate::components::window_controls::start_window_move(window);
-                                },
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        |event: &MouseUpEvent, window, _| {
+                                            if event.click_count == 2 {
+                                                crate::components::window_controls::toggle_maximize(
+                                                    window,
+                                                );
+                                            }
+                                        },
+                                    ),
                             )
-                            .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, _| {
-                                if event.click_count == 2 {
-                                    crate::components::window_controls::toggle_maximize(window);
-                                }
-                            }),
-                    )
-                }),
-        )
+                        }),
+                )
+        })
         // --- Pinned right layer --------------------------------------------
         // `+` button and (on Windows/Linux) window controls, absolutely
         // positioned at the right edge on a higher paint layer than the
