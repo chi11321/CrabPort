@@ -30,7 +30,7 @@ env:
   RUST_BACKTRACE: 1
   # Pin the toolchain so CI failures don't silently come from a rolling
   # rustup. Bump deliberately when upgrading the project's MSRV.
-  RUST_TOOLCHAIN: 1.91.1
+  RUST_TOOLCHAIN: 1.100.1
 
 jobs:
   # Runs the whole workspace test suite (store/SQLite, proxy loopback

@@ -2,6 +2,7 @@
 name = "CrabPort"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [package.metadata.bundle]
 name = "CrabPort"
@@ -112,3 +113,4 @@ gpui_sum_tree = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0"
 [workspace.package]
 version = "0.1.6"
 edition = "2024"
+rust-version = "1.100"

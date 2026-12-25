@@ -2,6 +2,7 @@
 name = "crabport-tunnel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 crabport-core = { path = "../crabport-core" }

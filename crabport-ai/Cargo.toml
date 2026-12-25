@@ -2,6 +2,7 @@
 name = "crabport-ai"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 async-channel = "2.5"

@@ -33,7 +33,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  RUST_TOOLCHAIN: 1.91.1
+  RUST_TOOLCHAIN: 1.100.1
 
 jobs:
   # Create the GitHub Release (with auto-generated changelog) once,

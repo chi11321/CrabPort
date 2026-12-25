@@ -2,6 +2,7 @@
 name = "crabport-ui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 crabport-agent = { path = "../crabport-agent" }
