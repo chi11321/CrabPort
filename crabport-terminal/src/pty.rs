@@ -444,17 +444,160 @@ fn pick_primary_disk(disks: &[sysinfo::Disk]) -> Option<DiskStats> {
 pub struct PtyBackend {
     command_tx: MpscSender<Command>,
     event_tx: async_broadcast::Sender<BackendEvent>,
-    // `Arc<Mutex<Pty>>` — kept alive for the lifetime of the backend so
-    // the reader/writer/resize worker threads (which hold clones) can
-    // reach the underlying PTY. On Unix this is `alacritty_terminal::tty::Pty`
-    // (wrapping `openpty`+`fork`); on Windows it's the same type wrapping
-    // ConPTY. Both expose `file()`/`child()` (Unix) or `reader()`/`writer()`/`on_resize()`
-    // (Windows) through the traits `tty::EventedReadWrite` / `tty::EventedPty`.
+    // On Unix this is `Arc<Mutex<Pty>>` kept alive for the lifetime of the
+    // backend so the writer/resize task can reach the underlying PTY.
+    #[cfg(unix)]
     _pty: Arc<Mutex<Pty>>,
+    // On Windows we wrap `Pty` in `Option` inside `Arc<Mutex<_>>` so explicit
+    // teardown can take ownership, kill the Job Object / child process, and
+    // drop the ConPTY handle immediately even if the reader thread hasn't
+    // woken from its 5ms sleep yet. Without this, the reader thread held a
+    // strong `Arc<Mutex<Pty>>` waiting forever for `next_child_event()`,
+    // keeping PowerShell and its children alive after a tab closed.
+    #[cfg(windows)]
+    pty: Arc<Mutex<Option<Pty>>>,
+    #[cfg(windows)]
+    job: Arc<Mutex<Option<WindowsProcessJob>>>,
+    #[cfg(windows)]
+    closed: Arc<AtomicBool>,
     /// Inactive receiver that keeps the broadcast channel alive even when
     /// there are no active subscribers. Without holding one receiver the
     /// channel reports `Closed` to new subscribers immediately.
     _event_rx: async_broadcast::InactiveReceiver<BackendEvent>,
+}
+
+#[cfg(windows)]
+struct WindowsProcessJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// Win32 job object handles are kernel objects safe to pass across threads.
+#[cfg(windows)]
+unsafe impl Send for WindowsProcessJob {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsProcessJob {}
+
+#[cfg(windows)]
+impl WindowsProcessJob {
+    /// Create an anonymous Windows Job Object with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assign `child_handle` to it so
+    /// closing the terminal tab (or exiting/crashing CrabPort) atomically
+    /// terminates PowerShell and every descendant process it spawned.
+    fn attach(child_handle: windows_sys::Win32::Foundation::HANDLE) -> Option<Self> {
+        use std::{mem, ptr};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        if child_handle.is_null() {
+            return None;
+        }
+
+        unsafe {
+            let job = CreateJobObjectW(ptr::null(), ptr::null());
+            if job.is_null() {
+                tracing::warn!(
+                    "conpty: CreateJobObjectW failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                return None;
+            }
+
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                tracing::warn!(
+                    "conpty: SetInformationJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                CloseHandle(job);
+                return None;
+            }
+
+            if AssignProcessToJobObject(job, child_handle) == 0 {
+                tracing::warn!(
+                    "conpty: AssignProcessToJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                CloseHandle(job);
+                return None;
+            }
+
+            Some(Self { handle: job })
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_null() {
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsProcessJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn teardown_windows_pty(
+    closed: &Arc<AtomicBool>,
+    pty: &Arc<Mutex<Option<Pty>>>,
+    job: &Arc<Mutex<Option<WindowsProcessJob>>>,
+    event_tx: &async_broadcast::Sender<BackendEvent>,
+) {
+    // Idempotent: safe if invoked from both `close()` and `Drop`.
+    if closed.swap(true, AtomicOrdering::AcqRel) {
+        return;
+    }
+    let _ = event_tx.try_broadcast(BackendEvent::Closed);
+
+    let pty_arc = Arc::clone(pty);
+    let job_arc = Arc::clone(job);
+    // Run process termination and `ClosePseudoConsole` on a dedicated thread
+    // so closing a tab never blocks the UI thread or `smol`'s async pool.
+    let _ = std::thread::Builder::new()
+        .name("crabport-pty-teardown".to_string())
+        .spawn(move || {
+            let pty_owned = pty_arc.lock().take();
+
+            // Terminate the child process tree BEFORE dropping `Conpty` so
+            // `ClosePseudoConsole` returns immediately and no PowerShell or
+            // descendant processes are left behind.
+            if let Some(job_owned) = job_arc.lock().take() {
+                job_owned.terminate();
+                drop(job_owned);
+            } else if let Some(ref pty_ref) = pty_owned {
+                let handle = pty_ref.child_watcher().raw_handle();
+                if !handle.is_null() {
+                    unsafe {
+                        windows_sys::Win32::System::Threading::TerminateProcess(handle, 1);
+                    }
+                }
+            }
+
+            drop(pty_owned);
+        });
 }
 
 // ===========================================================================
@@ -951,7 +1094,11 @@ impl PtyBackend {
         // `conpty.dll` (Windows Terminal's improved ConPTY) and falls
         // back to the inbox Windows API. The returned `Pty` owns the
         // ConPTY handle + child process + reader/writer pipes.
-        let pty: Arc<Mutex<Pty>> = Arc::new(Mutex::new(tty::new(&options, window_size, 0)?));
+        let raw_pty = tty::new(&options, window_size, 0)?;
+        let job = WindowsProcessJob::attach(raw_pty.child_watcher().raw_handle());
+        let pty: Arc<Mutex<Option<Pty>>> = Arc::new(Mutex::new(Some(raw_pty)));
+        let job: Arc<Mutex<Option<WindowsProcessJob>>> = Arc::new(Mutex::new(job));
+        let closed = Arc::new(AtomicBool::new(false));
 
         // Broadcast channel for backend events.
         // (Reuses the caller-provided `event_tx` — see `new_with_event_tx`.)
@@ -966,42 +1113,51 @@ impl PtyBackend {
         // `ChildExitWatcher` via `RegisterWaitForSingleObject`) to detect
         // shell exit, then sleep briefly before retrying.
         //
-        // The 5ms back-off is a pragmatic trade-off: a shorter interval
-        // burns more CPU, a longer one adds latency. The proper fix would
-        // be to use alacritty's `EventLoop` (which polls via IOCP), but
-        // that consumes bytes into its own `Term`, breaking our
-        // `BackendEvent::Data` broadcast model. 200Hz idle polling is
-        // cheap and keeps the latency below human perception.
+        // `closed` + `Option<Pty>` ensure that closing a tab immediately
+        // stops this thread and tears down ConPTY + PowerShell instead of
+        // keeping `Arc<Mutex<Pty>>` alive forever waiting for natural exit.
         {
             let event_tx = event_tx.clone();
             let pty_for_reader = pty.clone();
+            let closed_for_reader = closed.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
-                loop {
+                while !closed_for_reader.load(AtomicOrdering::Acquire) {
                     let n = {
                         let mut guard = pty_for_reader.lock();
+                        let Some(pty_ref) = guard.as_mut() else {
+                            return;
+                        };
                         use alacritty_terminal::tty::EventedReadWrite;
                         use std::io::Read;
-                        match guard.reader().read(&mut buf) {
+                        match pty_ref.reader().read(&mut buf) {
                             Ok(n) => n,
                             Err(e) => {
-                                tracing::error!("conpty reader error: {}", e);
-                                let _ = smol::block_on(
-                                    event_tx.broadcast(BackendEvent::Error(e.to_string())),
-                                );
-                                let _ = smol::block_on(event_tx.broadcast(BackendEvent::Closed));
+                                if !closed_for_reader.load(AtomicOrdering::Acquire) {
+                                    tracing::error!("conpty reader error: {}", e);
+                                    let _ = smol::block_on(
+                                        event_tx.broadcast(BackendEvent::Error(e.to_string())),
+                                    );
+                                    let _ = smol::block_on(event_tx.broadcast(BackendEvent::Closed));
+                                }
                                 return;
                             }
                         }
                     };
                     if n == 0 {
+                        if closed_for_reader.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
                         // No data buffered right now. Check if the child
                         // has exited; if so, broadcast `Closed` and exit.
                         // Otherwise back off briefly.
                         let child_exited = {
                             let mut guard = pty_for_reader.lock();
+                            let Some(pty_ref) = guard.as_mut() else {
+                                return;
+                            };
                             use alacritty_terminal::tty::EventedPty;
-                            guard.next_child_event().is_some()
+                            pty_ref.next_child_event().is_some()
                         };
                         if child_exited {
                             tracing::info!("conpty reader: child exited");
@@ -1023,28 +1179,40 @@ impl PtyBackend {
         // --- Command pump: writes + resizes + close → ConPTY ---
         let (command_tx, command_rx) = unbounded::<Command>();
         let pty_for_writer = pty.clone();
+        let job_for_writer = job.clone();
+        let closed_for_writer = closed.clone();
         let event_tx_for_writer = event_tx.clone();
         smol::spawn(async move {
             while let Ok(cmd) = command_rx.recv().await {
                 match cmd {
                     Command::Write(data) => {
                         let mut guard = pty_for_writer.lock();
-                        use alacritty_terminal::tty::EventedReadWrite;
-                        use std::io::Write;
-                        let _ = guard.writer().write_all(&data);
-                        let _ = guard.writer().flush();
+                        if let Some(pty_ref) = guard.as_mut() {
+                            use alacritty_terminal::tty::EventedReadWrite;
+                            use std::io::Write;
+                            let _ = pty_ref.writer().write_all(&data);
+                            let _ = pty_ref.writer().flush();
+                        }
                     }
                     Command::Resize(cols, rows) => {
-                        use alacritty_terminal::event::OnResize;
-                        pty_for_writer.lock().on_resize(WindowSize {
-                            num_lines: rows,
-                            num_cols: cols,
-                            cell_width: 0,
-                            cell_height: 0,
-                        });
+                        let mut guard = pty_for_writer.lock();
+                        if let Some(pty_ref) = guard.as_mut() {
+                            use alacritty_terminal::event::OnResize;
+                            pty_ref.on_resize(WindowSize {
+                                num_lines: rows,
+                                num_cols: cols,
+                                cell_width: 0,
+                                cell_height: 0,
+                            });
+                        }
                     }
                     Command::Close => {
-                        let _ = event_tx_for_writer.try_broadcast(BackendEvent::Closed);
+                        teardown_windows_pty(
+                            &closed_for_writer,
+                            &pty_for_writer,
+                            &job_for_writer,
+                            &event_tx_for_writer,
+                        );
                         break;
                     }
                 }
@@ -1053,7 +1221,9 @@ impl PtyBackend {
         .detach();
 
         Ok(Self {
-            _pty: pty,
+            pty,
+            job,
+            closed,
             command_tx,
             event_tx,
             _event_rx,
@@ -1202,6 +1372,8 @@ impl CrabPortTerminal for PtyBackend {
     }
 
     fn close(&self) {
+        #[cfg(windows)]
+        teardown_windows_pty(&self.closed, &self.pty, &self.job, &self.event_tx);
         let _ = self.command_tx.try_send(Command::Close);
     }
 
@@ -1272,14 +1444,13 @@ impl CrabPortMonitor for PtyBackend {
 
 impl Drop for PtyBackend {
     fn drop(&mut self) {
-        // Tell the writer task to shut down. `Command::Close` broadcasts
-        // `BackendEvent::Closed` and exits the writer task's loop. On Unix
-        // the reader thread then sees EOF on the cloned file descriptor
-        // (closed when the child exits) and exits on its own. On Windows
-        // the reader thread's `next_child_event()` poll picks up the exit
-        // and the loop terminates. The `Pty` itself is dropped when the
-        // last `Arc<Mutex<Pty>>` reference goes away — the writer task
-        // holds one clone, which is dropped when its loop exits.
+        // Ensure child teardown runs even if `close()` wasn't called
+        // explicitly before dropping the backend. On Windows this is
+        // idempotent via `self.closed.swap(true)` and runs ConPTY + Job Object
+        // teardown off-thread. On Unix `Command::Close` sends `SIGHUP` to the
+        // shell pid and exits the writer task.
+        #[cfg(windows)]
+        teardown_windows_pty(&self.closed, &self.pty, &self.job, &self.event_tx);
         let _ = self.command_tx.try_send(Command::Close);
     }
 }
@@ -1411,6 +1582,10 @@ struct PendingState {
     /// Whether the worker has finished (success or failure). Used by
     /// `status()` to distinguish "still starting" from "started".
     done: AtomicBool,
+    /// Set to `true` as soon as `PendingPtyBackend::close()` (or `Drop`) is
+    /// called so a shell that finishes spawning *after* the tab was closed is
+    /// terminated immediately instead of leaking as an orphan process.
+    closed: AtomicBool,
 }
 
 pub struct PendingPtyBackend {
@@ -1440,27 +1615,27 @@ impl PendingPtyBackend {
             command_tx,
             event_tx: event_tx.clone(),
             done: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         });
         let state_for_worker = state.clone();
 
         std::thread::spawn(move || {
+            if state_for_worker.closed.load(AtomicOrdering::SeqCst) {
+                state_for_worker.done.store(true, AtomicOrdering::SeqCst);
+                return;
+            }
             match PtyBackend::new_with_event_tx(cols, rows, cwd, state_for_worker.event_tx.clone())
             {
                 Ok(backend) => {
+                    if state_for_worker.closed.load(AtomicOrdering::SeqCst) {
+                        backend.close();
+                        drop(backend);
+                        state_for_worker.done.store(true, AtomicOrdering::SeqCst);
+                        return;
+                    }
                     // Bridge the buffered command queue onto the real
                     // backend's writer task by forwarding any pending
-                    // commands. `command_rx` is the receiver we created
-                    // above; the real backend created its own internal
-                    // `command_rx`, so we just drain ours into the live
-                    // sender. New commands after this point go straight
-                    // to the live backend via `state.command_tx` (which
-                    // is the same sender the real backend's writer is
-                    // NOT draining — see below).
-                    //
-                    // Actually, the real `PtyBackend` created its own
-                    // `command_rx` in `build()`, so our buffered
-                    // commands need to be re-sent to the real backend's
-                    // `command_tx`. We do that here.
+                    // commands.
                     let live_tx = backend.command_tx.clone();
                     while let Ok(cmd) = command_rx.try_recv() {
                         let _ = live_tx.try_send(cmd);
@@ -1468,7 +1643,15 @@ impl PendingPtyBackend {
                     // Install the live backend. After this point, all
                     // `write`/`resize`/`close` calls hit the real backend
                     // directly (see `PendingPtyBackend` impl).
-                    let _ = state_for_worker.backend.set(Arc::new(backend));
+                    let backend = Arc::new(backend);
+                    let _ = state_for_worker.backend.set(Arc::clone(&backend));
+                    // Close the store/load race window if `close()` ran right
+                    // before `backend.set(...)`.
+                    if state_for_worker.closed.load(AtomicOrdering::SeqCst) {
+                        backend.close();
+                        state_for_worker.done.store(true, AtomicOrdering::SeqCst);
+                        return;
+                    }
                     state_for_worker.done.store(true, AtomicOrdering::SeqCst);
                     // Signal readiness so the UI can stop the "Connecting"
                     // spinner immediately. Without this, the spinner pump
@@ -1524,12 +1707,13 @@ impl CrabPortTerminal for PendingPtyBackend {
     }
 
     fn close(&self) {
+        self.state.closed.store(true, AtomicOrdering::SeqCst);
         // If the real backend is up, tell it to close (which broadcasts
-        // `Closed` and tears down the child). Otherwise broadcast `Closed`
-        // ourselves so the session's reader loop terminates instead of
-        // waiting forever for the worker thread.
+        // `Closed` and tears down the child process tree). Otherwise
+        // broadcast `Closed` immediately; the worker thread checks `closed`
+        // and kills the child if construction completes afterward.
         if let Some(backend) = self.state.backend.get() {
-            let _ = backend.command_tx.try_send(Command::Close);
+            backend.close();
         } else {
             let _ = self.state.event_tx.try_broadcast(BackendEvent::Closed);
         }
@@ -1587,6 +1771,12 @@ impl CrabPortTerminal for PendingPtyBackend {
             Some(backend) => backend.exec_capture(command, timeout, cancel, done),
             None => capture_via_shell(command, timeout, cancel, done),
         }
+    }
+}
+
+impl Drop for PendingPtyBackend {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -1776,5 +1966,60 @@ mod tests {
         assert!(!out.timed_out);
         assert_eq!(out.exit_code, None);
         assert!(out.output.contains("started"), "{}", out.output);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Closing a local PTY tab on Windows must actually terminate the spawned
+    /// PowerShell child process (and its Job Object tree) instead of leaving
+    /// it running as an orphan.
+    #[test]
+    fn closing_pty_terminates_shell_process() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        let backend = PtyBackend::new(80, 24).expect("spawn local Windows PTY");
+        let pid = backend
+            .pty
+            .lock()
+            .as_ref()
+            .and_then(|p| p.child_watcher().pid())
+            .expect("child shell pid")
+            .get();
+
+        // Open our own handle to wait on the child PID independently of the
+        // ConPTY/ChildExitWatcher internals.
+        let proc_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(
+            !proc_handle.is_null(),
+            "failed to open spawned shell process pid={pid}"
+        );
+
+        backend.close();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            let wait = unsafe { WaitForSingleObject(proc_handle, 50) };
+            if wait == WAIT_OBJECT_0 {
+                exited = true;
+                break;
+            }
+        }
+
+        unsafe {
+            CloseHandle(proc_handle);
+        }
+
+        assert!(
+            exited,
+            "PowerShell process (pid={pid}) was still running 5s after PtyBackend::close()"
+        );
     }
 }

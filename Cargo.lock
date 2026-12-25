@@ -1455,6 +1455,7 @@ dependencies = [
  "sysinfo 0.35.2",
  "tokio",
  "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
