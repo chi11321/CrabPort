@@ -92,6 +92,9 @@ pub(super) fn render_panel_ellipsis_button(
             })
         })
         .on_click(move |e, _w, cx| {
+            if let Some(ref tc) = tooltip_ctrl {
+                tc.update(cx, |t, cx| t.dismiss(cx));
+            }
             let Some(ref cm) = context_menu else {
                 return;
             };

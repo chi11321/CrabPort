@@ -1263,6 +1263,7 @@ fn render_toolbar_action_button(
         rgba((surface_hover() << 8) | 0x00)
     };
     let tooltip_text_clone = tooltip_text.clone();
+    let tooltip_for_click = tooltip_ctrl.clone();
     div()
         .id(btn_id.clone())
         .flex()
@@ -1290,6 +1291,7 @@ fn render_toolbar_action_button(
             }
         })
         .on_click(move |_e, w, cx| {
+            tooltip_for_click.update(cx, |t, cx| t.dismiss(cx));
             on_click(w, cx);
             cx.stop_propagation();
         })

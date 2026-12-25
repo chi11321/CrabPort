@@ -462,6 +462,7 @@ impl RenderOnce for PanelIconButton {
         };
 
         let tooltip = self.tooltip;
+        let tooltip_for_click = tooltip.clone();
         let tooltip_key = self.tooltip_key;
         let on_click = self.on_click;
 
@@ -490,7 +491,12 @@ impl RenderOnce for PanelIconButton {
                     }
                 }
             })
-            .on_click(move |e, w, cx| (on_click)(e, w, cx))
+            .on_click(move |e, w, cx| {
+                if let Some(ref tc) = tooltip_for_click {
+                    tc.update(cx, |t, cx| t.dismiss(cx));
+                }
+                (on_click)(e, w, cx)
+            })
             .child(svg().path(self.icon_path).size(px(13.0)).text_color(icon_color))
     }
 }
