@@ -174,24 +174,20 @@ impl Button {
     }
 
     /// Mark this button's hitbox as blocking the mouse for elements behind
-    /// it. Forwarded to the button's root `div` during render.
+    /// it (`HitboxBehavior::BlockMouse`, via [`InteractiveElement::occlude`]).
+    /// Forwarded to the button's root `div` during render.
     ///
-    /// Used by window-control buttons (and tab buttons) so they win the
-    /// hit-test over a window-drag region registered on a parent container
-    /// (see [`crate::layouts::tabbar::render_tab_bar`] and
-    /// [`crate::components::window_layout::render_sidebar_window`]). Without
-    /// this, Windows' `WM_NCHITTEST` would return `HTCAPTION` over the
-    /// button area and the button's `on_click` would never fire.
-    ///
-    /// Deliberately uses `block_mouse_except_scroll` rather than `occlude`:
-    /// `occlude` sets `HitboxBehavior::BlockMouse`, which makes GPUI's
-    /// hit-test *stop collecting* at this hitbox. Any scroll container
-    /// behind the button then never sees the wheel at all — that is what
-    /// used to break horizontal scrolling over the tab chips (only the bare
-    /// strip below them scrolled). `BlockMouseExceptScroll` still hides
-    /// hover from the elements behind (so the drag region stays
-    /// non-hovered and `WM_NCHITTEST` behaves), while leaving
-    /// `should_handle_scroll()` true for the enclosing scroller.
+    /// Used by window-control buttons and `+` / sidebar-tab buttons so they
+    /// win the hit-test over a `WindowControlArea::Drag` region registered on
+    /// a parent or sibling container (see
+    /// [`crate::layouts::tabbar::render_tab_bar`] and
+    /// [`crate::components::window_layout::render_sidebar_window`]). In GPUI
+    /// 0.3, `on_hit_test_window_control` checks the full `mouse_hit_test.ids`
+    /// list (not just hovered hitboxes), so `block_mouse_except_scroll()`
+    /// still allows a `Drag` hitbox behind the button to win `WM_NCHITTEST`
+    /// (`HTCAPTION`) and swallow clicks on Windows. `occlude()` stops hit-test
+    /// collection at this button so clicks and native `Min`/`Max`/`Close`
+    /// hit-tests work reliably.
     pub fn occlude_mouse(mut self) -> Self {
         self.occlude_mouse = true;
         self
@@ -307,7 +303,7 @@ impl RenderOnce for Button {
             .h_8()
             .overflow_hidden()
             .bg(to_color(bg))
-            .when(self.occlude_mouse, |el| el.block_mouse_except_scroll())
+            .when(self.occlude_mouse, |el| el.occlude())
             .when_some(self.window_control, |el, area| el.window_control_area(area));
         root.style().refine(&self.style);
 

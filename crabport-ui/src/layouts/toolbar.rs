@@ -42,11 +42,12 @@ use rust_i18n::t;
 
 use crate::color::*;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
-use crate::motion::{EASE_OUT, duration_slow};
+use crate::components::list_row::mono_font;
+use crate::motion::{SPRING_SMOOTH, duration_drawer};
 
-pub const TOOLBAR_HEIGHT: f32 = 36.0;
-pub const BAR_WIDTH: f32 = 80.0;
-pub const BAR_HEIGHT: f32 = 6.0;
+pub const TOOLBAR_HEIGHT: f32 = 28.0;
+pub const BAR_WIDTH: f32 = 64.0;
+pub const BAR_HEIGHT: f32 = 4.0;
 
 // ---------------------------------------------------------------------------
 // Status colors (used by the terminal concrete toolbar below)
@@ -211,8 +212,8 @@ pub fn render_toolbar(props: ToolbarProps) -> impl IntoElement {
         .with_transition("terminal-toolbar-height")
         .transition_when_else(
             show_toolbar,
-            duration_slow(),
-            EASE_OUT,
+            duration_drawer(),
+            SPRING_SMOOTH,
             |el| el.h(px(TOOLBAR_HEIGHT)),
             |el| el.h_0(),
         )
@@ -230,6 +231,7 @@ pub fn render_toolbar(props: ToolbarProps) -> impl IntoElement {
                     .items_center()
                     .px_3()
                     .gap_4()
+                    .font_family(mono_font())
                     .text_color(rgb(text_muted()))
                     .children(visible)
                     // Flexible spacer pushes the trailing cluster to the

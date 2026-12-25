@@ -12,7 +12,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 
 use crate::color::*;
-use crate::motion::{EASE_STANDARD, RADIUS_SM, duration_slower};
+use crate::motion::{EASE_STANDARD, RADIUS_SM, duration_fast};
 use crate::views::sftp::TransferCenter;
 
 // ---------------------------------------------------------------------------
@@ -70,7 +70,7 @@ pub fn render_transfers_toggle(controller: Entity<TransferCenter>, on: bool) -> 
         // only reacts to the toggle state, not to mouse hover.
         .transition_when_else(
             on,
-            duration_slower(),
+            duration_fast(),
             EASE_STANDARD,
             move |el| el.bg(active_bg),
             move |el| el.bg(rest_bg),

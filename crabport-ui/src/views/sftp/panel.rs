@@ -499,7 +499,7 @@ impl SftpTabView {
                                                     }
                                                     let _ = entity.update(cx, |view, cx| {
                                                         let panel = view.panel_mut(side);
-                                                        if event.modifiers.secondary() {
+                                                        if event.modifiers.secondary(cx) {
                                                             if panel.selected.contains(name.as_str()) {
                                                                 panel.selected.remove(name.as_str());
                                                             } else {
@@ -1136,7 +1136,7 @@ impl SftpTabView {
                                                     }
                                                     let _ = entity.update(cx, |view, cx| {
                                                         let panel = view.panel_mut(side);
-                                                        if event.modifiers.secondary() {
+                                                        if event.modifiers.secondary(cx) {
                                                             if panel.selected.contains(name.as_str()) {
                                                                 panel.selected.remove(name.as_str());
                                                             } else {

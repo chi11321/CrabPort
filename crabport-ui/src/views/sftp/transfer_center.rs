@@ -32,7 +32,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_component::scroll::{Scrollbar, ScrollbarShow};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
@@ -352,7 +352,8 @@ impl Render for TransferCenter {
                         .w(px(10.0))
                         .child(
                             Scrollbar::vertical(&scroll_handle)
-                                .scrollbar_show(ScrollbarShow::Hover),
+                                .viewport_from_layout()
+                                .mode(ScrollbarMode::Hover),
                         ),
                 )
                 .into_any_element()
@@ -425,14 +426,13 @@ fn render_panel(
                 .shadow_lg()
                 .overflow_hidden()
                 .opacity(0.0)
-                .mt(px(-4.0))
                 .with_transition(panel_id)
                 .transition_when_else(
                     open,
                     duration_base(),
                     EASE_STANDARD,
-                    |el| el.opacity(1.0).mt_0(),
-                    |el| el.opacity(0.0).mt(px(-4.0)),
+                    |el| el.opacity(1.0),
+                    |el| el.opacity(0.0),
                 )
                 .when(open, |el| {
                     el.on_click(|_e, _w, cx| {

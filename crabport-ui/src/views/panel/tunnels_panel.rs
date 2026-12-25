@@ -33,6 +33,7 @@ use rust_i18n::t;
 use super::scaffold::{self, PanelListState};
 use crate::app::CrabportApp;
 use crate::color::*;
+use crate::components::list_row::mono_font;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
 use crate::motion::{EASE_STANDARD, duration_fast};
 use crate::views::tunnels::TunnelView;
@@ -453,6 +454,7 @@ impl Render for TunnelsPanel {
                                 )
                                 .child(
                                     div()
+                                        .font_family(mono_font())
                                         .text_xs()
                                         .text_color(rgb(text_muted()))
                                         .whitespace_nowrap()
@@ -512,7 +514,9 @@ impl Render for TunnelsPanel {
             search_input,
             scaffold::SearchRow::Bare,
             is_empty,
+            "icons/waypoints.svg",
             t!("tunnels.panel_empty").to_string(),
+            None,
             list,
             &scroll_handle,
         )

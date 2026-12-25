@@ -38,7 +38,7 @@ pub(crate) fn aux_window_options(
     cx: &mut App,
 ) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(bounds_size, cx)),
+        window_bounds: Some(WindowBounds::centered(None, bounds_size, cx)),
         titlebar: Some(TitlebarOptions {
             title: Some(title),
             appears_transparent: true,

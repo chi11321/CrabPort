@@ -4,7 +4,9 @@ use gpui_animation::animation::TransitionExt;
 
 use crate::color::*;
 use crate::components::tabs::{TabPane, Tabs};
-use crate::motion::{EASE_OUT, content_follow, duration_instant, duration_slow};
+use crate::motion::{
+    EASE_FLUID, SPRING_SMOOTH, content_follow, duration_drawer, duration_instant,
+};
 use crate::views::panel::PanelKind;
 use crate::views::panel::ai::AiPanel;
 use crate::views::panel::history_command_panel::HistoryCommandPanel;
@@ -136,7 +138,15 @@ pub fn render_panel(
     );
     let tabs_id = SharedString::from(format!("panel-tabs-{caps_sig}"));
     let mut tabs = Tabs::new(tabs_id)
-        .ctrl_style(|s| s.rounded_none())
+        .gap_0()
+        .ctrl_style(|s| {
+            s.rounded_none()
+                .bg(rgb(bg_tab_bar()))
+                .border_b_1()
+                .border_color(rgb(border()))
+                .px_2()
+                .py_1()
+        })
         .active(active_idx)
         .when_some(on_change, |tabs, cb| {
             tabs.on_change(move |idx, w, cx| cb(idx, w, cx))
@@ -163,14 +173,10 @@ pub fn render_panel(
 
     // Always use the same `with_transition` element so the animation
     // engine keeps a consistent identity across drag / non-drag frames.
-    // During a drag the duration is zero so width updates are instant;
-    // otherwise the short, fast-out curve drives the show/hide — the old
-    // 320 ms EaseInOutCubic dawdled for the first half of the travel.
-    let duration = if dragging {
-        duration_instant()
-    } else {
-        duration_slow()
-    };
+    // During a drag we snap instantly (`duration_instant()` + `EASE_FLUID`)
+    // so the divider tracks the cursor with zero latency; otherwise the
+    // velvety critically-damped `SPRING_SMOOTH` glides the drawer open/closed
+    // and preserves physical momentum on mid-flight reversals.
     div()
         .id("panel-sidebar")
         .h_full()
@@ -178,12 +184,26 @@ pub fn render_panel(
         .flex_shrink_0()
         .w_0()
         .with_transition("panel-sidebar-width")
-        .transition_when_else(
-            visible,
-            duration,
-            EASE_OUT,
-            move |el| el.w(px(width)),
-            |el| el.w_0(),
+        .when_else(
+            dragging,
+            |el| {
+                el.transition_when_else(
+                    visible,
+                    duration_instant(),
+                    EASE_FLUID,
+                    move |el| el.w(px(width)),
+                    |el| el.w_0(),
+                )
+            },
+            |el| {
+                el.transition_when_else(
+                    visible,
+                    duration_drawer(),
+                    SPRING_SMOOTH,
+                    move |el| el.w(px(width)),
+                    |el| el.w_0(),
+                )
+            },
         )
         .child(
             div()
@@ -192,15 +212,14 @@ pub fn render_panel(
                 .border_l_1()
                 .border_color(rgb(border()))
                 .bg(sidebar_bg_color())
-                // The pane content yields on its own, ahead of the width:
-                // it fades and drifts toward the edge it is leaving, so the
-                // rows stop being visibly cut off by the sliding clip edge.
-                // The surface (background + border) stays put — only the
-                // content moves and fades.
+                // The pane content yields on its own behind the drawer frame:
+                // it fades and glides subtly (`10px`) from the right edge so
+                // the reveal feels weightless and coordinated instead of
+                // popping in behind a moving clip edge.
                 .child(content_follow(
                     ElementId::Name(format!("panel-content-{caps_sig}").into()),
                     visible,
-                    px(6.0),
+                    px(10.0),
                     div().h_full().w_full(),
                     tabs.h_full(),
                 )),

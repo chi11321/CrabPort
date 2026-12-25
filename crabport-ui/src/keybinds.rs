@@ -15,8 +15,9 @@
 //! clearing any previous registrations first so runtime re-binding works.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
-use gpui::{App, KeyBinding};
+use gpui::{App, KeyBinding, KeyBindingContextPredicate, OperatingSystem};
 
 use crabport_core::config;
 
@@ -40,7 +41,7 @@ pub struct CatalogEntry {
     pub configurable: bool,
     /// Build a `KeyBinding` for the given keystroke string. The closure
     /// captures the action type at compile time.
-    pub build: fn(&str) -> KeyBinding,
+    pub build: fn(&str, &App) -> Option<KeyBinding>,
 }
 
 /// A convenient wrapper that bundles the resolved keystroke (after applying
@@ -75,7 +76,12 @@ macro_rules! entries {
                 default_keystroke: $default,
                 context: $ctx,
                 configurable: $configurable,
-                build: |ks| KeyBinding::new(ks, $action, $ctx),
+                build: |ks, cx| {
+                    let ctx_pred = $ctx.map(|c: &str| {
+                        Rc::new(KeyBindingContextPredicate::parse(c).unwrap())
+                    });
+                    KeyBinding::load(ks, Box::new($action), ctx_pred, false, None, cx).ok()
+                },
             }
         ),+]
     };
@@ -149,7 +155,7 @@ pub fn apply_bindings(cx: &mut App) {
     let bindings: Vec<KeyBinding> = resolve_all()
         .into_iter()
         .filter(|rb| !rb.keystroke.is_empty())
-        .map(|rb| (rb.entry.build)(&rb.keystroke))
+        .filter_map(|rb| (rb.entry.build)(&rb.keystroke, cx))
         .collect();
     cx.bind_keys(bindings);
 }
@@ -190,6 +196,22 @@ pub fn bindings_map() -> BTreeMap<String, String> {
 // ---------------------------------------------------------------------------
 // Keystroke recording (used by the Settings → Keybinds tab)
 // ---------------------------------------------------------------------------
+
+/// Parse a dynamically constructed keystroke string using the current host OS.
+pub fn parse_keystroke(
+    source: &str,
+) -> std::result::Result<gpui::Keystroke, gpui::InvalidKeystrokeError> {
+    let os = if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else if cfg!(target_os = "freebsd") {
+        OperatingSystem::FreeBsd
+    } else {
+        OperatingSystem::Linux
+    };
+    gpui::Keystroke::parse_with_os(source, os)
+}
 
 /// Convert a `KeyDownEvent` into the dash-joined keystroke string format
 /// used by `KeyBinding::new` (e.g. `"cmd-shift-k"`).
@@ -232,7 +254,7 @@ pub fn normalize_recorded_keystroke(event: &gpui::KeyDownEvent) -> Option<String
 
     parts.push(key);
     let keystroke = parts.join("-");
-    gpui::Keystroke::parse(&keystroke).ok().map(|_| keystroke)
+    parse_keystroke(&keystroke).ok().map(|_| keystroke)
 }
 
 /// Check if a keystroke conflicts with any other action's binding.

@@ -7,7 +7,9 @@ use rust_i18n::t;
 use std::rc::Rc;
 
 use crate::color::*;
-use crate::motion::{EASE_LINEAR, RADIUS_LG, RADIUS_SM, duration_base, duration_fast};
+use crate::motion::{
+    EASE_LINEAR, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, duration_base, duration_fast,
+};
 use crate::views::sessions::ConnectionHost;
 
 // ---------------------------------------------------------------------------
@@ -69,6 +71,10 @@ impl ConnectionType {
 pub struct CommandView {
     pub open: bool,
     search_state: Option<Entity<InputState>>,
+    /// Deferred focus flag set by [`Self::open`] and consumed on the next
+    /// render so focus locks onto the search box even when opened via a click
+    /// or keybind whose input element mounts on that frame.
+    pending_focus: bool,
     /// Current search query, kept in sync via an `InputEvent::Change`
     /// subscription on `search_state`. Drives the live filtering of the
     /// sessions list.
@@ -84,6 +90,7 @@ impl CommandView {
         Self {
             open: false,
             search_state: None,
+            pending_focus: false,
             search_query: String::new(),
             hosts: Vec::new(),
             on_close: None,
@@ -97,7 +104,9 @@ impl CommandView {
         // Lazy-init search InputState + subscribe to changes for live
         // filtering of the sessions list.
         if self.search_state.is_none() {
-            let entity = cx.new(|cx| InputState::new(window, cx));
+            let entity = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(t!("new_connection.search").to_string())
+            });
             cx.subscribe(
                 &entity,
                 |this, input, event: &gpui_component::input::InputEvent, cx| {
@@ -110,13 +119,21 @@ impl CommandView {
             .detach();
             self.search_state = Some(entity);
         }
-        // Clear any previous query when re-opening.
+        // Clear any previous query and focus the search box immediately.
         self.search_query.clear();
+        if let Some(ref entity) = self.search_state {
+            entity.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+        }
+        self.pending_focus = true;
         cx.notify();
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.pending_focus = false;
         cx.notify();
     }
 
@@ -141,8 +158,16 @@ impl CommandView {
 }
 
 impl Render for CommandView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_open = self.open;
+        if is_open && self.pending_focus {
+            self.pending_focus = false;
+            if let Some(ref entity) = self.search_state {
+                entity.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                });
+            }
+        }
         let search = render_search_bar(self.search_state.as_ref(), is_open);
         let on_close = self.on_close.clone();
         let on_select_host = self.on_select_host.clone();
@@ -150,11 +175,12 @@ impl Render for CommandView {
         let hosts = self.hosts.clone();
         let query = self.search_query.clone();
 
-        render_overlay(is_open, on_close).child(render_dialog(
+        render_overlay(is_open, on_close.clone()).child(render_dialog(
             is_open,
             search,
             hosts,
             query,
+            on_close,
             on_select_host,
             on_new_connection,
         ))
@@ -251,6 +277,7 @@ fn render_dialog(
     search: AnyElement,
     hosts: Vec<ConnectionHost>,
     query: String,
+    on_close: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_select_host: Option<Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
     on_new_connection: Option<Rc<dyn Fn(ConnectionType, &mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
@@ -258,6 +285,7 @@ fn render_dialog(
 
     div()
         .id(dialog_id.clone())
+        .relative()
         .w(px(520.0))
         .max_h(px(420.0))
         .bg(rgb(command_bg()))
@@ -269,19 +297,27 @@ fn render_dialog(
         .flex_col()
         .overflow_hidden()
         .opacity(0.0)
-        .mt(px(-16.0))
+        .top(px(-8.0))
         .when(is_open, |el| {
             el.on_click(|_, _, cx| {
                 cx.stop_propagation();
+            })
+            .on_key_down(move |event: &KeyDownEvent, w, cx| {
+                if event.keystroke.key.as_str() == "escape" {
+                    if let Some(ref cb) = on_close {
+                        cb(w, cx);
+                    }
+                    cx.stop_propagation();
+                }
             })
         })
         .with_transition(dialog_id)
         .transition_when_else(
             is_open,
             duration_base(),
-            EASE_LINEAR,
-            |el| el.opacity(1.0).mt_0(),
-            |el| el.opacity(0.0).mt(px(-16.0)),
+            SPRING_POPOVER,
+            |el| el.opacity(1.0).translate_y(px(0.0)),
+            |el| el.opacity(0.0).translate_y(px(-8.0)),
         )
         // --- Search bar ---
         .child(

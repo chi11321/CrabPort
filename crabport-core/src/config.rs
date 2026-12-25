@@ -747,39 +747,39 @@ impl ThemeConfig {
         Self {
             name: "modern-dark".into(),
             base: tc!(ThemeBase;
-                bg_base: "#14161c", bg_sidebar: "#0f1116", bg_tab_bar: "#0f1116"),
-            border: tc!(ThemeBorder; border: "#23262f"),
-            surface: tc!(ThemeSurface; surface_hover: "#1c1f27", surface_active: "#262a34"),
-            text: tc!(ThemeText; text_primary: "#e6e9ef", text_muted: "#8b90a0"),
+                bg_base: "#13151b", bg_sidebar: "#0e1015", bg_tab_bar: "#0c0e13"),
+            border: tc!(ThemeBorder; border: "#232734"),
+            surface: tc!(ThemeSurface; surface_hover: "#191c24", surface_active: "#222633"),
+            text: tc!(ThemeText; text_primary: "#e6e9ef", text_muted: "#858b9c"),
             button: tc!(ThemeButton;
-                bg: "#262a34", bg_hover: "#2e333f", bg_selected: "#363b48",
-                bg_pressed: "#3f4452", bg_disabled: "#14161c",
-                border: "#2e333f", text_disabled: "#6b7080"),
+                bg: "#1e222d", bg_hover: "#272c3a", bg_selected: "#2e3445",
+                bg_pressed: "#363d50", bg_disabled: "#13151b",
+                border: "#2a2f3e", text_disabled: "#5e6475"),
             button_primary: tc!(ThemeButton;
-                bg: "#6366f1", bg_hover: "#4f46e5", bg_selected: "#4338ca",
-                bg_disabled: "#312e81", border: "#6366f1", text_disabled: "#a5b4fc"),
+                bg: "#4c56c0", bg_hover: "#5a65d4", bg_selected: "#424bae",
+                bg_disabled: "#272c5e", border: "#5c67d6", text_disabled: "#98a1e6"),
             button_ghost: tc!(ThemeButton;
                 bg: "#00000000", bg_hover: "#2e333fff", bg_selected: "#262a34ff",
                 bg_disabled: "#00000000", border: "#00000000", text_disabled: "#6b7080ff"),
             tab_button: tc!(ThemeButton;
-                bg: "#0f1116", bg_hover: "#1c1f27", bg_selected: "#262a34",
-                bg_pressed: "#2e333f", bg_disabled: "#0a0c10",
-                border: "#23262f", text_disabled: "#2e333f"),
+                bg: "#0c0e13", bg_hover: "#161922", bg_selected: "#1a1e28",
+                bg_pressed: "#222633", bg_disabled: "#090b0f",
+                border: "#232734", text_disabled: "#2e3342"),
             input: tc!(ThemeInput;
-                bg: "#0f1116", bg_focused: "#14161c", bg_disabled: "#0a0c10",
-                text_disabled: "#2e333f", border: "#23262f", border_hover: "#2e333f",
-                border_focused: "#818cf8", border_error: "#f87171",
-                placeholder: "#6b7080", selection: "#818cf833"),
+                bg: "#0e1015", bg_focused: "#13151b", bg_disabled: "#090b0f",
+                text_disabled: "#2e3342", border: "#232734", border_hover: "#33394c",
+                border_focused: "#6e7ae2", border_error: "#f87171",
+                placeholder: "#5e6475", selection: "#6e7ae233"),
             command: tc!(ThemeCommand;
-                overlay: "#00000050", bg: "#14161c", border: "#23262f",
-                item_hover: "#1c1f27", item_active: "#262a34", group_label: "#6b7080"),
+                overlay: "#00000066", bg: "#151820", border: "#262b3a",
+                item_hover: "#1c202b", item_active: "#252a38", group_label: "#656b7d"),
             terminal: tc!(ThemeTerminal;
-                fg: "#e8ebf2", bg: "#1b1e26", cursor: "#ccd2e8",
-                black: "#3a4150", red: "#e5726f", green: "#7cc38a", yellow: "#e4c46a",
-                blue: "#8ba2e8", magenta: "#d597e6", cyan: "#5bc8d8", white: "#cdd2de",
-                bright_black: "#7b8294", bright_red: "#f08e8b", bright_green: "#98d6a4",
-                bright_yellow: "#efd98c", bright_blue: "#a6b8f0", bright_magenta: "#e2a9ef",
-                bright_cyan: "#7ad6e4", bright_white: "#e8ebf2"),
+                fg: "#e6e9ef", bg: "#13151b", cursor: "#c8cce4",
+                black: "#2e333f", red: "#f87171", green: "#4ade80", yellow: "#facc15",
+                blue: "#818cf8", magenta: "#e879f9", cyan: "#22d3ee", white: "#c1c5d0",
+                bright_black: "#6b7080", bright_red: "#f87171", bright_green: "#4ade80",
+                bright_yellow: "#facc15", bright_blue: "#818cf8", bright_magenta: "#e879f9",
+                bright_cyan: "#22d3ee", bright_white: "#e6e9ef"),
             selection: tc!(ThemeSelection; bg: "#6b7080"),
         }
     }

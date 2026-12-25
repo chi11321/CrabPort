@@ -1,6 +1,7 @@
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::input::InputState;
-use gpui_component::scroll::{Scrollbar, ScrollbarShow};
+use gpui_component::InteractiveElementExt as _;
+use gpui_component::input::{InputState, TextareaState};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use rust_i18n::t;
 use std::rc::Rc;
 
@@ -104,7 +105,7 @@ pub struct ConnectionFormState {
     pub pass_input: Entity<InputState>,
     // Certificate-mode: passphrase + private key
     pub passphrase_input: Entity<InputState>,
-    pub private_key_input: Entity<InputState>,
+    pub private_key_input: Entity<TextareaState>,
     /// Read-only file path picked by the "Browse…" button. Either this or
     /// `private_key_input` (pasted key content) must be filled to pass
     /// certificate validation. The path is stored verbatim and resolved by
@@ -128,7 +129,7 @@ pub struct ConnectionFormState {
     pub editing_host_id: Option<i64>,
     // Startup command — sent to the remote shell once the session is ready.
     // Multi-line textarea: each line becomes one command.
-    pub startup_command_input: Entity<InputState>,
+    pub startup_command_input: Entity<TextareaState>,
     // Serial config (only used when kind == Serial). The device path is
     // entered in the existing `host_input` (repurposed as "Device" when
     // Serial is selected).
@@ -184,15 +185,14 @@ impl ConnectionFormState {
             state.set_masked(true, window, cx);
             state
         });
-        let private_key_input = cx.new(|cx| InputState::new(window, cx).multi_line(true).rows(5));
+        let private_key_input = cx.new(|cx| TextareaState::new(window, cx).rows(5));
         // Read-only path field — never focused for typing, only filled via
         // the "Browse…" button. Kept as an `InputState` so the existing
         // `StyledInput` chrome (label / error / disabled styling) applies.
         let private_key_path_input = cx.new(|cx| InputState::new(window, cx));
         let proxy_url_input = cx.new(|cx| InputState::new(window, cx));
         let group_search_input = cx.new(|cx| InputState::new(window, cx));
-        let startup_command_input =
-            cx.new(|cx| InputState::new(window, cx).multi_line(true).rows(3));
+        let startup_command_input = cx.new(|cx| TextareaState::new(window, cx).rows(3));
         let serial_baud_rate_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx);
             state.set_value("115200", window, cx);
@@ -495,14 +495,14 @@ pub struct ConnectionFormView {
     user_input: Entity<InputState>,
     pass_input: Entity<InputState>,
     passphrase_input: Entity<InputState>,
-    private_key_input: Entity<InputState>,
+    private_key_input: Entity<TextareaState>,
     private_key_path_input: Entity<InputState>,
     proxy_kind: ProxyKind,
     proxy_url_input: Entity<InputState>,
     jump_host_id: Option<i64>,
     jump_host_dropdown_open: bool,
     editing_host_id: Option<i64>,
-    startup_command_input: Entity<InputState>,
+    startup_command_input: Entity<TextareaState>,
     serial_baud_rate_input: Entity<InputState>,
     serial_data_bits: u8,
     serial_parity: String,
@@ -651,6 +651,7 @@ fn render_dialog(
     // Fixed header: Title + Name + Group selector.
     .child(
         div()
+            .flex_shrink_0()
             .p_6()
             .pb_0()
             .flex()
@@ -693,18 +694,22 @@ fn render_dialog(
         div()
             .id(ElementId::Name("conn-form-scroll".into()))
             .relative()
-            .flex_1()
-            .min_h_0()
+            .flex()
+            .flex_col()
+            .flex_auto()
+            .overflow_y_hidden()
             .child(
                 div()
                     .id(ElementId::Name("conn-form-scroll-area".into()))
                     .flex()
-                    .size_full()
                     .flex_col()
+                    .flex_auto()
+                    .w_full()
                     .overflow_y_scroll()
+                    .lock_scroll_axis()
                     .track_scroll(&scroll_handle)
                     .child(
-                        div().px_6().pb_4().child(
+                        div().w_full().flex_none().px_6().pb_4().child(
                             Tabs::new("conn-type-tabs")
                                 .active(active_type_index)
                                 .pane(
@@ -1122,13 +1127,16 @@ fn render_dialog(
                     .bottom_0()
                     .w(px(16.0))
                     .child(
-                        Scrollbar::vertical(&scroll_handle).scrollbar_show(ScrollbarShow::Always),
+                        Scrollbar::vertical(&scroll_handle)
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always),
                     ),
             ),
     ) // close scroll container
     // Buttons (fixed at bottom — do not scroll)
     .child(
         div()
+            .flex_shrink_0()
             .p_6()
             .pt_2()
             .child(render_buttons(editing, kind, on_close, on_connect, on_save)),

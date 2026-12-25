@@ -603,7 +603,7 @@ impl Render for CrabportApp {
                 && let Some(entity) = self.terminal_views.get(&tab.id)
             {
                 let fh = entity.read_with(cx, |view, cx| view.focus_handle(cx));
-                _window.focus(&fh);
+                _window.focus(&fh, cx);
             }
             self.last_focused_tab_id = Some(self.active_tab_id);
         }
@@ -614,7 +614,7 @@ impl Render for CrabportApp {
         if let Some(pane_id) = self.pending_focus_pane.take() {
             if let Some(view) = self.pane_views.get(&pane_id).cloned() {
                 let fh = view.read_with(cx, |view, cx| view.focus_handle(cx));
-                _window.focus(&fh);
+                _window.focus(&fh, cx);
             }
         }
 
@@ -697,7 +697,7 @@ pub fn open_main_window(cx: &mut App) {
 /// constructed `CrabportApp`.
 pub fn open_main_window_with_path(initial_path: Option<PathBuf>, cx: &mut App) {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(1200.0), px(800.0)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1200.0), px(800.0)), cx)),
         // Hide the system title bar on every platform so our in-app tab
         // bar fills the full window height, while still supplying a window
         // title (used by the taskbar,Expose, window switcher, etc.).
@@ -818,7 +818,7 @@ pub fn open_main_window_with_path(initial_path: Option<PathBuf>, cx: &mut App) {
             gpui_component::Root::new(app, _window, cx)
         })
     })
-    .expect("Failed to open main window");
+    .detach();
 }
 
 /// Restore the main window from the hidden (Docked) state on macOS.

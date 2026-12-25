@@ -31,6 +31,125 @@ use crate::components::group_header::group_header;
 use crate::components::list_row::collapsible_group_body;
 use crate::views::group_rename::GroupRenameView;
 
+/// Visual variant for top-right page header action buttons shared across
+/// Sessions, Tunnels, Snippets, and History.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderButtonKind {
+    /// Accent-filled primary CTA (e.g. New Connection / New Tunnel / New Snippet).
+    Primary,
+    /// Subtle bordered secondary action (e.g. Import SSH).
+    Secondary,
+    /// Minimal ghost action (e.g. Clear History).
+    Ghost,
+}
+
+/// Sleek, uniform header action button shared by all sidebar pages.
+///
+/// Uses compact 30px height, 12px medium typography, 14px icon, and balanced
+/// horizontal padding so every page's top-right toolbar aligns cleanly.
+pub(crate) fn header_action_button(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: String,
+    kind: HeaderButtonKind,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let icon_color = match kind {
+        HeaderButtonKind::Primary => text_primary(),
+        HeaderButtonKind::Secondary | HeaderButtonKind::Ghost => text_muted(),
+    };
+    let mut btn = Button::new(id);
+    btn = match kind {
+        HeaderButtonKind::Primary => btn.primary().border_color(btn_primary_bg()),
+        HeaderButtonKind::Secondary => btn
+            .bg(bg_tab_bar())
+            .bg_hover(surface_hover())
+            .border_color(border()),
+        HeaderButtonKind::Ghost => btn.ghost(),
+    };
+    btn.centered(true)
+        .w_auto()
+        .h(px(30.0))
+        .px_3()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    svg()
+                        .path(icon)
+                        .size_3p5()
+                        .flex_shrink_0()
+                        .text_color(rgb(icon_color)),
+                )
+                .child(label),
+        )
+        .on_click(on_click)
+}
+
+/// Shared header row for all full-page sidebar views (Sessions / Tunnels /
+/// Snippets / History) so title, count badge, action buttons, and height stay
+/// pixel-identical across every page.
+pub(crate) fn render_page_header(
+    title: String,
+    count: usize,
+    actions: Vec<AnyElement>,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_6()
+        .pt_5()
+        .pb_3()
+        .child(
+            div()
+                .h(px(30.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(text_primary()))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(rgb(surface_hover()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .text_xs()
+                        .text_color(rgb(text_muted()))
+                        .child(count.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .h(px(30.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .children(actions),
+        )
+}
+
+/// Shared horizontal divider immediately below [`render_page_header`].
+pub(crate) fn render_page_separator() -> Div {
+    div().h_px().bg(rgb(border())).mx_6()
+}
+
 /// Sentinel id used for the virtual "Favorites" group in collapse state.
 /// Uses `i64::MAX` so it can never collide with a real group id.
 pub const FAVORITES_GROUP_ID: i64 = i64::MAX;
@@ -367,64 +486,35 @@ pub fn render_grouped_list<V: GroupedListView>(
 
     let overlay = view.render_overlay(cx);
 
+    let mut all_actions = header_actions;
+    all_actions.push(
+        header_action_button(
+            V::NEW_BUTTON_ID,
+            "icons/plus.svg",
+            t!(V::NEW_BUTTON_KEY).to_string(),
+            HeaderButtonKind::Primary,
+            move |_e, w, cx| {
+                if let Some(ref cb) = on_new {
+                    cb(w, cx);
+                }
+            },
+        )
+        .into_any_element(),
+    );
+
     div()
         .size_full()
         .flex()
         .flex_col()
         .relative()
-        // --- Header: title + New button ---
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px_4()
-                .pt_4()
-                .pb_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_baseline()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(text_primary()))
-                                .child(t!(V::TITLE_KEY).to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(text_muted()))
-                                .child(format!("· {}", items.len())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .children(header_actions)
-                        .child(
-                            Button::new(V::NEW_BUTTON_ID)
-                                .primary()
-                                .icon("icons/plus.svg")
-                                .w_auto()
-                                .px_2()
-                                .child(t!(V::NEW_BUTTON_KEY).to_string())
-                                .on_click(move |_e, w, cx| {
-                                    if let Some(ref cb) = on_new {
-                                        cb(w, cx);
-                                    }
-                                }),
-                        ),
-                ),
-        )
+        // --- Header: title + count pill + action buttons ---
+        .child(render_page_header(
+            t!(V::TITLE_KEY).to_string(),
+            items.len(),
+            all_actions,
+        ))
         // --- Separator ---
-        .child(div().h_px().bg(rgb(border())).mx_4())
+        .child(render_page_separator())
         // --- List (or empty state) ---
         //
         // `min_h_0` is load-bearing: gpui's `flex_1` only sets
@@ -439,8 +529,8 @@ pub fn render_grouped_list<V: GroupedListView>(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .px_4()
-                .py_2()
+                .px_6()
+                .py_4()
                 .when_else(
                     items.is_empty(),
                     |el| {
@@ -468,8 +558,18 @@ pub fn render_grouped_list<V: GroupedListView>(
                     |el| {
                         el.flex()
                             .flex_col()
-                            .gap_1()
-                            .children(ungrouped_rows)
+                            .gap_2()
+                            .when(!ungrouped_rows.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_3()
+                                        .pb_2()
+                                        .children(ungrouped_rows),
+                                )
+                            })
                             .when_some(favorites_section, |el, (header, body)| {
                                 el.child(header).child(body)
                             })

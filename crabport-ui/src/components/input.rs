@@ -44,7 +44,7 @@
 
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::{Sizable, Size};
 
 use crate::color::*;
@@ -108,10 +108,29 @@ pub(crate) fn labeled_error_column(
 // StyledInput
 // ---------------------------------------------------------------------------
 
+/// Either a single-line [`InputState`] or a multi-line [`TextareaState`].
+#[derive(Clone)]
+pub enum StyledInputState {
+    Single(Entity<InputState>),
+    Multi(Entity<TextareaState>),
+}
+
+impl From<Entity<InputState>> for StyledInputState {
+    fn from(state: Entity<InputState>) -> Self {
+        Self::Single(state)
+    }
+}
+
+impl From<Entity<TextareaState>> for StyledInputState {
+    fn from(state: Entity<TextareaState>) -> Self {
+        Self::Multi(state)
+    }
+}
+
 #[derive(IntoElement)]
 pub struct StyledInput {
     id: SharedString,
-    state: Entity<InputState>,
+    state: StyledInputState,
     label: Option<SharedString>,
     prefix: Option<AnyElement>,
     suffix: Option<AnyElement>,
@@ -134,7 +153,9 @@ pub struct StyledInput {
 }
 
 impl StyledInput {
-    pub fn new(id: impl Into<SharedString>, state: Entity<InputState>) -> Self {
+    pub fn new(id: impl Into<SharedString>, state: impl Into<StyledInputState>) -> Self {
+        let state = state.into();
+        let multi_line = matches!(state, StyledInputState::Multi(_));
         Self {
             id: id.into(),
             state,
@@ -146,7 +167,7 @@ impl StyledInput {
             disabled: false,
             input_disabled: false,
             height: px(32.0),
-            multi_line: false,
+            multi_line,
             input_size: None,
         }
     }
@@ -336,14 +357,22 @@ impl RenderOnce for StyledInput {
                     .h_full()
                     .flex()
                     .when_else(multi_line, |el| el.items_start(), |el| el.items_center())
-                    .child(
-                        Input::new(&state)
+                    .child(match &state {
+                        StyledInputState::Single(state) => Input::new(state)
                             .appearance(false)
                             .bordered(false)
                             .disabled(input_disabled)
                             .when_some(input_size, |input, size| input.with_size(size))
-                            .when(multi_line, |input| input.h_full()),
-                    ),
+                            .when(multi_line, |input| input.h_full())
+                            .into_any_element(),
+                        StyledInputState::Multi(state) => Textarea::new(state)
+                            .appearance(false)
+                            .bordered(false)
+                            .disabled(input_disabled)
+                            .when_some(input_size, |input, size| input.with_size(size))
+                            .h_full()
+                            .into_any_element(),
+                    }),
             )
             .when_some(suffix_el, |el, s| el.child(s));
 

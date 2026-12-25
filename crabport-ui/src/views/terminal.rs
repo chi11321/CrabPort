@@ -1020,16 +1020,51 @@ impl TerminalView {
             // kept waking every terminal tab forever.
             let mut fade_rx = session_wakeup;
             cx.spawn(async move |_this, cx| {
-                while !overlay_fade.lock().fade_out_started {
+                loop {
+                    let (is_connected, is_local, already_fading, is_hidden) = {
+                        let ov = overlay_fade.lock();
+                        (
+                            ov.status == RemoteStatus::Connected,
+                            ov.status == RemoteStatus::Local,
+                            ov.fade_out_started,
+                            ov.hidden,
+                        )
+                    };
+                    if is_hidden {
+                        return;
+                    }
+                    if is_connected || is_local || already_fading {
+                        // Remote sessions dwell briefly on "✓ Connected" so the
+                        // user sees the confirmation before the 360ms dissolve
+                        // and right-panel glide-in start together in lockstep.
+                        // Local terminals fade out right away.
+                        if is_connected && !already_fading {
+                            smol::Timer::after(std::time::Duration::from_millis(180)).await;
+                            let mut ov = overlay_fade.lock();
+                            if ov.status != RemoteStatus::Connected || ov.hidden {
+                                continue;
+                            }
+                            ov.fade_out_started = true;
+                            drop(ov);
+                            dirty_fade.store(true, Ordering::Release);
+                            let _ = fade_entity.update(cx, |_, cx| cx.notify());
+                        }
+                        smol::Timer::after(std::time::Duration::from_millis(380)).await;
+                        let mut ov = overlay_fade.lock();
+                        if !ov.fade_out_started {
+                            continue;
+                        }
+                        ov.mark_hidden();
+                        drop(ov);
+                        dirty_fade.store(true, Ordering::Release);
+                        let _ = fade_entity.update(cx, |_, cx| cx.notify());
+                        return;
+                    }
                     if fade_rx.recv().await.is_err() {
                         // Backend gone; nothing left to fade.
                         return;
                     }
                 }
-                smol::Timer::after(std::time::Duration::from_millis(600)).await;
-                overlay_fade.lock().mark_hidden();
-                dirty_fade.store(true, Ordering::Release);
-                let _ = fade_entity.update(cx, |_, cx| cx.notify());
             })
             .detach();
         }
@@ -1051,16 +1086,16 @@ impl TerminalView {
         let overlay_dirty_pump = overlay.clone();
         let pump_entity = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| {
-            // One full revolution per ~900ms feels close to typical web
-            // loaders. At 120Hz that's ~2π/108 rad per tick, encoded as
-            // milliradians to keep the atomic integer-friendly.
+            // One full revolution per ~1.4s feels calm and unhurried on the
+            // SSH connecting screen. At 120Hz that's ~2π/168 rad per tick,
+            // encoded as milliradians to keep the atomic integer-friendly.
             const TWO_PI_MRAD: u32 = (std::f32::consts::TAU * 1000.0) as u32;
-            const TICKS_PER_REV: u32 = 108;
+            const TICKS_PER_REV: u32 = 168;
             const STEP_MRAD: u32 = TWO_PI_MRAD / TICKS_PER_REV;
-            // Log row fade-in duration. Must match the value used in
-            // `connection_overlay::render_connection_overlay` so the repaint
-            // loop keeps ticking for exactly as long as the transition runs.
-            const LOG_FADE_MS: u128 = 320;
+            // Log row fade-in duration. Must match `LOG_ROW_FADE_IN` in
+            // `connection_overlay::render_connection_overlay` (with a little
+            // slack) so the repaint loop keeps ticking for the full transition.
+            const LOG_FADE_MS: u128 = 460;
             // The 120 Hz cadence exists for animations (the spinner, log
             // fades). Once nothing is animating the pump drops to a slow tick:
             // it no longer needs to catch anything quickly, because every
@@ -1096,6 +1131,7 @@ impl TerminalView {
                     .logs
                     .iter()
                     .any(|e| now.duration_since(e.added_at).as_millis() < LOG_FADE_MS);
+                let fading_out = ov.is_fading_out();
                 let spinner_rotation = ov.spinner_rotation.clone();
                 drop(ov);
                 if spin {
@@ -1104,10 +1140,10 @@ impl TerminalView {
                     spinner_rotation.store(next, Ordering::Relaxed);
                     dirty_pump.store(true, Ordering::Release);
                 }
-                if logs_animating {
+                if logs_animating || fading_out {
                     dirty_pump.store(true, Ordering::Release);
                 }
-                fast_tick = spin || logs_animating;
+                fast_tick = spin || logs_animating || fading_out;
                 if dirty_pump.swap(false, Ordering::AcqRel) {
                     if pump_entity.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
@@ -1120,6 +1156,15 @@ impl TerminalView {
 
     pub fn monitor(&self) -> Option<&dyn CrabPortMonitor> {
         self.session.monitor()
+    }
+
+    /// Returns `true` once the connection overlay has either begun fading out
+    /// or is already hidden. Used by `layouts::content` to synchronize the
+    /// right-hand panel's glide-in with the overlay dissolve so the centered
+    /// "Connected" screen doesn't jump sideways while still opaque.
+    pub fn is_overlay_fading_or_hidden(&self) -> bool {
+        let ov = self.overlay.lock();
+        ov.fade_out_started || ov.hidden
     }
 
     pub fn allow_sftp(&self) -> bool {
@@ -1880,7 +1925,7 @@ impl TerminalView {
                         let new_query = input.read(cx).value().to_string();
                         this.on_search_query_changed(&new_query, cx);
                     }
-                    gpui_component::input::InputEvent::PressEnter { secondary } => {
+                    gpui_component::input::InputEvent::PressEnter { secondary, .. } => {
                         let dir = if *secondary {
                             search::SearchDirection::Prev
                         } else {
@@ -1899,7 +1944,7 @@ impl TerminalView {
         *self.selection.lock() = None;
         if let Some(state) = &self.search_state {
             // Focus the search input so typing goes straight into the query.
-            state.focus_handle(cx).focus(window);
+            state.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
@@ -1912,7 +1957,7 @@ impl TerminalView {
         self.search_query.clear();
         // Return keyboard focus to the terminal pane so the user can
         // resume typing immediately after closing the search.
-        self.focus_handle.focus(window);
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -2817,6 +2862,8 @@ impl Render for TerminalView {
                                 let _ = shaped.paint(
                                     point(bounds.origin.x, y),
                                     line_height,
+                                    TextAlign::Left,
+                                    None,
                                     window,
                                     cx,
                                 );
@@ -2880,6 +2927,8 @@ impl Render for TerminalView {
                             let _ = shaped.paint(
                                 point(cb.origin.x, cb.origin.y),
                                 line_height,
+                                TextAlign::Left,
+                                None,
                                 window,
                                 cx,
                             );
@@ -2908,7 +2957,7 @@ impl Render for TerminalView {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .on_scroll_wheel({
+                    .on_scroll({
                         let session = session_c.clone();
                         let needs_repaint = needs_repaint.clone();
                         let entity = entity.clone();
@@ -3264,7 +3313,8 @@ impl Render for TerminalView {
                         .w(px(16.0))
                         .child(
                             gpui_component::scroll::Scrollbar::vertical(&scrollbar_handle)
-                                .scrollbar_show(gpui_component::scroll::ScrollbarShow::Hover),
+                                .viewport_from_layout()
+                                .mode(gpui_component::scroll::ScrollbarMode::Hover),
                         ),
                 )
             })

@@ -14,7 +14,7 @@
 use std::rc::Rc;
 
 use gpui::*;
-use gpui_component::input::InputState;
+use gpui_component::input::{InputState, TextareaState};
 use rust_i18n::t;
 
 use crabport_core::credential::{GroupEntry, GroupKind};
@@ -75,7 +75,7 @@ pub struct SnippetFormState {
     /// Created with `.multi_line(true)` so the underlying InputState is a
     /// textarea. The `StyledInput` also receives `.multi_line(true).rows(5)`
     /// at render time to size the shell.
-    pub command_input: Entity<InputState>,
+    pub command_input: Entity<TextareaState>,
     /// Open/close animation state. `true` while the overlay is visible
     /// (drives the backdrop fade + dialog slide-in transition).
     pub open: bool,
@@ -100,7 +100,7 @@ pub struct SnippetFormState {
 impl SnippetFormState {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx));
-        let command_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let command_input = cx.new(|cx| TextareaState::new(window, cx));
         let group_search_input = cx.new(|cx| InputState::new(window, cx));
 
         Self {
@@ -228,7 +228,7 @@ pub struct SnippetFormView {
     open: bool,
     editing: bool,
     name_input: Entity<InputState>,
-    command_input: Entity<InputState>,
+    command_input: Entity<TextareaState>,
     errors: SnippetValidationErrors,
     group_id: Option<i64>,
     group_dropdown_open: bool,

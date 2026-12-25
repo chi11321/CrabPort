@@ -12,7 +12,7 @@ crabport-ssh = { path = "../crabport-ssh" }
 crabport-sftp = { path = "../crabport-sftp" }
 crabport-telnet = { path = "../crabport-telnet" }
 crabport-serial = { path = "../crabport-serial" }
-gpui = { version = "0.2", default-features = false, features = ["font-kit"] }
+gpui = { version = "0.3", default-features = false }
 alacritty_terminal = { git = "https://github.com/zed-industries/alacritty", rev = "fcf32feacb367b75ec84dd40f041e4fd411d3cc1" }
 parking_lot = "0.12"
 smol = "2.0.2"
@@ -23,11 +23,9 @@ async-channel = "2.5"
 # Used by the AI panel's SFTP tools to await a transfer's completion event
 # (the same broadcast the terminal view and session already consume).
 async-broadcast = "0.7"
-# Pinned to the upstream fix for settled persistent animations (0.2.64):
-# https://github.com/chi11321/gpui-animation/tree/fix/settled-persistent-animations
-# Once 0.2.64 is published this becomes `gpui-animation = "0.2.64"`.
-gpui-animation = { git = "https://github.com/chi11321/gpui-animation", rev = "75bd41bea2b9bcaea159ed235e920f5740592bfb" }
-gpui-component = "0.5"
+# Declarative VSync-driven animation engine with springs & Presence.
+gpui-animation = "0.3"
+gpui-component = "1.1"
 rust-i18n = "3"
 lru = "0.12"
 rustc-hash = "2"

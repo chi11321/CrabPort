@@ -25,7 +25,7 @@ use std::sync::{
     atomic::{AtomicI32, Ordering},
 };
 
-use gpui::{Pixels, Point, Size, point, px};
+use gpui::{Bounds, Pixels, Point, Size, point, px};
 use gpui_component::scroll::ScrollbarHandle;
 use parking_lot::Mutex;
 
@@ -156,6 +156,21 @@ impl ScrollbarHandle for TerminalScrollbarHandle {
             width: px(0.0),
             height: px((history + visible) * f32::from(lh)),
         }
+    }
+
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        let lh = *self.line_height.lock();
+        if lh <= px(0.0) {
+            return Bounds::default();
+        }
+        let visible = self.visible_rows.load(Ordering::Relaxed).max(1) as f32;
+        Bounds::new(
+            Point::default(),
+            Size {
+                width: px(0.0),
+                height: px(visible * f32::from(lh)),
+            },
+        )
     }
 
     fn start_drag(&self) {

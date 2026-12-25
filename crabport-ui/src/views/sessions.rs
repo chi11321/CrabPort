@@ -9,13 +9,12 @@ use crabport_core::credential::GroupKind;
 
 use crate::app::CrabportApp;
 use crate::color::*;
-use crate::components::button::Button;
 use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
 use crate::components::dialog::AlertController;
-use crate::components::list_row::{favorite_star, interactive_row};
-use crate::motion::RADIUS_SM;
+use crate::components::list_row::{favorite_star, interactive_card, mono_font};
+use crate::motion::{RADIUS_MD, RADIUS_SM};
 use crate::views::collection::{GroupedListView, render_grouped_list};
 use crate::views::group_rename::{GroupRenameState, GroupRenameView};
 
@@ -240,17 +239,18 @@ impl GroupedListView for SessionsView {
     fn render_header_actions(&self, _cx: &mut Context<Self>) -> Vec<AnyElement> {
         let on_import = self.on_import.clone();
         vec![
-            Button::new("hosts-import-ssh-btn")
-                .icon("icons/download.svg")
-                .w_auto()
-                .px_2()
-                .child(t!("sessions.import_ssh").to_string())
-                .on_click(move |_event, window, cx| {
+            crate::views::collection::header_action_button(
+                "hosts-import-ssh-btn",
+                "icons/download.svg",
+                t!("sessions.import_ssh").to_string(),
+                crate::views::collection::HeaderButtonKind::Secondary,
+                move |_event, window, cx| {
                     if let Some(callback) = on_import.as_ref() {
                         callback(window, cx);
                     }
-                })
-                .into_any_element(),
+                },
+            )
+            .into_any_element(),
         ]
     }
 
@@ -361,56 +361,12 @@ fn host_row(
 
     let on_connect_for_dblclick = on_connect.clone();
 
-    // Kind badge label + accent color. Serial uses "R" (serial port)
-    // rather than "S" so it doesn't collide with SSH at a single glance.
-    let (kind_letter, kind_color) = match host.kind {
-        ConnectionKind::SSH => ("S", kind_ssh_color()),
-        ConnectionKind::Telnet => ("T", kind_telnet_color()),
-        ConnectionKind::Serial => ("R", kind_serial_color()),
+    // Protocol icon, label, and accent tint.
+    let (kind_icon, kind_label, kind_color) = match host.kind {
+        ConnectionKind::SSH => ("icons/square-terminal.svg", "SSH", kind_ssh_color()),
+        ConnectionKind::Telnet => ("icons/server.svg", "Telnet", kind_telnet_color()),
+        ConnectionKind::Serial => ("icons/cpu.svg", "Serial", kind_serial_color()),
     };
-
-    // Host info (kind badge + name + address)
-    let info = div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .min_w_0()
-        .flex_1()
-        // Kind badge (single letter, color-coded)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_5()
-                .rounded(RADIUS_SM)
-                .bg(rgba((kind_color << 8) | 0x22))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(kind_color))
-                .child(kind_letter.to_string()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(text_primary()))
-                        .child(host.name.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .child(format!("{}@{}:{}", host.username, host.host, host.port)),
-                ),
-        )
-        .into_any_element();
 
     let star = favorite_star(
         "host",
@@ -428,8 +384,127 @@ fn host_row(
     )
     .into_any_element();
 
-    interactive_row(
+    let sftp_quick_btn: Option<AnyElement> =
+        (host_kind == ConnectionKind::SSH && is_highlighted).then(|| {
+            let on_sftp = on_sftp_connect.clone();
+            div()
+                .id(ElementId::Name(
+                    format!(
+                        "host-sftp-{}{}",
+                        host_id,
+                        if is_favorite_copy { "-fav" } else { "" }
+                    )
+                    .into(),
+                ))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size_6()
+                .rounded(RADIUS_SM)
+                .hover(|s| s.bg(rgb(btn_bg_hover())))
+                .child(
+                    svg()
+                        .path("icons/folder.svg")
+                        .size_3p5()
+                        .text_color(rgb(text_muted())),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    if let Some(ref cb) = on_sftp {
+                        cb(host_id, w, cx);
+                    }
+                })
+                .into_any_element()
+        });
+
+    let address_text = match host.kind {
+        ConnectionKind::Serial => host.host.clone(),
+        _ if host.username.is_empty() => format!("{}:{}", host.host, host.port),
+        _ => format!("{}@{}:{}", host.username, host.host, host.port),
+    };
+
+    // Termius-style card top row: protocol icon tile + host title & kind tag + actions.
+    let header_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2p5()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size_8()
+                .rounded(RADIUS_MD)
+                .bg(rgba((kind_color << 8) | 0x1A))
+                .border_1()
+                .border_color(rgba((kind_color << 8) | 0x38))
+                .child(svg().path(kind_icon).size_4().text_color(rgb(kind_color))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(text_primary()))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(host.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(kind_color))
+                        .opacity(0.85)
+                        .child(kind_label),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .children(sftp_quick_btn)
+                .child(star),
+        )
+        .into_any_element();
+
+    // Recessed monospace endpoint strip.
+    let endpoint_row = div()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded(RADIUS_SM)
+        .bg(rgb(bg_base()))
+        .border_1()
+        .border_color(rgb(border()))
+        .font_family(mono_font())
+        .text_xs()
+        .text_color(rgb(text_muted()))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
+        .child(address_text)
+        .into_any_element();
+
+    interactive_card(
         row_id,
+        px(280.0),
         is_highlighted,
         entity.clone(),
         (host_id, is_favorite_copy),
@@ -571,6 +646,6 @@ fn host_row(
                 }
             })
         },
-        vec![info, star],
+        vec![header_row, endpoint_row],
     )
 }

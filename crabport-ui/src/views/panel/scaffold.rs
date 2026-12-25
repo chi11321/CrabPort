@@ -18,13 +18,14 @@ use gpui::*;
 use gpui_animation::animation::{AnimatedWrapper, TransitionExt};
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::InputState;
-use gpui_component::scroll::{Scrollbar, ScrollbarShow};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use rust_i18n::t;
 
 use crate::color::*;
 use crate::components::input::StyledInput;
+use crate::components::list_row::mono_font;
 use crate::components::tooltip::TooltipController;
-use crate::motion::{EASE_STANDARD, RADIUS_MD, duration_fast};
+use crate::motion::{EASE_OUT, EASE_STANDARD, RADIUS_MD, RADIUS_SM, duration_fast};
 
 /// Common list-panel view state: the lazily-created search input, the
 /// current query, the virtual-list scroll handle, and the hovered row.
@@ -159,7 +160,9 @@ pub fn panel_shell(
     search_input: Option<Entity<InputState>>,
     search_row: SearchRow,
     is_empty: bool,
+    empty_icon: &'static str,
     empty_text: String,
+    footer_text: Option<String>,
     list: impl IntoElement,
     scroll_handle: &VirtualListScrollHandle,
 ) -> Div {
@@ -171,7 +174,6 @@ pub fn panel_shell(
         .overflow_hidden()
         .flex()
         .flex_col()
-        .px_2()
         // Search input, separated from the list by a hairline so the two
         // regions read as one surface with a rule — not two stacked cards.
         .when_some(search_input, |el, input| {
@@ -183,8 +185,8 @@ pub fn panel_shell(
             );
             el.child(
                 div()
-                    .pt_2()
-                    .pb_2()
+                    .px_2()
+                    .py_2()
                     .border_b_1()
                     .border_color(rgb(border()))
                     .child(match search_row {
@@ -200,8 +202,7 @@ pub fn panel_shell(
                     }),
             )
         })
-        // List + scrollbar, or empty-state placeholder. The scrollbar floats
-        // over the list area instead of belonging to a bordered container.
+        // List + scrollbar, or empty-state placeholder.
         .when_else(
             is_empty,
             |el| {
@@ -213,18 +214,29 @@ pub fn panel_shell(
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap_2()
+                        .gap_2p5()
+                        .px_4()
                         .child(
-                            svg()
-                                .path("icons/folder.svg")
-                                .size(px(16.0))
-                                .text_color(rgb(text_muted()))
-                                .opacity(0.5),
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size_8()
+                                .rounded(RADIUS_MD)
+                                .bg(rgb(surface_hover()))
+                                .border_1()
+                                .border_color(rgb(border()))
+                                .child(
+                                    svg()
+                                        .path(empty_icon)
+                                        .size_4()
+                                        .text_color(rgb(text_muted())),
+                                ),
                         )
                         .child(
                             div()
                                 .text_color(rgb(text_muted()))
-                                .text_sm()
+                                .text_xs()
                                 .child(empty_text),
                         ),
                 )
@@ -235,7 +247,8 @@ pub fn panel_shell(
                         .relative()
                         .flex_1()
                         .min_h_0()
-                        .pt_1()
+                        .px_2()
+                        .py_1p5()
                         .child(list)
                         .child(
                             div()
@@ -243,15 +256,36 @@ pub fn panel_shell(
                                 .top_0()
                                 .right_0()
                                 .bottom_0()
-                                .w(px(16.0))
+                                .w(px(12.0))
                                 .child(
                                     Scrollbar::vertical(&scroll_handle)
-                                        .scrollbar_show(ScrollbarShow::Hover),
+                                        .viewport_from_layout()
+                                        .mode(ScrollbarMode::Hover),
                                 ),
                         ),
                 )
             },
         )
+        // Compact Ghostty-style status footer.
+        .when_some(footer_text, |el, text| {
+            el.child(
+                div()
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .border_t_1()
+                    .border_color(rgb(border()))
+                    .bg(rgb(bg_tab_bar()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .font_family(mono_font())
+                    .text_xs()
+                    .text_color(rgb(text_muted()))
+                    .child(text),
+            )
+        })
 }
 
 /// Accessor for a panel's hovered-row slot. Returning `None` skips the
@@ -312,17 +346,15 @@ pub fn row_hover_chrome<V: 'static>(
         .transition_when_else(
             is_highlighted,
             duration_fast(),
-            EASE_STANDARD,
-            |el| el.bg(rgba((surface_hover() << 8) | 0x60)),
+            EASE_OUT,
+            |el| el.bg(rgb(surface_hover())),
             |el| el.bg(rgba((surface_hover() << 8) | 0x00)),
         )
 }
 
-/// The absolutely-positioned button strip overlaid on a row's right edge,
-/// layered above the row text with a transparent background so the buttons
-/// don't displace the text when they fade in. The container is a
-/// `Stateful<Div>` (has an id) so it supports `with_transition` +
-/// `transition_when_else` for a smooth opacity ease on row hover.
+/// The absolutely-positioned floating action pill overlaid on a row's right
+/// edge. Uses a solid elevated surface + hairline border so buttons stay
+/// legible over long command lines without visual clash.
 pub fn hover_button_strip(
     id: String,
     is_hovered: bool,
@@ -332,28 +364,38 @@ pub fn hover_button_strip(
         .id(ElementId::Name(id.clone().into()))
         .absolute()
         .top_0()
-        .right_0()
+        .right_1p5()
         .bottom_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap_0p5()
-        .pr_2()
-        .bg(rgba(0x00000000))
         .opacity(0.0)
         .with_transition(ElementId::Name(id.into()))
         .transition_when_else(
             is_hovered,
             duration_fast(),
-            EASE_STANDARD,
+            EASE_OUT,
             |el| el.opacity(1.0),
             |el| el.opacity(0.0),
         )
-        .children(buttons)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .px_1()
+                .py_0p5()
+                .rounded(RADIUS_SM)
+                .bg(rgb(surface_active()))
+                .border_1()
+                .border_color(rgb(border()))
+                .children(buttons),
+        )
 }
 
 /// The ghost icon button used in panel rows and toolbars: a transparent
-/// square that eases to `surface_hover` on hover, with a tooltip and a
+/// square that eases to `btn_bg_hover` on hover, with a tooltip and a
 /// click action. `size` is the button square in px (20 for row buttons,
 /// 24 for the history toolbar's refresh); the icon is always 13 px.
 pub fn panel_icon_button(
@@ -373,8 +415,9 @@ pub fn panel_icon_button(
         .size(px(size))
         .when(flex_shrink0, |el| el.flex_shrink_0())
         .rounded(px(4.0))
+        .cursor_pointer()
         .bg(rgba(0x00000000))
-        .with_transition(ElementId::Name(id.into()))
+        .with_transition(id.clone())
         .on_hover(move |hovered, w, cx| {
             if let Some(ref tc) = tooltip {
                 if *hovered {
@@ -390,7 +433,7 @@ pub fn panel_icon_button(
         })
         .transition_on_hover(duration_fast(), EASE_STANDARD, |hovered, el| {
             if *hovered {
-                el.bg(rgb(surface_hover()))
+                el.bg(rgb(btn_bg_hover()))
             } else {
                 el.bg(rgba(0x00000000))
             }
@@ -400,6 +443,6 @@ pub fn panel_icon_button(
             svg()
                 .path(icon_path)
                 .size(px(13.0))
-                .text_color(rgb(text_muted())),
+                .text_color(rgb(text_primary())),
         )
 }

@@ -1,6 +1,7 @@
 use crate::color::*;
 use crate::motion::{
-    EASE_STANDARD, RADIUS_MD, RADIUS_XS, duration_fast, duration_moderate, duration_slow,
+    EASE_STANDARD, RADIUS_MD, RADIUS_XS, SPRING_POPOVER, duration_fast, duration_moderate,
+    duration_slower,
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
@@ -588,8 +589,8 @@ impl RenderOnce for Dropdown {
             .with_transition(menu_id)
             .transition_when_else(
                 is_open,
-                duration_slow(),
-                EASE_STANDARD,
+                duration_slower(),
+                SPRING_POPOVER,
                 move |state| state.h(menu_h).opacity(1.),
                 move |state| state.h(px(0.)).opacity(0.),
             )

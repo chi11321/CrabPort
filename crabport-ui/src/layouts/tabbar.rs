@@ -38,11 +38,10 @@ pub fn render_tab_bar(
     };
 
     // Width reserved on the right edge for the `+` button (and, on non-macOS,
-    // the window controls). The scrollable tabs region insets its right side
-    // by this amount so its content never slides under the pinned controls.
+    // the 5 window control buttons: About, Settings, Min, Max, Close).
     let right_reserve = if HAS_CLIENT_CONTROLS {
-        // 3 control buttons (w_9 = 36px each) + gaps + right padding
-        px(36.0 * 3.0 + 4.0 * 3.0 + 8.0 + 36.0 + 4.0)
+        // 6 buttons (w_9 = 36px each) + 5 gaps (4px) + right padding (8px)
+        px(36.0 * 6.0 + 4.0 * 5.0 + 8.0)
     } else {
         // + button (w_9 = 36px) + gap + right padding
         px(36.0 + 4.0 + 8.0)
@@ -72,35 +71,16 @@ pub fn render_tab_bar(
                 crate::components::window_controls::toggle_maximize(window);
             }
         })
-        // Register the whole tab bar as a window-drag region on
-        // Windows/Linux so the user can drag the window by grabbing any
-        // empty area of the bar (left gutter, gaps between tabs, gap
-        // before the `+` button, gap before the window controls) —
-        // mirroring how a native title bar behaves. Buttons (tabs,
-        // `+`, window controls) call [`InteractiveElement::occlude_mouse`]
-        // so their hitboxes block this drag-region hitbox beneath them,
-        // keeping their clicks working under Windows' `WM_NCHITTEST`.
-        //
-        // macOS is excluded because `window_control_area` is a no-op
-        // there (GPUI's `on_hit_test_window_control` is empty on
-        // macOS) — macOS already provides drag via the transparent
-        // system title bar + `traffic_light_position`.
-        //
-        // `occlude_mouse` is what makes the drag region *itself* a
-        // `BlockMouse` hitbox. This stops GPUI's `hit_test` from also
-        // collecting ancestor hitboxes (notably the `app-root` div with
-        // `.track_focus(...)`). Without it, that ancestor's hitbox would
-        // be in `mouse_hit_test.ids`, its `track_focus` mouse-down handler
-        // would call `window.prevent_default()`, and gpui's
-        // `WM_NCLBUTTONDOWN` handler would see `default_prevented = true`,
-        // return `Some(0)`, and cancel the native `HTCAPTION` drag (and
-        // the double-click maximize). Drag-region buttons painted above
-        // this bar still call `occlude_mouse` themselves, so they win the
-        // hit-test via the reverse iteration and their clicks fire as
-        // before.
-        .when(cfg!(not(target_os = "macos")), |el| {
-            el.window_control_area(WindowControlArea::Drag).occlude()
-        })
+        // Note: on Windows/Linux we do NOT register `WindowControlArea::Drag`
+        // on the outer `#tabbar` container itself. In GPUI 0.3,
+        // `on_hit_test_window_control` scans `window_control_hitboxes` in
+        // paint order (parent first) against `mouse_hit_test.ids`; placing
+        // `Drag` on the parent would either swallow tab clicks (if tabs use
+        // `block_mouse_except_scroll`) or block wheel scrolling over tabs (if
+        // tabs use `occlude`). Instead, the trailing `flex_1` spacer inside
+        // `#tabbar-scroll` registers `WindowControlArea::Drag` + `.occlude()`,
+        // so empty tab-bar space drags natively while tabs stay both
+        // clickable and wheel-scrollable.
         // --- Scrollable tabs layer -----------------------------------------
         // Occupies the full tab-bar width but is inset on the right by
         // `right_reserve` so its scrollable content never slides under the
@@ -150,35 +130,41 @@ pub fn render_tab_bar(
                     let tab_id = tab.id;
                     let wrapper_id = ElementId::Name(format!("tab-wrapper-{}", tab.id).into());
                     let on_close = on_close.clone();
+                    let tab_icon = match tab.kind {
+                        TabKind::Home => "icons/monitor-cloud.svg",
+                        TabKind::Sftp => "icons/folder.svg",
+                        TabKind::Terminal => "icons/square-terminal.svg",
+                    };
+                    // Ghostty-style stable tab widths: no resizing jump when
+                    // switching between tabs.
+                    let tab_width = match tab.kind {
+                        TabKind::Home | TabKind::Sftp => px(104.0),
+                        TabKind::Terminal => px(164.0),
+                    };
                     div()
-                        .id(wrapper_id.clone())
+                        .id(wrapper_id)
+                        .relative()
                         .flex()
                         .items_center()
                         .flex_shrink_0()
-                        .with_transition(wrapper_id)
-                        .transition_when_else(
-                            is_active,
-                            duration_base(),
-                            EASE_LINEAR,
-                            |el| el.w_48(),
-                            |el| el.w_24(),
-                        )
+                        .w(tab_width)
                         .child({
                             let mut btn =
                                 Button::new(ElementId::Name(format!("tab-{}", tab.id).into()))
                                     .tab()
                                     .selected(is_active)
+                                    .icon(tab_icon)
+                                    .bg_selected(bg_base())
                                     .child(tab.title.clone())
-                                    .h_9()
+                                    .h_8()
                                     .w_full()
-                                    .border_0()
-                                    .px_3()
-                                    .text_sm()
-                                    // Block the tab-bar drag region beneath
-                                    // the tab so clicking the tab activates it
-                                    // instead of starting a window drag on
-                                    // Windows/Linux.
-                                    .occlude_mouse()
+                                    .when_else(
+                                        is_active,
+                                        |b| b.border_1().border_color(border()),
+                                        |b| b.border_0(),
+                                    )
+                                    .px_2p5()
+                                    .text_xs()
                                     .on_click(move |_e, _w, cx| {
                                         h2.update(cx, |app, _| {
                                             app.activate_tab(tab_id);
@@ -193,7 +179,32 @@ pub fn render_tab_bar(
                             }
                             btn
                         })
-                })),
+                }))
+                // Empty trailing drag strip inside the tab bar so the user
+                // can drag / double-click-maximize from the blank space after
+                // the tabs without sitting behind the tab chips themselves.
+                .when(cfg!(not(target_os = "macos")), |el| {
+                    el.child(
+                        div()
+                            .id("tabbar-drag-spacer")
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .window_control_area(WindowControlArea::Drag)
+                            .occlude()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_: &MouseDownEvent, window, _cx| {
+                                    crate::components::window_controls::start_window_move(window);
+                                },
+                            )
+                            .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, _| {
+                                if event.click_count == 2 {
+                                    crate::components::window_controls::toggle_maximize(window);
+                                }
+                            }),
+                    )
+                }),
         )
         // --- Pinned right layer --------------------------------------------
         // `+` button and (on Windows/Linux) window controls, absolutely

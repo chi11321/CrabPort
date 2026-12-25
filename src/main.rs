@@ -3,7 +3,6 @@ use crabport_ui::app::{open_main_window, reopen_main_window_if_closed};
 use crabport_ui::app_state::AppState;
 use crabport_ui::assets::CrabportAssets;
 use crabport_ui::keybinds;
-use gpui::*;
 
 /// Work around a crash on WSL2.
 ///
@@ -45,7 +44,7 @@ fn main() {
     #[cfg(not(debug_assertions))]
     let _single_instance_guard = AppState::acquire_single_instance_lock();
 
-    let app = Application::new().with_assets(CrabportAssets::new());
+    let app = gpui_platform::application().with_assets(CrabportAssets::new());
     // macOS: re-open the main window when the user clicks the Dock icon
     // while no windows are visible. Maps to the AppKit delegate method
     // `applicationShouldHandleReopen:hasVisibleWindows:` — GPUI only

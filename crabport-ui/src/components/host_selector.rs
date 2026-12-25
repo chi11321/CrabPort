@@ -216,7 +216,6 @@ fn render_dialog(
         .flex_col()
         .overflow_hidden()
         .opacity(0.0)
-        .mt(px(-16.0))
         .when(is_open, |el| {
             el.on_click(|_, _, cx| {
                 cx.stop_propagation();
@@ -227,8 +226,8 @@ fn render_dialog(
             is_open,
             duration_base(),
             EASE_LINEAR,
-            |el| el.opacity(1.0).mt_0(),
-            |el| el.opacity(0.0).mt(px(-16.0)),
+            |el| el.opacity(1.0),
+            |el| el.opacity(0.0),
         )
         // --- Search bar ---
         .child(

@@ -1,5 +1,5 @@
 use crate::components::segmented_control::{Segment, SegmentedControl};
-use crate::motion::{EASE_STANDARD, duration_slower};
+use crate::motion::{EASE_OUT, SPRING_SMOOTH, duration_slower};
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
 
@@ -211,7 +211,7 @@ impl RenderOnce for Tabs {
                 .transition_when_else(
                     is_active,
                     duration_slower(),
-                    EASE_STANDARD,
+                    EASE_OUT,
                     |state| state.opacity(1.),
                     |state| state.opacity(0.),
                 )
@@ -245,7 +245,7 @@ impl RenderOnce for Tabs {
             track = track.transition_when_else(
                 active == i,
                 duration_slower(),
-                EASE_STANDARD,
+                SPRING_SMOOTH,
                 move |state| state.left(target),
                 |state| state,
             );
@@ -274,7 +274,7 @@ impl RenderOnce for Tabs {
                 sizing = sizing.transition_when_else(
                     active == i,
                     duration_slower(),
-                    EASE_STANDARD,
+                    SPRING_SMOOTH,
                     move |state| state.h(h).max_h(h),
                     |state| state,
                 );
@@ -290,7 +290,7 @@ impl RenderOnce for Tabs {
                 area = area.transition_when_else(
                     active == i,
                     duration_slower(),
-                    EASE_STANDARD,
+                    SPRING_SMOOTH,
                     move |state| state.max_h(h),
                     |state| state,
                 );

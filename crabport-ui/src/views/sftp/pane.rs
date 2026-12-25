@@ -452,6 +452,7 @@ pub(crate) fn render_scrollbar_overlay(
         .w(px(16.0))
         .child(
             Scrollbar::vertical(scroll_handle)
-                .scrollbar_show(gpui_component::scroll::ScrollbarShow::Hover),
+                .viewport_from_layout()
+                .mode(gpui_component::scroll::ScrollbarMode::Hover),
         )
 }

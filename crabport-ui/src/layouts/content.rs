@@ -290,16 +290,8 @@ pub fn render_content(
                         .child(div().text_color(rgb(text_muted())).child("Terminal"))
                         .into_any_element()
                 };
-                // Floating split-action buttons (top-right of the terminal
-                // content area). "Split Right" / "Split Down" create a new
-                // local-PTY pane; disabled when there's no terminal yet.
-                let has_term =
-                    terminal_views.get(&tab_id).is_some() || split_trees.get(&tab_id).is_some();
-                let handle_split_r = handle.clone();
-                let handle_split_d = handle.clone();
-                let handle_panel = handle.clone();
                 // Read the active terminal view's search state so the search
-                // bar can float above the split/panel buttons.
+                // bar can float at the top-right corner when opened.
                 let term_view = terminal_views.get(&tab_id).cloned();
                 let (search_visible, search_state, search_active, search_total) = match &term_view {
                     Some(entity) => entity.read_with(cx, |view, _cx| {
@@ -372,7 +364,8 @@ pub fn render_content(
                             on_drop_cb(drag, cx);
                         })
                     })
-                    .when(has_term, |el| {
+                    .when_some(search_state, |el, state| {
+                        let handle = handle.clone();
                         el.child(
                             div()
                                 .absolute()
@@ -381,104 +374,37 @@ pub fn render_content(
                                 .flex()
                                 .flex_col()
                                 .items_end()
-                                .gap_1()
-                                // Occlude so mouse-down on the split buttons
-                                // doesn't fall through to the terminal pane
-                                // underneath (which would re-focus that pane
-                                // and make `split_active_pane` target the
-                                // wrong pane).
                                 .occlude()
-                                // Search bar — right-aligned, slides down
-                                // from the top-right corner with a height
-                                // animation. Only the split/panel buttons
-                                // below are displaced.
-                                .when_some(search_state, |el, state| {
-                                    let handle = handle.clone();
-                                    el.child(crate::views::terminal::search::render_search_bar(
-                                        &state,
-                                        search_visible,
-                                        search_active,
-                                        search_total,
-                                        {
-                                            let handle = handle.clone();
-                                            move |dir, _w, cx| {
-                                                handle.update(cx, |app, cx| {
-                                                    if let Some(view) = app.terminal_views.get(&tab_id) {
-                                                        view.update(cx, |v, cx| {
-                                                            v.advance_match(*dir, cx);
-                                                        });
-                                                    }
-                                                });
-                                            }
-                                        },
-                                        {
-                                            let handle = handle.clone();
-                                            move |_w, cx| {
-                                                handle.update(cx, |app, cx| {
-                                                    if let Some(view) = app.terminal_views.get(&tab_id) {
-                                                        view.update(cx, |v, cx| {
-                                                            v.close_search(_w, cx);
-                                                        });
-                                                    }
-                                                });
-                                            }
-                                        },
-                                    ))
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap_1()
-                                        .child(render_split_button(
-                                            "term-split-right",
-                                            "icons/columns-2.svg",
-                                            t!("terminal.split_right").to_string(),
-                                            ctx.tooltip.clone(),
-                                            {
-                                                let handle = handle_split_r.clone();
-                                                move |_w, cx| {
-                                                    handle.update(cx, |app, cx| {
-                                                        app.split_active_pane(
-                                                            crate::views::terminal::split::SplitDir::Vertical,
-                                                            cx,
-                                                        );
+                                .child(crate::views::terminal::search::render_search_bar(
+                                    &state,
+                                    search_visible,
+                                    search_active,
+                                    search_total,
+                                    {
+                                        let handle = handle.clone();
+                                        move |dir, _w, cx| {
+                                            handle.update(cx, |app, cx| {
+                                                if let Some(view) = app.terminal_views.get(&tab_id) {
+                                                    view.update(cx, |v, cx| {
+                                                        v.advance_match(*dir, cx);
                                                     });
                                                 }
-                                            },
-                                        ))
-                                        .child(render_split_button(
-                                            "term-split-down",
-                                            "icons/rows-2.svg",
-                                            t!("terminal.split_down").to_string(),
-                                            ctx.tooltip.clone(),
-                                            {
-                                                let handle = handle_split_d.clone();
-                                                move |_w, cx| {
-                                                    handle.update(cx, |app, cx| {
-                                                        app.split_active_pane(
-                                                            crate::views::terminal::split::SplitDir::Horizontal,
-                                                            cx,
-                                                        );
+                                            });
+                                        }
+                                    },
+                                    {
+                                        let handle = handle.clone();
+                                        move |_w, cx| {
+                                            handle.update(cx, |app, cx| {
+                                                if let Some(view) = app.terminal_views.get(&tab_id) {
+                                                    view.update(cx, |v, cx| {
+                                                        v.close_search(_w, cx);
                                                     });
                                                 }
-                                            },
-                                        ))
-                                        .child(render_split_button(
-                                            "term-toggle-panel",
-                                            "icons/panel-right.svg",
-                                            t!("terminal.toggle_panel").to_string(),
-                                            ctx.tooltip.clone(),
-                                            {
-                                                let handle = handle_panel.clone();
-                                                move |_w, cx| {
-                                                    handle.update(cx, |app, cx| {
-                                                        app.toggle_right_panel(active_tab_id, cx);
-                                                    });
-                                                }
-                                            },
-                                        )),
-                                ),
+                                            });
+                                        }
+                                    },
+                                )),
                         )
                     })
                     .into_any_element()
@@ -582,10 +508,19 @@ pub fn render_content(
     // The user can still toggle the panel closed via the toolbar button even
     // when the session is ready — `panel_open` (defaulting to true) is
     // AND-ed with the readiness check so the panel never appears mid-connect.
+    // For remote sessions, wait until the connection overlay starts dissolving
+    // (after its brief "✓ Connected" beat) so the right panel glides open in
+    // lockstep with the fade-out instead of slamming in while the overlay is
+    // still opaque and jerking the centered status sideways.
+    let overlay_ready = sftp_term
+        .as_ref()
+        .map(|entity| entity.read_with(cx, |view, _| view.is_overlay_fading_or_hidden()))
+        .unwrap_or(true);
     let panel_show = is_terminal
         && panel_open
         && match status {
-            RemoteStatus::Connected | RemoteStatus::Local => true,
+            RemoteStatus::Connected => overlay_ready,
+            RemoteStatus::Local => true,
             RemoteStatus::Connecting => !is_remote,
             RemoteStatus::Disconnected => false,
         };
@@ -998,14 +933,73 @@ pub fn render_content(
             // `render` method, and GPUI forbids nested reads of the same
             // entity ("cannot read while it is already being updated").
             Some(ctx.context_menu.clone()),
-            // SFTP tab: inject the "transfer history" toggle button as a
-            // trailing element so it appears in the toolbar without the
-            // terminal toolbar knowing about SFTP. Terminal tabs pass an
-            // empty vec (no trailing buttons).
+            // Trailing right-aligned toolbar controls:
+            // - SFTP tab: transfer history toggle.
+            // - Terminal tabs: split-right, split-down, and side-panel toggle
+            //   (moved off the terminal canvas into the bottom status bar so
+            //   they never overlap shell output).
             if is_sftp_tab {
                 let transfers = ctx.transfers.clone();
                 let on = transfers.read_with(cx, |c, _| c.is_open());
                 vec![crate::views::sftp::render_transfers_toggle(transfers, on).into_any_element()]
+            } else if is_terminal
+                && (terminal_views.contains_key(&active_tab_id)
+                    || split_trees.contains_key(&active_tab_id))
+            {
+                let handle_split_r = handle.clone();
+                let handle_split_d = handle.clone();
+                let handle_panel = handle.clone();
+                vec![
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(render_toolbar_action_button(
+                            "term-split-right",
+                            "icons/columns-2.svg",
+                            t!("terminal.split_right").to_string(),
+                            false,
+                            ctx.tooltip.clone(),
+                            move |_w, cx| {
+                                handle_split_r.update(cx, |app, cx| {
+                                    app.split_active_pane(SplitDir::Vertical, cx);
+                                });
+                            },
+                        ))
+                        .child(render_toolbar_action_button(
+                            "term-split-down",
+                            "icons/rows-2.svg",
+                            t!("terminal.split_down").to_string(),
+                            false,
+                            ctx.tooltip.clone(),
+                            move |_w, cx| {
+                                handle_split_d.update(cx, |app, cx| {
+                                    app.split_active_pane(SplitDir::Horizontal, cx);
+                                });
+                            },
+                        ))
+                        .child(
+                            div()
+                                .w_px()
+                                .h(px(14.0))
+                                .mx_0p5()
+                                .bg(rgb(border())),
+                        )
+                        .child(render_toolbar_action_button(
+                            "term-toggle-panel",
+                            "icons/panel-right.svg",
+                            t!("terminal.toggle_panel").to_string(),
+                            panel_show,
+                            ctx.tooltip.clone(),
+                            move |_w, cx| {
+                                handle_panel.update(cx, |app, cx| {
+                                    app.toggle_right_panel(active_tab_id, cx);
+                                });
+                            },
+                        ))
+                        .into_any_element(),
+                ]
             } else {
                 Vec::new()
             },
@@ -1153,7 +1147,7 @@ fn render_pane(
                 });
                 if let Some(view) = &view_for_focus {
                     let fh = view.read_with(cx, |v, cx| v.focus_handle(cx));
-                    w.focus(&fh);
+                    w.focus(&fh, cx);
                 }
                 cx.stop_propagation();
             }
@@ -1170,11 +1164,11 @@ fn render_pane(
     if multi_pane {
         let glow = input_border_focused();
         // Same hue at both stops so the fade never drifts gray in Hsla.
-        let lit = rgba((glow << 8) | 0x38);
+        let lit = rgba((glow << 8) | 0x24);
         let clear = rgba((glow << 8) | 0x00);
-        // A tight rim: the wash reaches only ~12pt in from each edge, so
+        // A tight rim: the wash reaches only ~8pt in from each edge, so
         // the terminal keeps its plain background across the middle.
-        let glow_px = px(12.0);
+        let glow_px = px(8.0);
         // gpui 0.2 has two-stop linear gradients only, so the radial
         // edge-to-centre wash is composed from one strip per side; the two
         // neighbours overlap at each corner, pooling the light there.
@@ -1248,29 +1242,37 @@ fn leaf_pane_id(node: &SplitNode) -> u64 {
     }
 }
 
-/// A compact icon button for the split-action overlay (top-right of the
-/// terminal content area). Ghost style: transparent bg, eased hover bg.
-/// Uses the global [`TooltipController`] for hover tooltips with fade-in/out.
-fn render_split_button(
+/// A compact icon button for the bottom terminal status bar (split right /
+/// split down / panel toggle). Ghost style at rest, subtle surface tint when
+/// hovered or active (e.g. when the right-hand panel is open). Uses the global
+/// [`TooltipController`] for hover tooltips with fade-in/out.
+fn render_toolbar_action_button(
     id: &'static str,
     icon: &'static str,
     tooltip_text: String,
+    active: bool,
     tooltip_ctrl: Entity<crate::components::tooltip::TooltipController>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let btn_id = ElementId::Name(format!("{}-btn", id).into());
     let hover_bg = rgba((surface_hover() << 8) | 0xFF);
-    let rest_bg = rgba((surface_hover() << 8) | 0x00);
+    let active_bg = rgba((surface_active() << 8) | 0xCC);
+    let rest_bg = if active {
+        active_bg
+    } else {
+        rgba((surface_hover() << 8) | 0x00)
+    };
     let tooltip_text_clone = tooltip_text.clone();
     div()
         .id(btn_id.clone())
         .flex()
         .items_center()
         .justify_center()
-        .size(px(24.0))
+        .size(px(22.0))
         .rounded(RADIUS_SM)
-        // Pre-set the rest (transparent) bg so the transition registry has
-        // a concrete `Some(bg)` to interpolate *from* on hover-in.
+        .cursor_pointer()
+        // Pre-set the rest bg so the transition registry has a concrete
+        // `Some(bg)` to interpolate *from* on hover-in.
         .bg(rest_bg)
         // `on_hover` / `on_click` must be on the AnimatedWrapper (i.e. after
         // `with_transition`), not on the raw div — the wrapper's own render
@@ -1295,13 +1297,17 @@ fn render_split_button(
             if *hovered {
                 el.bg(hover_bg)
             } else {
-                el.bg(rgba((surface_hover() << 8) | 0x00))
+                el.bg(rest_bg)
             }
         })
         .child(
             svg()
                 .path(icon)
                 .size(px(14.0))
-                .text_color(rgb(text_muted())),
+                .text_color(rgb(if active {
+                    text_primary()
+                } else {
+                    text_muted()
+                })),
         )
 }

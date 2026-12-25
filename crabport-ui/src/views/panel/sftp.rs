@@ -14,7 +14,10 @@ use crate::components::context_menu::{ContextMenuItem, ContextMenuState};
 use crate::components::dialog::{AlertController, AlertSeverity, AlertState};
 use crate::components::drop_zone_overlay::DropZoneOverlay;
 use crate::components::input::StyledInput;
-use crate::motion::{EASE_STANDARD, duration_fast};
+use crate::components::list_row::mono_font;
+use crate::layouts::toolbar::human_bytes;
+use crate::motion::{EASE_OUT, EASE_STANDARD, RADIUS_SM, duration_fast};
+use crate::views::panel::scaffold;
 use crate::views::sftp::drag::render_drag_chip;
 use crate::views::sftp::pane::{
     build_entry_rows, cmp_remote_listing, join_remote_path, remote_target_path,
@@ -470,10 +473,24 @@ impl SftpPanel {
 impl Render for SftpPanel {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         // Sort entries alphabetically (`.`/`..` first), prepend the `..`
-        // parent row, and precompute the fixed 26px row sizes for the
-        // virtual list — the list never has to measure rows at runtime.
-        let (all_entries, item_sizes) =
+        // parent row, and precompute uniform 28px row sizes for the virtual list.
+        let (all_entries, _) =
             build_entry_rows(self.entries.iter().cloned().collect(), cmp_remote_listing);
+        const SFTP_ROW_H: f32 = 28.0;
+        let item_sizes = Rc::new(
+            (0..all_entries.len())
+                .map(|_| Size {
+                    width: px(0.0),
+                    height: px(SFTP_ROW_H),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let entry_count = self
+            .entries
+            .iter()
+            .filter(|e| e.name != "." && e.name != "..")
+            .count();
+        let selected_count = self.selected.len();
 
         let path_input = self.path_input.clone();
         let entity = _cx.entity().downgrade();
@@ -519,29 +536,87 @@ impl Render for SftpPanel {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .pt_1()
-            .px_1()
             .relative()
             .when_some(path_input, |el, input| {
+                let cwd_str = cwd.as_deref().map(String::as_str).unwrap_or("/");
+                let can_go_up = cwd_str != "/" && !cwd_str.is_empty();
+                let up_btn = on_navigate.clone().map(|cb| {
+                    let parent = remote_target_path(cwd_str, "..");
+                    let btn = scaffold::panel_icon_button(
+                        "sftp-panel-up-btn".into(),
+                        24.0,
+                        true,
+                        "icons/arrow-left.svg",
+                        "sftp.enter",
+                        tooltip_ctrl.clone(),
+                        move |_e, _w, cx| {
+                            if can_go_up {
+                                cb(parent.clone(), cx);
+                            }
+                        },
+                    );
+                    if can_go_up {
+                        btn.into_any_element()
+                    } else {
+                        div().opacity(0.35).child(btn).into_any_element()
+                    }
+                });
+                let refresh_btn = on_navigate.clone().map(|cb| {
+                    let current = cwd_str.to_string();
+                    scaffold::panel_icon_button(
+                        "sftp-panel-refresh-btn".into(),
+                        24.0,
+                        true,
+                        "icons/refresh-cw.svg",
+                        "sftp.refresh",
+                        tooltip_ctrl.clone(),
+                        move |_e, _w, cx| {
+                            cb(current.clone(), cx);
+                        },
+                    )
+                    .into_any_element()
+                });
+                let upload_btn = on_upload.clone().map(|cb| {
+                    let entity = entity.clone();
+                    let cwd = cwd.clone();
+                    scaffold::panel_icon_button(
+                        "sftp-panel-upload-btn".into(),
+                        24.0,
+                        true,
+                        "icons/upload.svg",
+                        "sftp.upload",
+                        tooltip_ctrl.clone(),
+                        move |_e, _w, cx| {
+                            trigger_upload(entity.clone(), Some(&cb), cwd.as_ref(), cx);
+                        },
+                    )
+                    .into_any_element()
+                });
+
                 el.child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_1()
-                        .mb_1()
+                        .px_2()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(border()))
+                        .when_some(up_btn, |el, b| el.child(b))
                         .child(
                             div().flex_1().min_w_0().child(
                                 StyledInput::new("sftp-path", input).xsmall().prefix(
                                     svg()
                                         .path("icons/folder.svg")
                                         .size(px(12.0))
-                                        .text_color(rgb(text_muted())),
+                                        .text_color(rgb(term_blue())),
                                 ),
                             ),
                         )
-                        // Ellipsis actions menu: upload / download /
-                        // refresh / new folder.
+                        .when_some(refresh_btn, |el, b| el.child(b))
+                        .when_some(upload_btn, |el, b| el.child(b))
+                        // Ellipsis overflow menu: download / new folder / etc.
                         .child(render_panel_ellipsis_button(
                             _cx.entity().downgrade(),
                             self.context_menu.clone(),
@@ -578,6 +653,8 @@ impl Render for SftpPanel {
                     .relative()
                     .flex_1()
                     .h_full()
+                    .px_1p5()
+                    .py_1()
                     .overflow_hidden()
                     // Drop zone for external file drag-in uploads.
                     .when(on_upload.is_some(), |el| {
@@ -633,11 +710,26 @@ impl Render for SftpPanel {
                                         let entry = &all_entries[i];
                                         let name = entry.name.clone();
                                         let is_dir = entry.is_dir;
-                                        let icon_path = if is_dir {
+                                        let is_parent = name == "..";
+                                        let is_hidden = !is_parent && name.starts_with('.');
+                                        let entry_size = entry.size;
+                                        let icon_path = if is_parent {
+                                            "icons/arrow-left.svg"
+                                        } else if is_dir {
                                             "icons/folder.svg"
                                         } else {
                                             "icons/file.svg"
                                         };
+                                        let icon_color = if is_parent {
+                                            text_muted()
+                                        } else if is_dir {
+                                            term_blue()
+                                        } else {
+                                            file_icon_accent(&name)
+                                        };
+                                        let size_label = (!is_dir && !is_parent)
+                                            .then(|| entry_size.map(format_compact_size))
+                                            .flatten();
 
                                         // Build target path for navigation
                                         let cwd_ref = this.cwd.as_ref().map(|s| s.as_str()).unwrap_or("/");
@@ -673,14 +765,15 @@ impl Render for SftpPanel {
 
                                         div()
                                             .id(row_id.clone())
-                                            .h(px(26.0))
+                                            .h(px(SFTP_ROW_H))
                                             .w_full()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap_1p5()
+                                            .gap_2()
                                             .px_2()
-                                            .rounded(px(4.0))
+                                            .rounded(RADIUS_SM)
+                                            .cursor_pointer()
                                             // Allow dragging real entries to
                                             // initiate a drag-out download. The
                                             // drag payload carries the remote
@@ -735,7 +828,7 @@ impl Render for SftpPanel {
                                                         // `secondary` is cmd on macOS, ctrl
                                                         // elsewhere — the conventional
                                                         // "add to selection" modifier.
-                                                        if event.modifiers.secondary() {
+                                                        if event.modifiers.secondary(cx) {
                                                             if view.selected.contains(name.as_str()) {
                                                                 view.selected.remove(name.as_str());
                                                             } else {
@@ -1035,19 +1128,22 @@ impl Render for SftpPanel {
                                                     });
                                                 }
                                             })
-                                            // Hover / context-menu highlight.
+                                            // Hover / selection / context-menu highlight.
                                             .transition_when_else(
-                                                is_highlighted,
+                                                is_highlighted || is_selected,
                                                 duration_fast(),
-                                                EASE_STANDARD,
-                                                |el| el.bg(rgba((surface_hover() << 8) | 0xFF)),
+                                                EASE_OUT,
+                                                move |el| {
+                                                    if is_selected {
+                                                        el.bg(rgba((term_blue() << 8) | 0x20))
+                                                    } else {
+                                                        el.bg(rgb(surface_hover()))
+                                                    }
+                                                },
                                                 |el| el.bg(rgba((surface_hover() << 8) | 0x00)),
                                             )
                                             // Selected rows get a persistent blue accent bar
-                                            // on the left edge. The bar is always
-                                            // rendered but its opacity is eased in/out
-                                            // via a separate transition so selection
-                                            // changes animate smoothly.
+                                            // on the left edge.
                                             .relative()
                                             .child(render_selection_bar(
                                                 format!("sftp-bar-{i}"),
@@ -1058,14 +1154,10 @@ impl Render for SftpPanel {
                                                     .path(icon_path)
                                                     .size(px(14.0))
                                                     .flex_shrink_0()
-                                                    .text_color(rgb(text_muted())),
+                                                    .text_color(rgb(icon_color))
+                                                    .when(is_hidden, |el| el.opacity(0.6)),
                                             )
-                                            // When this row is being renamed, replace the
-                                            // static label with an inline `StyledInput`.
-                                            // The input was already created + focused in
-                                            // `start_rename`; here we just render it in
-                                            // place. Otherwise show the entry name as
-                                            // usual.
+                                            // Inline rename editor or filename + right-side metadata.
                                             .when_some(
                                                 if is_renaming { row_rename_input } else { None },
                                                 |el, input| {
@@ -1086,12 +1178,44 @@ impl Render for SftpPanel {
                                             .when(!is_renaming, |el| {
                                                 el.child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .text_xs()
-                                                        .text_color(rgb(text_primary()))
+                                                        .text_color(rgb(if is_parent || is_hidden {
+                                                            text_muted()
+                                                        } else {
+                                                            text_primary()
+                                                        }))
                                                         .whitespace_nowrap()
                                                         .overflow_hidden()
+                                                        .text_ellipsis()
                                                         .child(name.clone()),
                                                 )
+                                                .when_some(size_label, |el, size_str| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .font_family(mono_font())
+                                                            .text_xs()
+                                                            .text_color(rgb(text_muted()))
+                                                            .opacity(0.75)
+                                                            .child(size_str),
+                                                    )
+                                                })
+                                                .when(is_dir && !is_parent, |el| {
+                                                    el.child(
+                                                        svg()
+                                                            .path("icons/chevron-right.svg")
+                                                            .size(px(11.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgb(text_muted()))
+                                                            .opacity(if is_highlighted {
+                                                                0.85
+                                                            } else {
+                                                                0.35
+                                                            }),
+                                                    )
+                                                })
                                             })
                                     })
                                     .collect::<Vec<_>>()
@@ -1126,6 +1250,60 @@ impl Render for SftpPanel {
                         })
                     })
             )
+            // Compact Ghostty-style status footer showing entry & selection count.
+            .child(
+                div()
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .border_t_1()
+                    .border_color(rgb(border()))
+                    .bg(rgb(bg_tab_bar()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .font_family(mono_font())
+                    .text_xs()
+                    .text_color(rgb(text_muted()))
+                    .child(format!("{entry_count} items"))
+                    .when(selected_count > 0, |el| {
+                        el.child(
+                            div()
+                                .text_color(rgb(term_blue()))
+                                .child(format!("{selected_count} selected")),
+                        )
+                    }),
+            )
+    }
+}
+
+/// Subtle accent color by file extension so code/config/archive files are
+/// scannable at a glance without turning the list into a rainbow.
+fn file_icon_accent(name: &str) -> u32 {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "sh" | "bash" | "zsh" | "rs" | "py" | "js" | "ts" | "go" | "c" | "cpp" | "h" => {
+            term_cyan()
+        }
+        "json" | "toml" | "yaml" | "yml" | "conf" | "ini" | "env" => term_yellow(),
+        "gz" | "tar" | "zip" | "xz" | "zst" | "7z" => term_magenta(),
+        _ => text_muted(),
+    }
+}
+
+/// Format a byte count into a compact monospace size readout (`420 B`, `4.2 KB`,
+/// `1.8 MB`).
+fn format_compact_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        let (v, unit) = human_bytes(bytes);
+        if v >= 100.0 {
+            format!("{v:.0} {unit}")
+        } else {
+            format!("{v:.1} {unit}")
+        }
     }
 }
 

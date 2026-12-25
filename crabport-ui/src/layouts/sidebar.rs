@@ -5,7 +5,7 @@ use gpui_animation::animation::TransitionExt;
 use crate::app::SidebarItem;
 use crate::color::*;
 use crate::components::button::Button;
-use crate::motion::{EASE_OUT, content_follow, duration_slow};
+use crate::motion::{SPRING_SMOOTH, content_follow, duration_drawer};
 
 pub fn render_sidebar(
     selected: SidebarItem,
@@ -21,10 +21,8 @@ pub fn render_sidebar(
         .with_transition("sidebar-container")
         .transition_when_else(
             show,
-            // Fast out, soft in: the old symmetric 320 ms EaseInOutCubic
-            // made the first half of the travel read as "not moving".
-            duration_slow(),
-            EASE_OUT,
+            duration_drawer(),
+            SPRING_SMOOTH,
             |el| el.w(px(180.0)),
             |el| el.w_0(),
         )
@@ -50,7 +48,7 @@ pub fn render_sidebar(
                     el.child(content_follow(
                         "sidebar-wordmark-fade",
                         show,
-                        px(-6.0),
+                        px(-2.0),
                         div(),
                         wordmark_header(),
                     ))
@@ -66,13 +64,10 @@ pub fn render_sidebar(
                         .bg(tab_btn_bg_color())
                         .selected(is_selected)
                         .icon(item.icon())
-                        // The label yields on its own, ahead of the container's
-                        // width — the icon is deliberately left unwrapped so
-                        // it stays pinned while only the text lets go.
                         .child(content_follow(
                             ElementId::Name(format!("sidebar-label-{item:?}").into()),
                             show,
-                            px(-6.0),
+                            px(0.0),
                             div().whitespace_nowrap(),
                             item.label(),
                         ))
@@ -81,9 +76,9 @@ pub fn render_sidebar(
                                 app.sidebar_item = item;
                             });
                         })
-                        .h_9()
+                        .h_8()
                         .border_0()
-                        .px_2()
+                        .px_2p5()
                         .text_sm()
                 })),
         )

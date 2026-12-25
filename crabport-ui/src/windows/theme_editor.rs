@@ -130,7 +130,7 @@ impl ThemeEditorWindow {
     /// Open the Theme Editor window (or no-op if one already exists —
     /// callers should normally go through [`crate::windows::focus_or_open`]
     /// for the singleton check).
-    pub fn open(cx: &mut App) -> WindowHandle<gpui_component::Root> {
+    pub fn open(cx: &mut App) -> Task<Result<WindowHandle<gpui_component::Root>>> {
         let options = crate::windows::aux_window_options(
             t!("window.theme_editor.title").to_string().into(),
             size(px(760.0), px(820.0)),
@@ -144,7 +144,6 @@ impl ThemeEditorWindow {
                 gpui_component::Root::new(view, window, cx)
             })
         })
-        .expect("Failed to open Theme Editor window")
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {

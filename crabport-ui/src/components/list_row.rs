@@ -12,7 +12,77 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 
 use crate::color::*;
-use crate::motion::{EASE_STANDARD, RADIUS_MD, duration_fast, duration_moderate};
+use crate::motion::{EASE_STANDARD, RADIUS_LG, RADIUS_MD, SPRING_TACTILE, duration_fast};
+
+/// Monospace font family for technical readouts (host addresses, ports,
+/// tunnel routes, snippet commands).
+pub fn mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Consolas"
+    } else {
+        "monospace"
+    }
+}
+
+/// Termius-style elevated card container for the responsive Sessions /
+/// Tunnels / Snippets grid. Rests on `surface_hover()` with a 1px hairline
+/// border, lifting to `surface_active()` + brighter border on hover / context
+/// menu focus.
+pub fn interactive_card<V: 'static>(
+    card_id: ElementId,
+    width: Pixels,
+    is_highlighted: bool,
+    entity: WeakEntity<V>,
+    key: (i64, bool),
+    hover_slot: fn(&mut V) -> &mut Option<(i64, bool)>,
+    decorate: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+    children: Vec<AnyElement>,
+) -> impl IntoElement {
+    let base = div()
+        .id(card_id.clone())
+        .relative()
+        .w(width)
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .p_3()
+        .rounded(RADIUS_LG)
+        .bg(rgb(surface_hover()))
+        .border_1()
+        .border_color(rgb(border()))
+        .cursor_pointer();
+    decorate(base)
+        .with_transition(card_id)
+        .on_hover(move |hovered, _w, cx| {
+            let _ = entity.update(cx, |view, cx| {
+                let slot = hover_slot(view);
+                if *hovered {
+                    *slot = Some(key);
+                } else if *slot == Some(key) {
+                    *slot = None;
+                }
+                cx.notify();
+            });
+        })
+        .transition_when_else(
+            is_highlighted,
+            duration_fast(),
+            SPRING_TACTILE,
+            |el| {
+                el.bg(rgb(surface_active()))
+                    .border_color(rgb(input_border_hover()))
+                    .translate_y(px(-2.0))
+            },
+            |el| {
+                el.bg(rgb(surface_hover()))
+                    .border_color(rgb(border()))
+                    .translate_y(px(0.0))
+            },
+        )
+        .children(children)
+}
 
 /// Standard list-row container: the shared layout chain, then the caller's
 /// interactive handlers (`decorate` — attached *before* `with_transition`
@@ -103,32 +173,29 @@ pub fn favorite_star(
         })
 }
 
-/// Animated group body: eases height + opacity between collapsed (0) and
-/// expanded (`row_count * row_height - 4`). Rows are always built (even
-/// when collapsed) so the expand animation has content to reveal.
+/// Collapsible group body rendered as a responsive multi-column Termius card
+/// grid. Toggles crisply without fixed-height clipping so wrapped rows flow
+/// naturally at any window width.
 pub fn collapsible_group_body(
     id_prefix: &str,
     group_id: i64,
     expanded: bool,
-    row_count: usize,
-    row_height: f32,
+    _row_count: usize,
+    _row_height: f32,
     rows: Vec<AnyElement>,
 ) -> AnyElement {
     let body_id = ElementId::Name(format!("{}-group-body-{}", id_prefix, group_id).into());
+    if !expanded {
+        return div().id(body_id).into_any_element();
+    }
     div()
-        .id(body_id.clone())
+        .id(body_id)
         .flex()
-        .flex_col()
-        .gap_1()
-        .overflow_hidden()
-        .with_transition(body_id)
-        .transition_when_else(
-            expanded,
-            duration_moderate(),
-            EASE_STANDARD,
-            move |el| el.h(px(row_count as f32 * row_height - 4.0)).opacity(1.0),
-            |el| el.h(px(0.0)).opacity(0.0),
-        )
+        .flex_row()
+        .flex_wrap()
+        .gap_3()
+        .pt_1()
+        .pb_2()
         .children(rows)
         .into_any_element()
 }

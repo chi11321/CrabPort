@@ -1,5 +1,7 @@
 use crate::color::*;
-use crate::motion::{EASE_STANDARD, RADIUS_MD, RADIUS_SM, RADIUS_XS, duration_base, duration_slow};
+use crate::motion::{
+    EASE_STANDARD, RADIUS_MD, RADIUS_SM, RADIUS_XS, SPRING_TACTILE, duration_base, duration_slower,
+};
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use std::rc::Rc;
@@ -125,8 +127,8 @@ impl RenderOnce for SegmentedControl {
             let target = DefiniteLength::Fraction(i as f32 * seg_width);
             spacer = spacer.transition_when_else(
                 active == i,
-                duration_slow(),
-                EASE_STANDARD,
+                duration_slower(),
+                SPRING_TACTILE,
                 move |state| state.w(target),
                 |state| state,
             );
