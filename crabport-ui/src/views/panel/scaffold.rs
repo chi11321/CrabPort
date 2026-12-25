@@ -16,6 +16,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::{AnimatedWrapper, TransitionExt};
+use gpui_animation::presence::Presence;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::InputState;
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
@@ -25,7 +26,36 @@ use crate::color::*;
 use crate::components::input::StyledInput;
 use crate::components::list_row::mono_font;
 use crate::components::tooltip::TooltipController;
-use crate::motion::{EASE_OUT, EASE_STANDARD, RADIUS_MD, RADIUS_SM, duration_fast};
+use crate::motion::{
+    EASE_OUT, EASE_STANDARD, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_base, duration_fast,
+};
+
+#[inline]
+fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let h_from = if a.s <= 0.0 || a.l <= 0.0 || a.l >= 1.0 {
+        b.h
+    } else {
+        a.h
+    };
+    let h_to = if b.s <= 0.0 || b.l <= 0.0 || b.l >= 1.0 {
+        a.h
+    } else {
+        b.h
+    };
+    let mut dh = h_to - h_from;
+    if dh > 0.5 {
+        dh -= 1.0;
+    } else if dh < -0.5 {
+        dh += 1.0;
+    }
+    Hsla {
+        h: (h_from + dh * t).rem_euclid(1.0),
+        s: (a.s + (b.s - a.s) * t).clamp(0.0, 1.0),
+        l: (a.l + (b.l - a.l) * t).clamp(0.0, 1.0),
+        a: (a.a + (b.a - a.a) * t).clamp(0.0, 1.0),
+    }
+}
 
 /// Common list-panel view state: the lazily-created search input, the
 /// current query, the virtual-list scroll handle, and the hovered row.
@@ -353,15 +383,17 @@ pub fn row_hover_chrome<V: 'static>(
 }
 
 /// The absolutely-positioned floating action pill overlaid on a row's right
-/// edge. Uses a solid elevated surface + hairline border so buttons stay
-/// legible over long command lines without visual clash.
+/// edge. Smoothly fades in and pops upward with `SPRING_TACTILE` when the
+/// row is hovered (matching the main page cards and tunnels panel), using a
+/// solid elevated surface + hairline border so buttons stay legible over long
+/// command lines.
 pub fn hover_button_strip(
     id: String,
     is_hovered: bool,
     buttons: impl IntoIterator<Item = AnyElement>,
 ) -> impl IntoElement {
+    let pill_id = ElementId::Name(id.into());
     div()
-        .id(ElementId::Name(id.clone().into()))
         .absolute()
         .top_0()
         .right_1p5()
@@ -369,17 +401,10 @@ pub fn hover_button_strip(
         .flex()
         .flex_row()
         .items_center()
-        .opacity(0.0)
-        .with_transition(ElementId::Name(id.into()))
-        .transition_when_else(
-            is_hovered,
-            duration_fast(),
-            EASE_OUT,
-            |el| el.opacity(1.0),
-            |el| el.opacity(0.0),
-        )
         .child(
             div()
+                .id(pill_id.clone())
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -390,14 +415,89 @@ pub fn hover_button_strip(
                 .bg(rgb(surface_active()))
                 .border_1()
                 .border_color(rgb(border()))
+                .opacity(if is_hovered { 1.0 } else { 0.0 })
+                .top(if is_hovered { px(0.0) } else { px(3.0) })
+                .with_transition(pill_id)
+                .transition_when_else(
+                    is_hovered,
+                    duration_base(),
+                    SPRING_TACTILE,
+                    |el| el.opacity(1.0).translate_y(px(0.0)),
+                    |el| el.opacity(0.0).translate_y(px(3.0)),
+                )
                 .children(buttons),
         )
 }
 
-/// The ghost icon button used in panel rows and toolbars: a transparent
-/// square that eases to `btn_bg_hover` on hover, with a tooltip and a
-/// click action. `size` is the button square in px (20 for row buttons,
-/// 24 for the history toolbar's refresh); the icon is always 13 px.
+#[derive(IntoElement)]
+struct PanelIconButton {
+    id: ElementId,
+    size: f32,
+    flex_shrink0: bool,
+    icon_path: &'static str,
+    hover_color: u32,
+    tooltip_key: &'static str,
+    tooltip: Option<Entity<TooltipController>>,
+    on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+}
+
+impl RenderOnce for PanelIconButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let hover_key = ElementId::NamedChild(self.id.clone().into(), "__panel_btn_hov".into());
+        let hover_state = window.use_keyed_state(hover_key, cx, |_, _| false);
+        let is_hovered = *hover_state.read(cx);
+        let view_id = window.current_view();
+
+        let color_key = ElementId::NamedChild(self.id.clone().into(), "__panel_btn_col".into());
+        let hover_t = Presence::new(color_key, is_hovered, duration_base(), EASE_STANDARD)
+            .sample(window, cx)
+            .progress;
+
+        let rest_hsla: Hsla = rgb(text_muted() & 0x00FF_FFFF).into();
+        let hover_hsla: Hsla = rgb(self.hover_color & 0x00FF_FFFF).into();
+        let icon_color = lerp_hsla(rest_hsla, hover_hsla, hover_t);
+        let bg_color = Hsla {
+            a: 0.16 * hover_t,
+            ..hover_hsla
+        };
+
+        let tooltip = self.tooltip;
+        let tooltip_key = self.tooltip_key;
+        let on_click = self.on_click;
+
+        div()
+            .id(self.id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(self.size))
+            .when(self.flex_shrink0, |el| el.flex_shrink_0())
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .bg(bg_color)
+            .on_hover(move |hovered, w, cx| {
+                hover_state.update(cx, |v, _| *v = *hovered);
+                cx.notify(view_id);
+                if let Some(ref tc) = tooltip {
+                    if *hovered {
+                        tc.update(cx, |t, cx| {
+                            t.show(t!(tooltip_key).to_string(), w.mouse_position(), cx);
+                        });
+                    } else {
+                        tc.update(cx, |t, cx| {
+                            t.hide(cx);
+                        });
+                    }
+                }
+            })
+            .on_click(move |e, w, cx| (on_click)(e, w, cx))
+            .child(svg().path(self.icon_path).size(px(13.0)).text_color(icon_color))
+    }
+}
+
+/// The ghost icon button used in panel rows and toolbars: smoothly eases its
+/// icon & subtle pill background toward `hover_color` on hover, with a
+/// tooltip and a click action.
 pub fn panel_icon_button(
     id: String,
     size: f32,
@@ -406,43 +506,41 @@ pub fn panel_icon_button(
     tooltip_key: &'static str,
     tooltip: Option<Entity<TooltipController>>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnimatedWrapper<Stateful<Div>> {
-    div()
-        .id(ElementId::Name(id.clone().into()))
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(size))
-        .when(flex_shrink0, |el| el.flex_shrink_0())
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .bg(rgba(0x00000000))
-        .with_transition(id.clone())
-        .on_hover(move |hovered, w, cx| {
-            if let Some(ref tc) = tooltip {
-                if *hovered {
-                    tc.update(cx, |t, cx| {
-                        t.show(t!(tooltip_key).to_string(), w.mouse_position(), cx);
-                    });
-                } else {
-                    tc.update(cx, |t, cx| {
-                        t.hide(cx);
-                    });
-                }
-            }
-        })
-        .transition_on_hover(duration_fast(), EASE_STANDARD, |hovered, el| {
-            if *hovered {
-                el.bg(rgb(btn_bg_hover()))
-            } else {
-                el.bg(rgba(0x00000000))
-            }
-        })
-        .on_click(on_click)
-        .child(
-            svg()
-                .path(icon_path)
-                .size(px(13.0))
-                .text_color(rgb(text_primary())),
-        )
+) -> impl IntoElement {
+    panel_icon_button_tinted(
+        id,
+        size,
+        flex_shrink0,
+        icon_path,
+        text_primary(),
+        tooltip_key,
+        tooltip,
+        on_click,
+    )
+}
+
+/// Like [`panel_icon_button`], but eases the icon and background pill toward
+/// an explicit accent `hover_color` on hover (e.g. green for Run, cyan for
+/// Paste, blue for Save).
+#[allow(clippy::too_many_arguments)]
+pub fn panel_icon_button_tinted(
+    id: String,
+    size: f32,
+    flex_shrink0: bool,
+    icon_path: &'static str,
+    hover_color: u32,
+    tooltip_key: &'static str,
+    tooltip: Option<Entity<TooltipController>>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    PanelIconButton {
+        id: ElementId::Name(id.into()),
+        size,
+        flex_shrink0,
+        icon_path,
+        hover_color,
+        tooltip_key,
+        tooltip,
+        on_click: Box::new(on_click),
+    }
 }

@@ -163,11 +163,12 @@ impl Render for SnippetsPanel {
                         // terminal, executing it immediately.
                         let cmd_for_run = cmd.clone();
                         let on_run_for_btn = on_run.clone();
-                        let run_btn = scaffold::panel_icon_button(
+                        let run_btn = scaffold::panel_icon_button_tinted(
                             format!("snippet-run-{i}"),
                             20.0,
                             false,
                             "icons/play.svg",
+                            term_green(),
                             "panel.run_tooltip",
                             tooltip.clone(),
                             move |_e, _w, cx| {
@@ -182,11 +183,12 @@ impl Render for SnippetsPanel {
                         // so the user can edit before running.
                         let cmd_for_paste = cmd.clone();
                         let on_paste_for_btn = on_paste.clone();
-                        let paste_btn = scaffold::panel_icon_button(
+                        let paste_btn = scaffold::panel_icon_button_tinted(
                             format!("snippet-paste-{i}"),
                             20.0,
                             false,
                             "icons/clipboard-copy.svg",
+                            term_cyan(),
                             "panel.paste_tooltip",
                             tooltip.clone(),
                             move |_e, _w, cx| {

@@ -170,11 +170,12 @@ impl Render for HistoryCommandPanel {
                         // Snippets panel and survives restarts.
                         let cmd_for_save = cmd.clone();
                         let notifications = notifications.clone();
-                        let save_btn = scaffold::panel_icon_button(
+                        let save_btn = scaffold::panel_icon_button_tinted(
                             format!("history-save-{i}"),
                             20.0,
                             false,
                             "icons/save.svg",
+                            term_blue(),
                             "panel.save_tooltip",
                             tooltip.clone(),
                             move |_e, _w, cx| {
@@ -210,11 +211,12 @@ impl Render for HistoryCommandPanel {
                         // edit before running).
                         let cmd_for_paste = cmd.clone();
                         let on_paste_for_btn = on_paste.clone();
-                        let paste_btn = scaffold::panel_icon_button(
+                        let paste_btn = scaffold::panel_icon_button_tinted(
                             format!("history-paste-{i}"),
                             20.0,
                             false,
                             "icons/clipboard-copy.svg",
+                            term_cyan(),
                             "panel.paste_tooltip",
                             tooltip.clone(),
                             move |_e, _w, cx| {

@@ -15,6 +15,7 @@ use rust_i18n::t;
 use std::rc::Rc;
 
 use crate::color::*;
+use crate::components::overlay::modal_glow_shadows;
 use crate::motion::{
     EASE_LINEAR, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, duration_base, duration_fast,
 };
@@ -204,6 +205,7 @@ fn render_dialog(
     on_select: Option<Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
     let dialog_id = ElementId::Name("host-selector-dialog".into());
+    let open_shadows = modal_glow_shadows(input_border_focused());
 
     div()
         .id(dialog_id.clone())
@@ -212,9 +214,8 @@ fn render_dialog(
         .max_h(px(420.0))
         .bg(rgb(command_bg()))
         .border_1()
-        .border_color(rgb(command_border()))
+        .border_color(rgb(input_border_hover()))
         .rounded(RADIUS_LG)
-        .shadow_lg()
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -230,8 +231,12 @@ fn render_dialog(
             is_open,
             duration_base(),
             SPRING_POPOVER,
-            |el| el.opacity(1.0).translate_y(px(0.0)),
-            |el| el.opacity(0.0).translate_y(px(-8.0)),
+            move |el| {
+                el.opacity(1.0)
+                    .translate_y(px(0.0))
+                    .shadow(open_shadows)
+            },
+            |el| el.opacity(0.0).translate_y(px(-8.0)).shadow(vec![]),
         )
         // --- Search bar ---
         .child(

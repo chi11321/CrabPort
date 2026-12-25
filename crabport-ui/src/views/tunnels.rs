@@ -187,6 +187,7 @@ impl GroupedListView for TunnelsView {
     const NEW_BUTTON_ID: &'static str = "tunnels-new-btn";
     const NEW_BUTTON_KEY: &'static str = "tunnels.new_button";
     const EMPTY_KEY: &'static str = "tunnels.empty";
+    const FORM_DIALOG_ID: &'static str = "tunnel-form-dialog";
 
     fn items(&self) -> &[TunnelView] {
         &self.tunnels
@@ -507,6 +508,8 @@ fn tunnel_row(
                     ),
                     "icons/square-pen.svg",
                     is_highlighted,
+                    term_blue(),
+                    Some("tunnel-form-dialog"),
                     {
                         let on_edit = on_edit_rc.clone();
                         move |w, cx| on_edit(w, cx)
@@ -645,6 +648,10 @@ fn tunnel_row(
                             ContextMenuItem::new(t!("tunnels.edit").to_string(), {
                                 let on_edit = on_edit.clone();
                                 move |w, cx| {
+                                    gpui_animation::preset::pop::record_pop_origin(
+                                        "tunnel-form-dialog",
+                                        pos,
+                                    );
                                     on_edit(w, cx);
                                 }
                             })

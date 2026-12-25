@@ -6,6 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::{AnimatedWrapper, TransitionExt};
+use gpui_animation::preset::pop::{PopConfig, PopTransitionExt};
 use gpui_component::input::InputState;
 
 use crabport_core::credential::{GroupEntry, GroupKind};
@@ -67,6 +68,42 @@ pub(crate) fn form_dialog(
             SPRING_POPOVER,
             |el| el.opacity(1.0).translate_y(px(0.0)),
             |el| el.opacity(0.0).translate_y(px(8.0)),
+        )
+}
+
+/// Origin-anchored variant of [`form_dialog`]: grows out from small to full
+/// size directly out of whichever button triggered it, settles cleanly in the
+/// center of `container_bounds`, and shrinks right back into that button when
+/// closed.
+pub(crate) fn pop_form_dialog(
+    id: &'static str,
+    open: bool,
+    container_bounds: Bounds<Pixels>,
+    dialog_size: Size<Pixels>,
+    style: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+) -> AnimatedWrapper<Stateful<Div>> {
+    let dialog_id = ElementId::Name(id.into());
+    div()
+        .id(dialog_id.clone())
+        .bg(rgb(bg_base()))
+        .border_1()
+        .border_color(rgb(input_border_hover()))
+        .rounded(RADIUS_LG)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .map(style)
+        .when(open, |el| {
+            el.on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+        })
+        .with_pop_origin_in(
+            dialog_id,
+            open,
+            container_bounds,
+            PopConfig::center_from_origin(dialog_size).spring(SPRING_POPOVER),
         )
 }
 

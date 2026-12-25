@@ -177,6 +177,7 @@ impl GroupedListView for SnippetsView {
     const NEW_BUTTON_ID: &'static str = "snippets-new-btn";
     const NEW_BUTTON_KEY: &'static str = "snippets.new_button";
     const EMPTY_KEY: &'static str = "snippets.empty";
+    const FORM_DIALOG_ID: &'static str = "snippet-edit-dialog";
 
     fn items(&self) -> &[SnippetRow] {
         &self.snippets
@@ -310,6 +311,8 @@ fn snippet_row(
         ),
         "icons/square-pen.svg",
         is_highlighted,
+        term_blue(),
+        Some("snippet-edit-dialog"),
         {
             let on_edit = on_edit.clone();
             move |w, cx| {
@@ -423,6 +426,7 @@ fn snippet_row(
                                 items: build_snippet_context_menu(
                                     snippet_id,
                                     is_favorite,
+                                    pos,
                                     on_edit,
                                     entity_for_delete.clone(),
                                     alert_controller.clone(),
@@ -447,6 +451,7 @@ fn snippet_row(
 fn build_snippet_context_menu(
     snippet_id: i64,
     is_favorite: bool,
+    menu_pos: Point<Pixels>,
     on_edit: Option<Rc<dyn Fn(i64, &mut Window, &mut App)>>,
     entity: WeakEntity<SnippetsView>,
     alert_controller: Option<Entity<AlertController>>,
@@ -477,6 +482,7 @@ fn build_snippet_context_menu(
     items.push(ContextMenuItem::new(t!("snippets.edit").to_string(), {
         let on_edit = on_edit.clone();
         move |w, cx| {
+            gpui_animation::preset::pop::record_pop_origin("snippet-edit-dialog", menu_pos);
             if let Some(ref cb) = on_edit {
                 cb(snippet_id, w, cx);
             }

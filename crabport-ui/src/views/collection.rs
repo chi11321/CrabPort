@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_animation::preset::pop::PopTarget;
 use gpui_component::scroll::ScrollableElement as _;
 use rust_i18n::t;
 
@@ -184,6 +185,9 @@ pub trait GroupedListView: GroupRenameView + Render + Sized + 'static {
     const NEW_BUTTON_ID: &'static str;
     const NEW_BUTTON_KEY: &'static str;
     const EMPTY_KEY: &'static str;
+    /// Element id of the modal form opened by the header "+ New" button, so
+    /// clicking it launches the form directly from the button's coordinates.
+    const FORM_DIALOG_ID: &'static str;
 
     fn items(&self) -> &[Self::Item];
     fn item_id(item: &Self::Item) -> i64;
@@ -499,14 +503,25 @@ pub fn render_grouped_list<V: GroupedListView>(
                 }
             },
         )
+        .pop_origin_to(V::FORM_DIALOG_ID, PopTarget::Center)
         .into_any_element(),
     );
+
+    let page_bounds_probe = canvas(
+        |bounds, _window, _cx| {
+            crate::components::overlay::record_page_bounds(bounds);
+        },
+        |_bounds, (), _window, _cx| {},
+    )
+    .absolute()
+    .inset_0();
 
     div()
         .size_full()
         .flex()
         .flex_col()
         .relative()
+        .child(page_bounds_probe)
         // --- Header: title + count pill + action buttons ---
         .child(render_page_header(
             t!(V::TITLE_KEY).to_string(),

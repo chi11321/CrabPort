@@ -12,9 +12,9 @@ use crate::color::*;
 use crate::components::button::Button;
 use crate::components::dropdown::Dropdown;
 use crate::components::form::{
-    form_dialog, form_title, group_dropdown, label_column, password_field, text_field,
+    form_title, group_dropdown, label_column, password_field, pop_form_dialog, text_field,
 };
-use crate::components::overlay::render_overlay;
+use crate::components::overlay::render_pop_overlay;
 use crate::components::tabs::{TabPane, Tabs};
 use crabport_core::credential::PrivateKeyKind;
 use crabport_serial::available_ports as available_serial_ports;
@@ -577,11 +577,15 @@ impl RenderOnce for ConnectionFormView {
             )
             .read(cx)
             .clone();
-        render_overlay(
+        let active = self.active;
+        let on_close = self.on_close.clone();
+        render_pop_overlay(
             ElementId::Name("conn-form-overlay".into()),
-            self.active,
-            self.on_close.clone(),
-            render_dialog(self, cx, scroll_handle),
+            active,
+            on_close,
+            window,
+            cx,
+            |container_bounds, cx| render_dialog(self, cx, scroll_handle, container_bounds),
         )
     }
 }
@@ -594,7 +598,8 @@ fn render_dialog(
     view: ConnectionFormView,
     cx: &App,
     scroll_handle: ScrollHandle,
-) -> impl IntoElement {
+    container_bounds: Bounds<Pixels>,
+) -> impl IntoElement + use<> {
     let ConnectionFormView {
         active,
         kind,
@@ -645,9 +650,13 @@ fn render_dialog(
         ConnectionKind::Serial => 2,
     };
 
-    form_dialog("conn-form-dialog", active, 420.0, |d| {
-        d.max_h(px(600.0)).overflow_hidden()
-    })
+    pop_form_dialog(
+        "conn-form-dialog",
+        active,
+        container_bounds,
+        size(px(420.0), px(580.0)),
+        |d| d,
+    )
     // Fixed header: Title + Name + Group selector.
     .child(
         div()

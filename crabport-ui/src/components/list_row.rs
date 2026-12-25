@@ -12,11 +12,40 @@ use std::time::Instant;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::preset::pop::PopOriginExt;
+use gpui_animation::presence::Presence;
 
 use crate::color::*;
 use crate::motion::{
-    EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_fast,
+    EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_base, duration_fast,
 };
+
+#[inline]
+fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let h_from = if a.s <= 0.0 || a.l <= 0.0 || a.l >= 1.0 {
+        b.h
+    } else {
+        a.h
+    };
+    let h_to = if b.s <= 0.0 || b.l <= 0.0 || b.l >= 1.0 {
+        a.h
+    } else {
+        b.h
+    };
+    let mut dh = h_to - h_from;
+    if dh > 0.5 {
+        dh -= 1.0;
+    } else if dh < -0.5 {
+        dh += 1.0;
+    }
+    Hsla {
+        h: (h_from + dh * t).rem_euclid(1.0),
+        s: (a.s + (b.s - a.s) * t).clamp(0.0, 1.0),
+        l: (a.l + (b.l - a.l) * t).clamp(0.0, 1.0),
+        a: (a.a + (b.a - a.a) * t).clamp(0.0, 1.0),
+    }
+}
 
 /// Monospace font family for technical readouts (host addresses, ports,
 /// tunnel routes, snippet commands).
@@ -100,11 +129,12 @@ impl CardGlowState {
 
         const FADE_IN_SECS: f32 = 0.24;
         const FADE_OUT_SECS: f32 = 0.32;
+        let mult = crate::motion::speed_multiplier().max(0.05);
 
         if active {
-            self.intensity = (self.intensity + dt / FADE_IN_SECS).min(1.0);
+            self.intensity = (self.intensity + dt / (FADE_IN_SECS * mult)).min(1.0);
         } else {
-            self.intensity = (self.intensity - dt / FADE_OUT_SECS).max(0.0);
+            self.intensity = (self.intensity - dt / (FADE_OUT_SECS * mult)).max(0.0);
         }
 
         let target_i = if active { 1.0 } else { 0.0 };
@@ -442,69 +472,115 @@ pub fn interactive_row<V: 'static>(
         .children(children)
 }
 
+#[derive(IntoElement)]
+struct CardIconButton {
+    id: ElementId,
+    icon: &'static str,
+    visible: bool,
+    rest_icon_color: u32,
+    hover_icon_color: u32,
+    pop_target: Option<ElementId>,
+    on_click: Box<dyn Fn(&mut Window, &mut App) + 'static>,
+}
+
+impl RenderOnce for CardIconButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let hover_state_key =
+            ElementId::NamedChild(self.id.clone().into(), "__card_btn_hovered".into());
+        let hover_state = window.use_keyed_state(hover_state_key, cx, |_, _| false);
+        let is_hovered = *hover_state.read(cx) && self.visible;
+        let view_id = window.current_view();
+
+        let color_presence_key =
+            ElementId::NamedChild(self.id.clone().into(), "__card_btn_color".into());
+        let hover_t = Presence::new(
+            color_presence_key,
+            is_hovered,
+            duration_base(),
+            EASE_STANDARD,
+        )
+        .sample(window, cx)
+        .progress;
+
+        let rest_hsla: Hsla = rgb(self.rest_icon_color & 0x00FF_FFFF).into();
+        let hover_hsla: Hsla = rgb(self.hover_icon_color & 0x00FF_FFFF).into();
+        let icon_color = lerp_hsla(rest_hsla, hover_hsla, hover_t);
+        let bg_color = Hsla {
+            a: 0.16 * hover_t,
+            ..hover_hsla
+        };
+
+        let visible = self.visible;
+        let on_click = self.on_click;
+
+        div()
+            .id(self.id.clone())
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size_6()
+            .rounded(RADIUS_SM)
+            .bg(bg_color)
+            .opacity(if visible { 1.0 } else { 0.0 })
+            .top(if visible { px(0.0) } else { px(3.0) })
+            .when(visible, |el| {
+                el.cursor_pointer()
+                    .when_some(self.pop_target, |el, target| el.pop_origin(target))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        (on_click)(w, cx);
+                    })
+            })
+            .child(svg().path(self.icon).size_3p5().text_color(icon_color))
+            .with_transition(self.id)
+            .on_hover(move |hovered, _w, cx| {
+                hover_state.update(cx, |v, _| *v = *hovered);
+                cx.notify(view_id);
+            })
+            .transition_when_else(
+                visible,
+                duration_fast(),
+                SPRING_TACTILE,
+                |el| el.opacity(1.0).translate_y(px(0.0)),
+                |el| el.opacity(0.0).translate_y(px(3.0)),
+            )
+    }
+}
+
 /// Compact icon action button rendered inside a card's top-right action strip
 /// (Edit, SFTP quick-open, etc.).
 ///
 /// Always stays mounted so `gpui-animation` drives a crisp spring pop-up &
-/// fade-in whenever the parent card is hovered, and cleanly settles back out
-/// on mouse leave. Mouse events are only captured while `visible` is true so
-/// hidden buttons never intercept clicks.
+/// fade-in whenever the parent card is hovered, smoothly eases the icon &
+/// background toward `hover_color` on hover, and optionally registers itself
+/// as a `pop_origin` trigger for a modal (`pop_target`).
 pub fn card_action_button(
     id: ElementId,
     icon: &'static str,
     visible: bool,
+    hover_color: u32,
+    pop_target: Option<&'static str>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let rest_bg = rgba((btn_bg_hover() << 8) | 0x00);
-    let hover_bg = rgba((btn_bg_hover() << 8) | 0xFF);
-
-    div()
-        .id(id.clone())
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size_6()
-        .rounded(RADIUS_SM)
-        .bg(rest_bg)
-        .opacity(0.0)
-        .top(px(3.0))
-        .when(visible, |el| {
-            el.cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_, w, cx| {
-                    cx.stop_propagation();
-                    on_click(w, cx);
-                })
-        })
-        .child(
-            svg()
-                .path(icon)
-                .size_3p5()
-                .text_color(rgb(text_muted())),
-        )
-        .with_transition(id)
-        .transition_when_else(
-            visible,
-            duration_fast(),
-            SPRING_TACTILE,
-            |el| el.opacity(1.0).translate_y(px(0.0)),
-            |el| el.opacity(0.0).translate_y(px(3.0)),
-        )
-        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
-            if *hovered && visible {
-                el.bg(hover_bg)
-            } else {
-                el.bg(rest_bg)
-            }
-        })
+    CardIconButton {
+        id,
+        icon,
+        visible,
+        rest_icon_color: text_muted(),
+        hover_icon_color: hover_color,
+        pop_target: pop_target.map(|s| ElementId::Name(s.into())),
+        on_click: Box::new(on_click),
+    }
 }
 
 /// Favorite star toggle at the far right of a card/row. Pops up and fades in
-/// smoothly on hover; stays visible (yellow) when already favorited so the
-/// user can see and unstar it at a glance.
+/// smoothly on hover, easing its icon toward warm gold on pointer hover; stays
+/// visible (yellow) when already favorited so the user can see and unstar it
+/// at a glance.
 pub fn favorite_star(
     id_prefix: &str,
     item_id: i64,
@@ -522,55 +598,23 @@ pub fn favorite_star(
         )
         .into(),
     );
-    let rest_bg = rgba((btn_bg_hover() << 8) | 0x00);
-    let hover_bg = rgba((btn_bg_hover() << 8) | 0xFF);
-
-    div()
-        .id(star_id.clone())
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size_6()
-        .rounded(RADIUS_SM)
-        .bg(rest_bg)
-        .opacity(if visible { 1.0 } else { 0.0 })
-        .top(if visible { px(0.0) } else { px(3.0) })
-        .when(visible, |el| {
-            el.cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_e, _w, cx| {
-                    cx.stop_propagation();
-                    on_toggle(cx);
-                })
-        })
-        .child(
-            svg()
-                .path("icons/star.svg")
-                .size_3p5()
-                .text_color(rgb(if is_favorite {
-                    term_yellow()
-                } else {
-                    text_muted()
-                })),
-        )
-        .with_transition(star_id)
-        .transition_when_else(
-            visible,
-            duration_fast(),
-            SPRING_TACTILE,
-            |el| el.opacity(1.0).translate_y(px(0.0)),
-            |el| el.opacity(0.0).translate_y(px(3.0)),
-        )
-        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
-            if *hovered && visible {
-                el.bg(hover_bg)
-            } else {
-                el.bg(rest_bg)
-            }
-        })
+    CardIconButton {
+        id: star_id,
+        icon: "icons/star.svg",
+        visible,
+        rest_icon_color: if is_favorite {
+            term_yellow()
+        } else {
+            text_muted()
+        },
+        hover_icon_color: if is_favorite {
+            term_bright_yellow()
+        } else {
+            term_yellow()
+        },
+        pop_target: None,
+        on_click: Box::new(move |_w, cx| on_toggle(cx)),
+    }
 }
 
 /// Collapsible group body rendered as a responsive multi-column Termius card

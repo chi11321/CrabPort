@@ -214,6 +214,7 @@ impl GroupedListView for SessionsView {
     const NEW_BUTTON_ID: &'static str = "hosts-new-btn";
     const NEW_BUTTON_KEY: &'static str = "sessions.new_button";
     const EMPTY_KEY: &'static str = "sessions.empty";
+    const FORM_DIALOG_ID: &'static str = "conn-form-dialog";
 
     fn items(&self) -> &[ConnectionHost] {
         &self.hosts
@@ -400,6 +401,8 @@ fn host_row(
         ),
         "icons/square-pen.svg",
         is_highlighted,
+        term_blue(),
+        Some("conn-form-dialog"),
         {
             let on_edit = on_edit_rc.clone();
             move |w, cx| on_edit(w, cx)
@@ -420,6 +423,8 @@ fn host_row(
             ),
             "icons/folder.svg",
             is_highlighted,
+            term_cyan(),
+            None,
             move |w, cx| {
                 if let Some(ref cb) = on_sftp {
                     cb(host_id, w, cx);
@@ -606,6 +611,10 @@ fn host_row(
                         items.push(ContextMenuItem::new(t!("hosts.edit").to_string(), {
                             let on_edit = on_edit.clone();
                             move |w, cx| {
+                                gpui_animation::preset::pop::record_pop_origin(
+                                    "conn-form-dialog",
+                                    pos,
+                                );
                                 on_edit(w, cx);
                             }
                         }));
@@ -615,6 +624,11 @@ fn host_row(
                         items.push(ContextMenuItem::new(t!("hosts.clone").to_string(), {
                             let on_clone = on_clone.clone();
                             move |w, cx| {
+                                gpui_animation::preset::pop::record_pop_origin_to(
+                                    "conn-form-dialog",
+                                    pos,
+                                    gpui_animation::preset::pop::PopTarget::Center,
+                                );
                                 on_clone(w, cx);
                             }
                         }));

@@ -2755,8 +2755,7 @@ dependencies = [
 [[package]]
 name = "gpui-animation"
 version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "226d34157f8d17506a69ab331751387b3612decd3cb876b250b3de8c90b31dfe"
+source = "git+https://github.com/chi11321/gpui-animation?branch=gpui-0.3#5569b0cf0da70b20e92a59f741a53611c71826ad"
 dependencies = [
  "gpui",
 ]

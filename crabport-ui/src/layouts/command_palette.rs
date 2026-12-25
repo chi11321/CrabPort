@@ -409,6 +409,7 @@ fn render_connection_list(
                 is_open,
                 false,
                 move |w, cx| {
+                    gpui_animation::preset::pop::clear_pop_origin("conn-form-dialog");
                     if let Some(ref cb) = on_new {
                         cb(ct, w, cx);
                     }

@@ -23,8 +23,8 @@ async-channel = "2.5"
 # Used by the AI panel's SFTP tools to await a transfer's completion event
 # (the same broadcast the terminal view and session already consume).
 async-broadcast = "0.7"
-# Declarative VSync-driven animation engine with springs & Presence.
-gpui-animation = "0.3"
+# Declarative VSync-driven animation engine with springs, Presence & preset::pop.
+gpui-animation = { git = "https://github.com/chi11321/gpui-animation", branch = "gpui-0.3" }
 gpui-component = "1.1"
 rust-i18n = "3"
 lru = "0.12"

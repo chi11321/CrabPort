@@ -4,6 +4,7 @@ use crate::motion::{
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::preset::pop::{PopOriginExt, PopTarget};
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
@@ -59,6 +60,10 @@ pub struct Button {
     /// True when `.tab()` preset was applied: unselected labels render muted
     /// and smoothly brighten on hover or selection so active tabs stand out.
     is_tab: bool,
+    /// Optional modal/popover target ID (+ optional resting destination
+    /// override) so pressing this button records its click position via
+    /// `gpui_animation::pop::PopOriginExt`.
+    pop_origin_target: Option<(ElementId, Option<PopTarget>)>,
 }
 
 impl Styled for Button {
@@ -97,6 +102,7 @@ impl Button {
             occlude_mouse: false,
             window_control: None,
             is_tab: false,
+            pop_origin_target: None,
         }
     }
 
@@ -221,6 +227,21 @@ impl Button {
         self
     }
 
+    /// Register this button as a click-origin launcher for any modal/popover
+    /// keyed by `target_id` (`gpui_animation::pop::PopOriginExt`).
+    pub fn pop_origin(mut self, target_id: impl Into<ElementId>) -> Self {
+        self.pop_origin_target = Some((target_id.into(), None));
+        self
+    }
+
+    /// Like [`Self::pop_origin`], but also specifies where the modal comes to
+    /// rest when opened from this button (e.g. `PopTarget::Center` for a
+    /// "+ New" button).
+    pub fn pop_origin_to(mut self, target_id: impl Into<ElementId>, target: PopTarget) -> Self {
+        self.pop_origin_target = Some((target_id.into(), Some(target)));
+        self
+    }
+
     pub fn on_hover(mut self, f: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_hover = Some(Rc::new(f));
         self
@@ -331,7 +352,11 @@ impl RenderOnce for Button {
             .overflow_hidden()
             .bg(to_color(bg))
             .when(self.occlude_mouse, |el| el.occlude())
-            .when_some(self.window_control, |el, area| el.window_control_area(area));
+            .when_some(self.window_control, |el, area| el.window_control_area(area))
+            .when_some(self.pop_origin_target, |el, (id, target)| match target {
+                Some(dest) => el.pop_origin_to(id, dest),
+                None => el.pop_origin(id),
+            });
         root.style().refine(&self.style);
 
         let multiline = self.multiline;

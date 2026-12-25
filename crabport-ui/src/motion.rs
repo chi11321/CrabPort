@@ -122,31 +122,38 @@ pub use gpui_animation::transition::spring::Spring;
 /// visibility, not cross-field synchronization.
 static SPEED_MICROS_PER_MS: AtomicU32 = AtomicU32::new(1000);
 
-/// Apply the live multiplier to a baseline `Duration`. Returns the scaled
-/// duration; called by every `duration_*()` below.
-///
-/// `Duration` doesn't expose `* f32` directly, so we scale the underlying
-/// nanosecond count. `as_nanos` is `u128`, which doesn't overflow for any
-/// plausible baseline × multiplier (a 500 ms baseline at 1.25× is 625 ms =
-/// 625_000_000 ns, far below `u128::MAX`).
-fn scale(base: Duration) -> Duration {
-    let per_ms = SPEED_MICROS_PER_MS.load(Ordering::Relaxed) as f32 / 1000.0;
-    let nanos = base.as_nanos() as f64;
-    Duration::from_nanos((nanos * per_ms as f64).round() as u64)
+/// Current duration multiplier (`1.0` = Standard, `1.25` = Slow, `0.75` =
+/// Fast, `0.5` = Fastest). Used by manual animation loops outside
+/// `gpui-animation` (such as the cursor-following card glow).
+pub fn speed_multiplier() -> f32 {
+    SPEED_MICROS_PER_MS.load(Ordering::Relaxed) as f32 / 1000.0
 }
 
-/// Set the global animation speed multiplier (1.0 = baseline). Called at
-/// app init from `config::snapshot().appearance.animation_speed.multiplier()`
-/// and again whenever the user changes the Settings dropdown. Passing a
-/// non-finite or non-positive value is a no-op so a corrupted config can't
-/// zero-out every animation.
+/// Return the baseline duration for `gpui-animation` transitions.
+///
+/// Global speed scaling is applied uniformly inside `gpui-animation` via
+/// [`gpui_animation::set_time_scale`] so BOTH duration-based easing curves
+/// AND physics springs (`SPRING_TACTILE` / `SPRING_SMOOTH` / `SPRING_POPOVER`)
+/// respond in lockstep without double-scaling duration curves.
+fn scale(base: Duration) -> Duration {
+    base
+}
+
+/// Set the global animation duration multiplier (`1.0` = Standard, `0.5` =
+/// Fastest, `1.25` = Slow). Called at app init from
+/// `config::snapshot().appearance.animation_speed.multiplier()` and again
+/// whenever the user changes the Settings dropdown.
+///
+/// Updates both CrabPort's local `SPEED_MICROS_PER_MS` (for custom timers like
+/// the card glow) AND `gpui_animation::set_time_scale(1.0 / multiplier)` so
+/// every spring, easing curve, `Presence`, and `preset::pop` obeys the speed
+/// setting immediately.
 pub fn set_speed_multiplier(multiplier: f32) {
     if !multiplier.is_finite() || multiplier <= 0.0 {
         return;
     }
-    // Store as µs-per-ms (1000 = 1.0×) so the `scale` fast path stays in
-    // integer arithmetic.
     SPEED_MICROS_PER_MS.store((multiplier * 1000.0).round() as u32, Ordering::Relaxed);
+    gpui_animation::set_time_scale(1.0 / multiplier);
 }
 
 /// Baseline 0 ms ("Standard" tier). For state changes that should appear
