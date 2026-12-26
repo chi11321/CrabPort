@@ -1,5 +1,6 @@
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -125,6 +126,14 @@ pub struct SftpPanel {
     /// Drives a highlighted drop-zone border so the user knows a drop will
     /// upload.
     drag_over: bool,
+    /// Whether hidden files (dotfiles) are shown in the listing.
+    show_hidden: bool,
+    /// When `Some`, a directory refresh is in flight; cleared as soon as the
+    /// backend delivers a fresh `Arc<Vec<FileEntry>>` snapshot (or after a
+    /// safety timeout).
+    refreshing_since: Option<Instant>,
+    /// Monotonic counter incremented on every user-triggered refresh.
+    refresh_nonce: u64,
 }
 
 impl SftpPanel {
@@ -154,6 +163,9 @@ impl SftpPanel {
             mkdir_input: None,
             scroll_handle: VirtualListScrollHandle::new(),
             drag_over: false,
+            show_hidden: false,
+            refreshing_since: None,
+            refresh_nonce: 0,
         }
     }
 
@@ -284,7 +296,8 @@ impl SftpPanel {
         // (cheap — `Arc` pointer eq covers the common case where the backend
         // handed us the same snapshot twice) and fall back to a per-name
         // comparison of the entry list.
-        let entries_changed = if Arc::ptr_eq(&self.entries, &entries) {
+        let snapshot_updated = !Arc::ptr_eq(&self.entries, &entries);
+        let entries_changed = if !snapshot_updated {
             false
         } else {
             let prev = self
@@ -296,6 +309,15 @@ impl SftpPanel {
             prev != next
         };
         self.entries = entries;
+        if tab_changed
+            || snapshot_updated
+            || self
+                .refreshing_since
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(false)
+        {
+            self.refreshing_since = None;
+        }
         self.on_navigate = on_navigate;
         self.on_download = on_download;
         self.on_upload = on_upload;
@@ -324,6 +346,35 @@ impl SftpPanel {
         if let Some(window) = window {
             window.blur(cx);
         }
+        cx.notify();
+    }
+
+    fn is_refreshing(&self) -> bool {
+        self.refreshing_since
+            .map(|t| t.elapsed() < Duration::from_secs(10))
+            .unwrap_or(false)
+    }
+
+    fn trigger_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_nonce = self.refresh_nonce.wrapping_add(1);
+        let cwd = self
+            .cwd
+            .as_deref()
+            .map(String::as_str)
+            .unwrap_or("/")
+            .to_string();
+        if let Some(ref cb) = self.on_navigate {
+            self.refreshing_since = Some(Instant::now());
+            let cb = cb.clone();
+            cx.defer(move |cx| cb(cwd, cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        self.show_hidden = !self.show_hidden;
+        self.selected.clear();
+        self.selection_anchor = None;
         cx.notify();
     }
 
@@ -495,17 +546,25 @@ impl SftpPanel {
 
 impl Render for SftpPanel {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // Sort entries alphabetically (`.`/`..` first), prepend the `..`
-        // parent row, and precompute uniform 28px row sizes for the virtual list.
-        let (all_entries, item_sizes) =
-            build_entry_rows(self.entries.iter().cloned().collect(), cmp_remote_listing);
-        const SFTP_ROW_H: f32 = SFTP_ROW_HEIGHT;
-        let entry_count = self
+        let show_hidden = self.show_hidden;
+        let visible_entries: Vec<crabport_sftp::FileEntry> = self
             .entries
             .iter()
-            .filter(|e| e.name != "." && e.name != "..")
-            .count();
+            .filter(|e| {
+                e.name != "."
+                    && e.name != ".."
+                    && (show_hidden || !e.name.starts_with('.'))
+            })
+            .cloned()
+            .collect();
+        let entry_count = visible_entries.len();
+        // Sort entries alphabetically (`.`/`..` first), prepend the `..`
+        // parent row, and precompute uniform 28px row sizes for the virtual list.
+        let (all_entries, item_sizes) = build_entry_rows(visible_entries, cmp_remote_listing);
+        const SFTP_ROW_H: f32 = SFTP_ROW_HEIGHT;
         let selected_count = self.selected.len();
+        let is_refreshing = self.is_refreshing();
+        let refresh_nonce = self.refresh_nonce;
 
         let path_input = self.path_input.clone();
         let entity = _cx.entity().downgrade();
@@ -576,17 +635,20 @@ impl Render for SftpPanel {
                         div().opacity(0.35).child(btn).into_any_element()
                     }
                 });
-                let refresh_btn = on_navigate.clone().map(|cb| {
-                    let current = cwd_str.to_string();
-                    scaffold::panel_icon_button(
+                let refresh_btn = on_navigate.is_some().then(|| {
+                    let entity_refresh = entity.clone();
+                    scaffold::panel_refresh_button(
                         "sftp-panel-refresh-btn".into(),
                         24.0,
                         true,
-                        "icons/refresh-cw.svg",
+                        is_refreshing,
+                        refresh_nonce,
                         "sftp.refresh",
                         tooltip_ctrl.clone(),
                         move |_e, _w, cx| {
-                            cb(current.clone(), cx);
+                            let _ = entity_refresh.update(cx, |view, cx| {
+                                view.trigger_refresh(cx);
+                            });
                         },
                     )
                     .into_any_element()
@@ -1496,15 +1558,12 @@ fn render_panel_ellipsis_button(
                 );
             }
             if on_navigate.is_some() {
-                let on_navigate = on_navigate.clone();
-                let cwd = cwd.clone();
+                let entity = entity.clone();
                 items.push(
                     ContextMenuItem::new(refresh_label.clone(), move |_w, cx| {
-                        let cb = on_navigate.as_ref();
-                        let cwd = cwd.as_ref();
-                        if let (Some(cb), Some(cwd)) = (cb, cwd) {
-                            cb(cwd.as_str().to_string(), cx);
-                        }
+                        let _ = entity.update(cx, |view, cx| {
+                            view.trigger_refresh(cx);
+                        });
                     })
                     .with_icon("icons/refresh-cw.svg"),
                 );
@@ -1518,6 +1577,25 @@ fn render_panel_ellipsis_button(
                         });
                     })
                     .with_icon("icons/plus.svg"),
+                );
+            }
+            {
+                let cur_show_hidden = entity
+                    .read_with(cx, |view, _| view.show_hidden)
+                    .unwrap_or(false);
+                let hidden_label = if cur_show_hidden {
+                    t!("sftp_tab.hide_hidden").to_string()
+                } else {
+                    t!("sftp_tab.show_hidden").to_string()
+                };
+                let entity = entity.clone();
+                items.push(
+                    ContextMenuItem::new(hidden_label, move |_w, cx| {
+                        let _ = entity.update(cx, |view, cx| {
+                            view.toggle_hidden(cx);
+                        });
+                    })
+                    .with_icon("icons/eye.svg"),
                 );
             }
 

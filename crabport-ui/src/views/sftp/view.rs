@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -102,6 +103,13 @@ pub(super) struct PanelState {
     /// on every connection attempt instead of being cached from the
     /// previous one.
     pub connect_count: u64,
+    /// When `Some`, a remote directory refresh is in flight; cleared as soon
+    /// as the backend delivers a new `Arc<Vec<FileEntry>>` snapshot (or after
+    /// a safety timeout).
+    pub refreshing_since: Option<Instant>,
+    /// Monotonic counter incremented on every user-triggered refresh so even
+    /// synchronous local reloads pulse the refresh icon through a full turn.
+    pub refresh_nonce: u64,
     pub on_navigate: Option<Rc<dyn Fn(String, &mut App)>>,
     pub on_download: Option<Rc<dyn Fn(String, String, &mut App)>>,
     pub on_upload: Option<Rc<dyn Fn(String, String, &mut App)>>,
@@ -133,6 +141,8 @@ impl PanelState {
             mkdir_pending: None,
             mkdir_input: None,
             connect_count: 0,
+            refreshing_since: None,
+            refresh_nonce: 0,
             on_navigate: None,
             on_download: None,
             on_upload: None,
@@ -151,6 +161,14 @@ impl PanelState {
         self.context_menu_entry = None;
         self.hovered = None;
         self.mkdir_pending = None;
+    }
+
+    /// Whether a remote refresh request is currently in flight (with a 10s
+    /// safety cap so a failed/dropped network call never spins forever).
+    pub(super) fn is_refreshing(&self) -> bool {
+        self.refreshing_since
+            .map(|t| t.elapsed() < Duration::from_secs(10))
+            .unwrap_or(false)
     }
 }
 
@@ -198,7 +216,7 @@ impl SftpTabView {
     /// directory.
     pub(super) fn read_local_dir_filtered(
         path: &Path,
-        _show_hidden: bool,
+        show_hidden: bool,
     ) -> Vec<crabport_sftp::FileEntry> {
         use std::time::UNIX_EPOCH;
         let mut out: Vec<crabport_sftp::FileEntry> = Vec::new();
@@ -207,10 +225,9 @@ impl SftpTabView {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let metadata = entry.metadata().ok();
                 let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                // Skip hidden files on Unix for a cleaner listing, unless the
-                // user has explicitly enabled "show hidden files".
-                #[cfg(unix)]
-                if !_show_hidden && name.starts_with('.') {
+                // Skip dotfiles on every platform, plus Windows `HIDDEN`
+                // entries, unless the user has enabled "show hidden files".
+                if !show_hidden && is_local_entry_hidden(&name, metadata.as_ref()) {
                     continue;
                 }
                 let size = metadata.as_ref().filter(|m| !m.is_dir()).map(|m| m.len());
@@ -492,8 +509,12 @@ impl SftpTabView {
 
         let panel = self.panel_mut(side);
 
+        // Any new Arc snapshot from the backend means a pending `sftp_navigate`
+        // (including refreshes whose entries didn't change) has completed.
+        let snapshot_updated = !Arc::ptr_eq(&panel.remote_entries, &remote_entries);
+
         // Detect listing change for selection invalidation
-        let remote_entries_changed = if Arc::ptr_eq(&panel.remote_entries, &remote_entries) {
+        let remote_entries_changed = if !snapshot_updated {
             false
         } else {
             let prev: Vec<&str> = panel
@@ -507,6 +528,15 @@ impl SftpTabView {
 
         panel.remote_cwd = remote_cwd;
         panel.remote_entries = remote_entries;
+
+        if snapshot_updated
+            || panel
+                .refreshing_since
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(false)
+        {
+            panel.refreshing_since = None;
+        }
 
         if remote_entries_changed {
             panel.selected.clear();
@@ -1142,6 +1172,7 @@ impl SftpTabView {
         };
         panel.remote_cwd = None;
         panel.remote_entries = Arc::new(Vec::new());
+        panel.refreshing_since = None;
         panel.clear_interaction();
         panel.on_navigate = Some(on_navigate);
         panel.on_download = Some(on_download);
@@ -1183,6 +1214,7 @@ impl SftpTabView {
         panel.local_entries = Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
         panel.remote_cwd = None;
         panel.remote_entries = Arc::new(Vec::new());
+        panel.refreshing_since = None;
         panel.clear_interaction();
         panel.on_navigate = None;
         panel.on_download = None;
@@ -1205,31 +1237,18 @@ impl SftpTabView {
 
     // --- Panel actions driven by the ellipsis menu ---
 
-    /// Toggle whether hidden files (Unix dotfiles) are shown on this panel.
-    ///
-    /// For local panels this is a synchronous re-read of the cwd with the
-    /// new filter. For remote panels there's no client-side filter (the
-    /// backend's `read_dir` returns everything), so we just trigger a fresh
-    /// `sftp_navigate` to the current cwd to re-fetch and re-render.
+    /// Toggle whether hidden files (dotfiles, and Windows hidden attributes on
+    /// local panes) are shown on this panel.
     pub(super) fn toggle_hidden(&mut self, side: PanelSide, cx: &mut Context<Self>) {
         let panel = self.panel_mut(side);
         panel.show_hidden = !panel.show_hidden;
         let show_hidden = panel.show_hidden;
-        let is_remote = panel.host.is_remote();
-        let local_cwd = panel.local_cwd.clone();
-        let remote_cwd = panel.remote_cwd.clone();
-        let on_navigate = panel.on_navigate.clone();
-        if is_remote {
-            if let (Some(cb), Some(cwd)) = (on_navigate, remote_cwd) {
-                let cwd = cwd.as_str().to_string();
-                cx.defer(move |cx| {
-                    cb(cwd, cx);
-                });
-            }
-        } else {
+        if !panel.host.is_remote() {
+            let local_cwd = panel.local_cwd.clone();
             panel.local_entries = Self::read_local_dir_filtered(&local_cwd, show_hidden);
         }
         panel.selected.clear();
+        panel.selection_anchor = None;
         cx.notify();
     }
 
@@ -1351,6 +1370,7 @@ impl SftpTabView {
     /// re-navigates to its current cwd.
     pub(super) fn refresh_listing(&mut self, side: PanelSide, cx: &mut Context<Self>) {
         let panel = self.panel_mut(side);
+        panel.refresh_nonce = panel.refresh_nonce.wrapping_add(1);
         let is_remote = panel.host.is_remote();
         let local_cwd = panel.local_cwd.clone();
         let remote_cwd = panel.remote_cwd.clone();
@@ -1358,11 +1378,13 @@ impl SftpTabView {
         let on_navigate = panel.on_navigate.clone();
         if is_remote {
             if let (Some(cb), Some(cwd)) = (on_navigate, remote_cwd) {
+                panel.refreshing_since = Some(Instant::now());
                 let cwd = cwd.as_str().to_string();
                 cx.defer(move |cx| {
                     cb(cwd, cx);
                 });
             }
+            cx.notify();
         } else {
             panel.local_entries = Self::read_local_dir_filtered(&local_cwd, show_hidden);
             panel.selected.clear();
@@ -1393,6 +1415,7 @@ impl SftpTabView {
         let panel = self.panel_mut(side);
         panel.remote_cwd = None;
         panel.remote_entries = Arc::new(Vec::new());
+        panel.refreshing_since = None;
         panel.clear_interaction();
         panel.on_navigate = None;
         panel.on_download = None;
@@ -1440,6 +1463,26 @@ impl CrabPortTab for SftpTabView {
         // Remote terminals are closed when switching hosts or dropping
         // the entity. Nothing extra to do here for the persistent tab.
     }
+}
+
+/// Return `true` when a local filesystem entry should be treated as hidden:
+/// any dotfile (`name.starts_with('.')`) on all platforms, plus entries with
+/// `FILE_ATTRIBUTE_HIDDEN` (`0x2`) on Windows.
+fn is_local_entry_hidden(name: &str, metadata: Option<&std::fs::Metadata>) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(m) = metadata {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0 {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = metadata;
+    false
 }
 
 /// Format a Unix mode integer as an `ls`-style permission string

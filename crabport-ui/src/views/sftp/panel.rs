@@ -322,11 +322,12 @@ impl SftpTabView {
 
         let refresh_btn = {
             let entity_refresh = entity.clone();
-            scaffold::panel_icon_button(
+            scaffold::panel_refresh_button(
                 format!("{id_prefix}-refresh-btn"),
                 24.0,
                 true,
-                "icons/refresh-cw.svg",
+                panel.is_refreshing(),
+                panel.refresh_nonce,
                 "sftp.refresh",
                 tooltip_ctrl.clone(),
                 move |_e, _w, cx| {
@@ -804,11 +805,21 @@ impl SftpTabView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let panel = self.panel(side);
+        let show_hidden = panel.show_hidden;
+        let visible_remote: Vec<crabport_sftp::FileEntry> = panel
+            .remote_entries
+            .iter()
+            .filter(|e| {
+                e.name != "."
+                    && e.name != ".."
+                    && (show_hidden || !e.name.starts_with('.'))
+            })
+            .cloned()
+            .collect();
+        let entry_count = visible_remote.len();
         // Sort entries: ".", "..", dirs, files — same as sftp.rs.
-        let (all_entries, item_sizes) = build_entry_rows(
-            panel.remote_entries.iter().cloned().collect(),
-            cmp_remote_listing,
-        );
+        let (all_entries, item_sizes) =
+            build_entry_rows(visible_remote, cmp_remote_listing);
         let scroll_handle = panel.scroll.clone();
         let cwd = panel.remote_cwd.clone();
         let path_input = panel.path_input.clone();
@@ -835,11 +846,6 @@ impl SftpTabView {
         let rename_input = panel.rename_input.clone();
         let mkdir_pending = panel.mkdir_pending.is_some();
         let mkdir_input = panel.mkdir_input.clone();
-        let entry_count = panel
-            .remote_entries
-            .iter()
-            .filter(|e| e.name != "." && e.name != "..")
-            .count();
         let selected_count = panel.selected.len();
         let on_navigate = panel.on_navigate.clone();
         let context_menu = self.context_menu.clone();
@@ -891,11 +897,12 @@ impl SftpTabView {
 
         let refresh_btn = {
             let entity_refresh = entity.clone();
-            scaffold::panel_icon_button(
+            scaffold::panel_refresh_button(
                 format!("{id_prefix}-refresh-btn"),
                 24.0,
                 true,
-                "icons/refresh-cw.svg",
+                panel.is_refreshing(),
+                panel.refresh_nonce,
                 "sftp.refresh",
                 tooltip_ctrl.clone(),
                 move |_e, _w, cx| {
