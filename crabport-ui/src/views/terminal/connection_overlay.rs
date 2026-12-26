@@ -12,9 +12,18 @@ use tokio::sync::oneshot;
 use crabport_ssh::backend::{HostKeyInfo, HostKeyVerifier};
 use crabport_terminal::terminal::RemoteStatus;
 
+use std::time::Duration;
+
 use crate::color::{term_bg, term_fg, term_green, term_red, term_yellow};
 use crate::components::button::Button;
-use crate::motion::{EASE_STANDARD, duration_slower};
+use crate::motion::{EASE_OUT, EASE_STANDARD};
+
+/// Gentle, unhurried fade-out for the SSH connecting screen once connected.
+/// Uses `EASE_STANDARD` (bell-shaped) instead of front-loaded `EASE_OUT` so
+/// opacity doesn't plunge to near-zero in the first 150ms.
+const OVERLAY_FADE_OUT: Duration = Duration::from_millis(360);
+/// Smooth log-line entrance duration (matched by `LOG_FADE_MS` in `terminal.rs`).
+const LOG_ROW_FADE_IN: Duration = Duration::from_millis(380);
 
 /// A single log entry shown on the connection overlay.
 #[derive(Debug, Clone)]
@@ -168,7 +177,10 @@ impl ConnectionOverlayState {
                     ConnectionLogLevel::Success,
                     format!("Connected to {}", host),
                 );
-                self.fade_out_started = true;
+                // Do NOT set `fade_out_started` immediately — the watcher in
+                // `TerminalView::spawn_backend_listeners` holds briefly on the
+                // green "Connected" state before kicking off the fade-out so
+                // the confirmation doesn't vanish before the user can read it.
             }
             RemoteStatus::Disconnected => {
                 self.log(
@@ -326,9 +338,13 @@ pub(crate) fn render_connection_overlay(
         .bg(rgb(term_bg()))
         .opacity(1.0)
         .with_transition(("connection-overlay-opacity", count))
-        .transition_when(is_fading_out, duration_slower(), EASE_STANDARD, |el| {
-            el.opacity(0.0)
-        })
+        .transition_when_else(
+            is_fading_out,
+            OVERLAY_FADE_OUT,
+            EASE_STANDARD,
+            |el| el.opacity(0.0),
+            |el| el.opacity(1.0),
+        )
         .child(
             div()
                 .flex()
@@ -381,14 +397,13 @@ pub(crate) fn render_connection_overlay(
                                     .text_sm()
                                     .text_color(rgb(color))
                                     .opacity(0.0)
-                                    .mt(px(-4.0))
                                     .with_transition(row_id)
                                     .transition_when_else(
                                         true,
-                                        duration_slower(),
-                                        EASE_STANDARD,
-                                        |el| el.opacity(1.0).mt_0(),
-                                        |el| el.opacity(0.0).mt(px(-4.0)),
+                                        LOG_ROW_FADE_IN,
+                                        EASE_OUT,
+                                        |el| el.opacity(1.0),
+                                        |el| el.opacity(0.0),
                                     )
                                     .child(text)
                             }),

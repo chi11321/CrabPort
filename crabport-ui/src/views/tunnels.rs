@@ -34,8 +34,10 @@ use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
 use crate::components::dialog::AlertController;
-use crate::components::list_row::{favorite_star, interactive_row};
-use crate::motion::RADIUS_SM;
+use crate::components::list_row::{
+    card_action_button, favorite_star, interactive_card, mono_font,
+};
+use crate::motion::{RADIUS_MD, RADIUS_SM};
 use crate::views::collection::{GroupedListView, render_grouped_list};
 use crate::views::group_rename::{GroupRenameState, GroupRenameView};
 use crate::views::sessions::ConnectionHost;
@@ -185,6 +187,7 @@ impl GroupedListView for TunnelsView {
     const NEW_BUTTON_ID: &'static str = "tunnels-new-btn";
     const NEW_BUTTON_KEY: &'static str = "tunnels.new_button";
     const EMPTY_KEY: &'static str = "tunnels.empty";
+    const FORM_DIALOG_ID: &'static str = "tunnel-form-dialog";
 
     fn items(&self) -> &[TunnelView] {
         &self.tunnels
@@ -335,20 +338,20 @@ fn tunnel_row(
     let tunnel_favorite = tunnel.favorite;
     let is_highlighted = is_hovered || force_highlight;
 
-    // Kind badge label + accent color + secondary address line.
-    let (kind_letter, kind_label, kind_color) = match tunnel.kind {
+    // Kind Lucide icon + label + accent color + secondary address line.
+    let (kind_icon, kind_label, kind_color) = match tunnel.kind {
         TunnelKind::Local => (
-            "L",
+            "icons/arrow-up-right.svg",
             t!("tunnels.kind_local").to_string(),
             kind_local_color(),
         ),
         TunnelKind::Remote => (
-            "R",
+            "icons/arrow-down-left.svg",
             t!("tunnels.kind_remote").to_string(),
             kind_remote_color(),
         ),
         TunnelKind::Dynamic => (
-            "D",
+            "icons/shuffle.svg",
             t!("tunnels.kind_dynamic").to_string(),
             kind_dynamic_color(),
         ),
@@ -359,11 +362,10 @@ fn tunnel_row(
         format!("{}:{}", tunnel.bind_addr, tunnel.bind_port)
     };
     let address_line = match tunnel.kind {
-        TunnelKind::Local | TunnelKind::Remote => format!(
-            "{}  {} → {}:{}",
-            kind_letter, bind_display, tunnel.target_host, tunnel.target_port
-        ),
-        TunnelKind::Dynamic => format!("{}  {} (SOCKS5)", kind_letter, bind_display),
+        TunnelKind::Local | TunnelKind::Remote => {
+            format!("{} → {}:{}", bind_display, tunnel.target_host, tunnel.target_port)
+        }
+        TunnelKind::Dynamic => format!("{} (SOCKS5)", bind_display),
     };
 
     // Status pill content.
@@ -388,99 +390,197 @@ fn tunnel_row(
     let on_edit_rc = Rc::new(on_edit);
     let on_remove_rc = Rc::new(on_remove);
 
-    // --- Left: kind badge + tunnel info ---
-    let info = div()
+    // --- Top row: direction badge + tunnel name + clickable status pill + star ---
+    let on_start_pill = on_start_rc.clone();
+    let on_stop_pill = on_stop_rc.clone();
+    let status_pill_id = ElementId::Name(
+        format!(
+            "tunnel-status-{}{}",
+            tunnel_id,
+            if is_favorite_copy { "-fav" } else { "" }
+        )
+        .into(),
+    );
+
+    let card_glow_accent = if tunnel_running {
+        status_running_color()
+    } else {
+        kind_color
+    };
+
+    let header_row = div()
         .flex()
         .flex_row()
-        .items_start()
+        .items_center()
         .gap_2()
+        .w_full()
         .min_w_0()
-        .flex_1()
-        // Kind badge (single letter, color-coded)
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_center()
-                .size_5()
-                .rounded(RADIUS_SM)
-                .bg(rgba((kind_color << 8) | 0x22))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(kind_color))
-                .child(kind_letter.to_string()),
-        )
-        // Name + address + host
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .flex_1()
-                .gap_0p5()
+                .flex_shrink_0()
+                .size_7()
+                .rounded(RADIUS_MD)
+                .bg(rgba((kind_color << 8) | 0x16))
+                .border_1()
+                .border_color(rgba((kind_color << 8) | 0x30))
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(text_primary()))
-                        .child(tunnel.name.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .child(address_line),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .child(format!("{} · {}", host_name, kind_label)),
+                    svg()
+                        .path(kind_icon)
+                        .size(px(14.0))
+                        .text_color(rgb(kind_color)),
                 ),
         )
-        .into_any_element();
-
-    // --- Right: status pill + favorite star ---
-    // Start/Stop/Edit/Delete live in the right-click context menu.
-    // Double-click the row toggles start/stop.
-    let right = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(text_primary()))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(tunnel.name.clone()),
+        )
+        .child(
+            div()
+                .id(status_pill_id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(if tunnel_running {
+                    rgba((status_running_color() << 8) | 0x1A)
+                } else {
+                    rgb(bg_base())
+                })
+                .border_1()
+                .border_color(if tunnel_running {
+                    rgba((status_running_color() << 8) | 0x44)
+                } else {
+                    rgb(border())
+                })
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    if tunnel_running {
+                        on_stop_pill(w, cx);
+                    } else {
+                        on_start_pill(w, cx);
+                    }
+                })
+                .child(div().size_1p5().rounded_full().bg(rgb(status_dot)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if tunnel_running {
+                            status_running_color()
+                        } else {
+                            text_muted()
+                        }))
+                        .child(status_text),
+                ),
+        )
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
-                .child(div().size_2().rounded_full().bg(rgb(status_dot)))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .child(status_text),
-                ),
+                .gap_0p5()
+                .flex_shrink_0()
+                .child(card_action_button(
+                    ElementId::Name(
+                        format!(
+                            "tunnel-edit-{}{}",
+                            tunnel_id,
+                            if is_favorite_copy { "-fav" } else { "" }
+                        )
+                        .into(),
+                    ),
+                    "icons/square-pen.svg",
+                    is_highlighted,
+                    term_blue(),
+                    Some("tunnel-form-dialog"),
+                    {
+                        let on_edit = on_edit_rc.clone();
+                        move |w, cx| on_edit(w, cx)
+                    },
+                ))
+                .child(favorite_star(
+                    "tunnel",
+                    tunnel_id,
+                    is_favorite_copy,
+                    tunnel_favorite,
+                    is_highlighted || tunnel_favorite,
+                    {
+                        let app = app.clone();
+                        move |cx| {
+                            app.update(cx, |app, cx| {
+                                app.toggle_tunnel_favorite(tunnel_id, cx);
+                            });
+                        }
+                    },
+                )),
         )
-        .child(favorite_star(
-            "tunnel",
-            tunnel_id,
-            tunnel_favorite,
-            is_highlighted || tunnel_favorite,
-            {
-                let app = app.clone();
-                move |cx| {
-                    app.update(cx, |app, cx| {
-                        app.toggle_tunnel_favorite(tunnel_id, cx);
-                    });
-                }
-            },
-        ))
         .into_any_element();
 
-    interactive_row(
+    // --- Middle row: recessed monospace route strip ---
+    let route_row = div()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded(RADIUS_SM)
+        .bg(rgb(bg_base()))
+        .border_1()
+        .border_color(rgb(border()))
+        .font_family(mono_font())
+        .text_xs()
+        .text_color(rgb(text_muted()))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
+        .child(address_line)
+        .into_any_element();
+
+    // --- Bottom row: host + kind metadata ---
+    let meta_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .text_color(rgb(text_muted()))
+        .child(
+            svg()
+                .path("icons/server.svg")
+                .size_3()
+                .flex_shrink_0()
+                .text_color(rgb(text_muted())),
+        )
+        .child(
+            div()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(format!("{} · {}", host_name, kind_label)),
+        )
+        .into_any_element();
+
+    interactive_card(
         row_id,
+        px(320.0),
         is_highlighted,
+        card_glow_accent,
         entity.clone(),
         (tunnel_id, is_favorite_copy),
         |view| &mut view.hovered_tunnel_id,
@@ -549,6 +649,10 @@ fn tunnel_row(
                             ContextMenuItem::new(t!("tunnels.edit").to_string(), {
                                 let on_edit = on_edit.clone();
                                 move |w, cx| {
+                                    gpui_animation::preset::pop::record_pop_origin(
+                                        "tunnel-form-dialog",
+                                        pos,
+                                    );
                                     on_edit(w, cx);
                                 }
                             })
@@ -610,6 +714,6 @@ fn tunnel_row(
                 }
             })
         },
-        vec![info, right],
+        vec![header_row, route_row, meta_row],
     )
 }

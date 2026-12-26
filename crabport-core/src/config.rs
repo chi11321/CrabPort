@@ -740,47 +740,47 @@ impl ThemeConfig {
         }
     }
 
-    /// "Modern Dark" — the new default. A refined, slightly cool neutral
-    /// dark with an indigo accent and well-tuned neutrals. Higher contrast
-    /// and less purple cast than the legacy Mocha palette.
+    /// "Modern Dark" — the default. Restrained carbon-graphite dark
+    /// (Ghostty × Linear × Zed aesthetic) with crisp neutral elevation and
+    /// calm slate-indigo accents.
     pub fn modern_dark() -> Self {
         Self {
             name: "modern-dark".into(),
             base: tc!(ThemeBase;
-                bg_base: "#14161c", bg_sidebar: "#0f1116", bg_tab_bar: "#0f1116"),
-            border: tc!(ThemeBorder; border: "#23262f"),
-            surface: tc!(ThemeSurface; surface_hover: "#1c1f27", surface_active: "#262a34"),
-            text: tc!(ThemeText; text_primary: "#e6e9ef", text_muted: "#8b90a0"),
+                bg_base: "#111216", bg_sidebar: "#0d0e12", bg_tab_bar: "#0c0d11"),
+            border: tc!(ThemeBorder; border: "#23252f"),
+            surface: tc!(ThemeSurface; surface_hover: "#17191f", surface_active: "#1f222b"),
+            text: tc!(ThemeText; text_primary: "#eceef2", text_muted: "#858a99"),
             button: tc!(ThemeButton;
-                bg: "#262a34", bg_hover: "#2e333f", bg_selected: "#363b48",
-                bg_pressed: "#3f4452", bg_disabled: "#14161c",
-                border: "#2e333f", text_disabled: "#6b7080"),
+                bg: "#1b1e26", bg_hover: "#242833", bg_selected: "#2a2f3d",
+                bg_pressed: "#323848", bg_disabled: "#12141a",
+                border: "#2a2e3b", text_disabled: "#5c6170"),
             button_primary: tc!(ThemeButton;
-                bg: "#6366f1", bg_hover: "#4f46e5", bg_selected: "#4338ca",
-                bg_disabled: "#312e81", border: "#6366f1", text_disabled: "#a5b4fc"),
+                bg: "#525ec4", bg_hover: "#5f6bd4", bg_selected: "#4752b3",
+                bg_disabled: "#272c54", border: "#6370db", text_disabled: "#9aa2de"),
             button_ghost: tc!(ThemeButton;
-                bg: "#00000000", bg_hover: "#2e333fff", bg_selected: "#262a34ff",
-                bg_disabled: "#00000000", border: "#00000000", text_disabled: "#6b7080ff"),
+                bg: "#00000000", bg_hover: "#262a35ff", bg_selected: "#20232dff",
+                bg_disabled: "#00000000", border: "#00000000", text_disabled: "#646978ff"),
             tab_button: tc!(ThemeButton;
-                bg: "#0f1116", bg_hover: "#1c1f27", bg_selected: "#262a34",
-                bg_pressed: "#2e333f", bg_disabled: "#0a0c10",
-                border: "#23262f", text_disabled: "#2e333f"),
+                bg: "#0c0d11", bg_hover: "#15171e", bg_selected: "#1c1f28",
+                bg_pressed: "#222631", bg_disabled: "#090a0d",
+                border: "#23252f", text_disabled: "#2f3340"),
             input: tc!(ThemeInput;
-                bg: "#0f1116", bg_focused: "#14161c", bg_disabled: "#0a0c10",
-                text_disabled: "#2e333f", border: "#23262f", border_hover: "#2e333f",
-                border_focused: "#818cf8", border_error: "#f87171",
-                placeholder: "#6b7080", selection: "#818cf833"),
+                bg: "#0d0e12", bg_focused: "#12141a", bg_disabled: "#090a0d",
+                text_disabled: "#2f3340", border: "#23252f", border_hover: "#353947",
+                border_focused: "#6e7ae2", border_error: "#e57373",
+                placeholder: "#5c6170", selection: "#6e7ae233"),
             command: tc!(ThemeCommand;
-                overlay: "#00000050", bg: "#14161c", border: "#23262f",
-                item_hover: "#1c1f27", item_active: "#262a34", group_label: "#6b7080"),
+                overlay: "#00000066", bg: "#14161c", border: "#262936",
+                item_hover: "#1c1f28", item_active: "#242834", group_label: "#646978"),
             terminal: tc!(ThemeTerminal;
-                fg: "#e8ebf2", bg: "#1b1e26", cursor: "#ccd2e8",
-                black: "#3a4150", red: "#e5726f", green: "#7cc38a", yellow: "#e4c46a",
-                blue: "#8ba2e8", magenta: "#d597e6", cyan: "#5bc8d8", white: "#cdd2de",
-                bright_black: "#7b8294", bright_red: "#f08e8b", bright_green: "#98d6a4",
-                bright_yellow: "#efd98c", bright_blue: "#a6b8f0", bright_magenta: "#e2a9ef",
-                bright_cyan: "#7ad6e4", bright_white: "#e8ebf2"),
-            selection: tc!(ThemeSelection; bg: "#6b7080"),
+                fg: "#eceef2", bg: "#111216", cursor: "#c8cce4",
+                black: "#2b2e3b", red: "#e87c86", green: "#5ec492", yellow: "#e5c07b",
+                blue: "#7aa2f7", magenta: "#b896f2", cyan: "#67c6d4", white: "#c5c9d4",
+                bright_black: "#646978", bright_red: "#f2969e", bright_green: "#7ad6a8",
+                bright_yellow: "#efd196", bright_blue: "#96b8fa", bright_magenta: "#cbb0f7",
+                bright_cyan: "#87d6e2", bright_white: "#eceef2"),
+            selection: tc!(ThemeSelection; bg: "#52586a"),
         }
     }
 
@@ -1234,6 +1234,37 @@ fn normalize(cfg: &mut CrabPortConfig) {
     }
     if cfg.ai.active.is_empty() {
         cfg.ai.active = DEFAULT_PROVIDER_ID.into();
+    }
+    // Migrate untouched previous `modern-dark` presets to the refined
+    // carbon-graphite `modern-dark` palette while leaving any user-customized
+    // colors untouched.
+    let is_legacy_modern_dark = cfg.appearance.theme.name == "modern-dark"
+        && ((cfg
+            .appearance
+            .theme
+            .base
+            .bg_base
+            .eq_ignore_ascii_case("#13151b")
+            && cfg
+                .appearance
+                .theme
+                .button_primary
+                .bg
+                .eq_ignore_ascii_case("#4c56c0"))
+            || (cfg
+                .appearance
+                .theme
+                .base
+                .bg_base
+                .eq_ignore_ascii_case("#0b0d12")
+                && cfg
+                    .appearance
+                    .theme
+                    .button_primary
+                    .bg
+                    .eq_ignore_ascii_case("#2563eb")));
+    if is_legacy_modern_dark {
+        cfg.appearance.theme = ThemeConfig::modern_dark();
     }
 }
 

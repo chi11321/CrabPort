@@ -44,7 +44,7 @@ use gpui_animation::animation::TransitionExt;
 use crate::color::*;
 use crate::components::button::Button;
 use crate::components::overlay::render_overlay;
-use crate::motion::{EASE_LINEAR, RADIUS_LG, RADIUS_MD, duration_base};
+use crate::motion::{RADIUS_LG, RADIUS_MD, SPRING_POPOVER, duration_base};
 
 // ---------------------------------------------------------------------------
 // Severity
@@ -149,7 +149,7 @@ impl Default for AlertState {
 
 /// How long the dismiss animation runs before the state is dropped. Should
 /// match the `transition_when_else` duration used in `render_dialog`.
-const ALERT_DISMISS_MS: u64 = 160;
+const ALERT_DISMISS_MS: u64 = 95;
 
 pub struct AlertController {
     /// `None` when no alert is showing or dismissing.
@@ -332,6 +332,7 @@ fn render_dialog(
 
     div()
         .id(dialog_id.clone())
+        .relative()
         .w(px(420.0))
         .bg(rgb(bg_base()))
         .border_1()
@@ -342,9 +343,9 @@ fn render_dialog(
         .flex_col()
         .p_6()
         .gap_4()
-        // Initial hidden state; the transition animates these to visible.
+        // Initial hidden state; glides up smoothly with spring momentum.
         .opacity(0.0)
-        .mt(px(-16.0))
+        .top(px(8.0))
         // Prevent clicks on the dialog from bubbling to the overlay (which
         // would dismiss it).
         .when(open, |el| {
@@ -356,9 +357,9 @@ fn render_dialog(
         .transition_when_else(
             open,
             duration_base(),
-            EASE_LINEAR,
-            |el| el.opacity(1.0).mt_0(),
-            |el| el.opacity(0.0).mt(px(-16.0)),
+            SPRING_POPOVER,
+            |el| el.opacity(1.0).translate_y(px(0.0)),
+            |el| el.opacity(0.0).translate_y(px(8.0)),
         )
         // Title row: icon + heading
         .child(

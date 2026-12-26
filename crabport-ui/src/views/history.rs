@@ -35,10 +35,12 @@ use crabport_core::store::{ConnectionEvent, ConnectionStatus};
 
 use crate::app_state::AppState;
 use crate::color::*;
-use crate::components::button::Button;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
 use crate::components::dialog::{AlertController, AlertSeverity, AlertState};
 use crate::motion::{EASE_STANDARD, RADIUS_MD, duration_fast};
+use crate::views::collection::{
+    HeaderButtonKind, header_action_button, render_page_header, render_page_separator,
+};
 
 /// Fixed height of one list row (incl. the 4 px gap below it). Required
 /// by [`uniform_list`], which measures one row and assumes the rest are
@@ -152,39 +154,49 @@ impl Render for HistoryView {
         // --- Clear-all button (confirmation alert, then wipe + repaint) ---
         let alert_controller = self.alert_controller.clone();
         let entity_for_clear = cx.entity().downgrade();
-        let clear_btn = Button::new("connection-history-clear-btn")
-            .ghost()
-            .icon("icons/trash.svg")
-            .w_auto()
-            .px_2()
-            .child(t!("connection_history.clear").to_string())
-            .on_click(move |_e, _w, cx| {
-                let Some(ref ac) = alert_controller else {
-                    return;
-                };
-                let entity = entity_for_clear.clone();
-                ac.update(cx, |c, cx| {
-                    c.show(
-                        AlertState {
-                            severity: AlertSeverity::Danger,
-                            title: t!("connection_history.clear_title").to_string().into(),
-                            description: Some(
-                                t!("connection_history.clear_prompt").to_string().into(),
-                            ),
-                            confirm_label: t!("connection_history.clear_confirm")
-                                .to_string()
-                                .into(),
-                            cancel_label: t!("terminal.host_key_cancel").to_string().into(),
-                            on_confirm: Some(Rc::new(move |_w, cx| {
-                                let _ = AppState::store(cx).lock().clear_connection_history();
-                                let _ = entity.update(cx, |_, cx| cx.notify());
-                            })),
-                            ..AlertState::default()
-                        },
-                        cx,
-                    );
-                });
-            });
+        let header_actions: Vec<AnyElement> = if count > 0 {
+            vec![
+                header_action_button(
+                    "connection-history-clear-btn",
+                    "icons/trash.svg",
+                    t!("connection_history.clear").to_string(),
+                    HeaderButtonKind::Ghost,
+                    move |_e, _w, cx| {
+                        let Some(ref ac) = alert_controller else {
+                            return;
+                        };
+                        let entity = entity_for_clear.clone();
+                        ac.update(cx, |c, cx| {
+                            c.show(
+                                AlertState {
+                                    severity: AlertSeverity::Danger,
+                                    title: t!("connection_history.clear_title").to_string().into(),
+                                    description: Some(
+                                        t!("connection_history.clear_prompt").to_string().into(),
+                                    ),
+                                    confirm_label: t!("connection_history.clear_confirm")
+                                        .to_string()
+                                        .into(),
+                                    cancel_label: t!("terminal.host_key_cancel")
+                                        .to_string()
+                                        .into(),
+                                    on_confirm: Some(Rc::new(move |_w, cx| {
+                                        let _ =
+                                            AppState::store(cx).lock().clear_connection_history();
+                                        let _ = entity.update(cx, |_, cx| cx.notify());
+                                    })),
+                                    ..AlertState::default()
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            ]
+        } else {
+            Vec::new()
+        };
 
         let entity = cx.entity().downgrade();
         let context_menu = self.context_menu.clone();
@@ -193,30 +205,16 @@ impl Render for HistoryView {
             .size_full()
             .flex()
             .flex_col()
-            // --- Header: title + Clear button ---
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .pt_4()
-                    .pb_2()
-                    .text_sm()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(text_primary()))
-                            .child(t!("sidebar.history").to_string()),
-                    )
-                    .when(count > 0, |el| el.child(clear_btn)),
-            )
+            // --- Header: matches Sessions / Tunnels / Snippets pixel-for-pixel ---
+            .child(render_page_header(
+                t!("sidebar.history").to_string(),
+                count,
+                header_actions,
+            ))
             // --- Separator ---
-            .child(div().h_px().bg(rgb(border())).mx_4())
+            .child(render_page_separator())
             // --- Event list (virtualized) or empty state ---
-            .child(div().flex_1().min_h_0().px_4().py_2().when_else(
+            .child(div().flex_1().min_h_0().px_6().py_4().when_else(
                 count == 0,
                 |el| {
                     el.flex().items_center().justify_center().child(

@@ -79,10 +79,11 @@ pub fn group_header(
         .flex_row()
         .items_center()
         .gap_2()
-        .px_3()
-        .py_1()
+        .px_2()
+        .py_1p5()
         .mt_2()
         .rounded(RADIUS_MD)
+        .cursor_pointer()
         // Pre-set the rest background so the transition registry has a
         // concrete `Some(bg)` to interpolate *from* on hover-in. Without
         // this the initial `to.bg` is `None` and the hover-in animation
@@ -175,16 +176,22 @@ pub fn group_header(
         .when(!is_renaming, |el| {
             el.child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(text_primary()))
                     .child(name),
             )
         })
-        // Member count — hidden while renaming.
+        // Member count pill — hidden while renaming.
         .when(!is_renaming, |el| {
             el.child(
                 div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
                     .text_xs()
                     .text_color(rgb(text_muted()))
                     .child(t!("groups.member_count", count = member_count).to_string()),

@@ -16,10 +16,10 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::label::Label;
-use gpui_component::scroll::Scrollbar;
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
+use crate::components::scroll::ScrollbarOverlay;
 use crate::color::*;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::components::window_layout::{
@@ -90,7 +90,7 @@ impl AboutWindow {
     /// Open the About window (or no-op if one already exists — callers
     /// should normally go through [`crate::windows::focus_or_open`] for the
     /// singleton check).
-    pub fn open(cx: &mut App) -> WindowHandle<gpui_component::Root> {
+    pub fn open(cx: &mut App) -> Task<Result<WindowHandle<gpui_component::Root>>> {
         // Slightly taller than the original single-pane About so the License
         // tab has room for a scrollable text block + dependency list.
         let options = crate::windows::aux_window_options(
@@ -112,7 +112,6 @@ impl AboutWindow {
                 gpui_component::Root::new(view, window, cx)
             })
         })
-        .expect("Failed to open About window")
     }
 
     fn render_version_pane(&self) -> impl IntoElement {
@@ -251,18 +250,10 @@ impl AboutWindow {
                     .rounded(RADIUS_MD)
                     .overflow_hidden()
                     .child(deps_list)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .bottom_0()
-                            .w(px(16.0))
-                            .child(
-                                Scrollbar::vertical(&deps_scroll)
-                                    .scrollbar_show(gpui_component::scroll::ScrollbarShow::Hover),
-                            ),
-                    ),
+                    .child(ScrollbarOverlay::vertical(
+                        "about-deps-scrollbar",
+                        deps_scroll.clone(),
+                    )),
             )
     }
 }

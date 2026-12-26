@@ -14,7 +14,7 @@
 use std::rc::Rc;
 
 use gpui::*;
-use gpui_component::input::InputState;
+use gpui_component::input::{InputState, TextareaState};
 use rust_i18n::t;
 
 use crabport_core::credential::{GroupEntry, GroupKind};
@@ -22,9 +22,10 @@ use crabport_core::credential::{GroupEntry, GroupKind};
 use crate::app::CrabportApp;
 use crate::app_state::AppState;
 use crate::components::form::{
-    form_dialog, form_footer, form_title, group_dropdown, label_block, text_field,
+    form_footer, form_title, group_dropdown, label_block, pop_form_dialog, text_field,
 };
-use crate::components::overlay::render_overlay;
+use crate::components::overlay::render_pop_overlay;
+use crate::components::scroll::{ScrollView, ScrollbarMode};
 
 // ---------------------------------------------------------------------------
 // Output passed to the save callback
@@ -75,7 +76,7 @@ pub struct SnippetFormState {
     /// Created with `.multi_line(true)` so the underlying InputState is a
     /// textarea. The `StyledInput` also receives `.multi_line(true).rows(5)`
     /// at render time to size the shell.
-    pub command_input: Entity<InputState>,
+    pub command_input: Entity<TextareaState>,
     /// Open/close animation state. `true` while the overlay is visible
     /// (drives the backdrop fade + dialog slide-in transition).
     pub open: bool,
@@ -100,7 +101,7 @@ pub struct SnippetFormState {
 impl SnippetFormState {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx));
-        let command_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let command_input = cx.new(|cx| TextareaState::new(window, cx));
         let group_search_input = cx.new(|cx| InputState::new(window, cx));
 
         Self {
@@ -228,7 +229,7 @@ pub struct SnippetFormView {
     open: bool,
     editing: bool,
     name_input: Entity<InputState>,
-    command_input: Entity<InputState>,
+    command_input: Entity<TextareaState>,
     errors: SnippetValidationErrors,
     group_id: Option<i64>,
     group_dropdown_open: bool,
@@ -257,20 +258,24 @@ impl SnippetFormView {
 }
 
 impl RenderOnce for SnippetFormView {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Load snippet groups from the store so newly-created groups appear
         // without a round-trip through the app state (mirrors how the tunnel
         // form receives `hosts` pre-loaded).
-        let groups = AppState::store(_cx)
+        let groups = AppState::store(cx)
             .lock()
             .groups(GroupKind::Snippet)
             .unwrap_or_default();
 
-        render_overlay(
+        let open = self.open;
+        let on_close = self.on_close.clone();
+        render_pop_overlay(
             ElementId::Name("snippet-edit-overlay".into()),
-            self.open,
-            self.on_close.clone(),
-            render_dialog(self, groups),
+            open,
+            on_close,
+            window,
+            cx,
+            |container_bounds, _cx| render_dialog(self, groups, container_bounds),
         )
     }
 }
@@ -279,7 +284,11 @@ impl RenderOnce for SnippetFormView {
 // Render helpers
 // ---------------------------------------------------------------------------
 
-fn render_dialog(view: SnippetFormView, groups: Vec<GroupEntry>) -> impl IntoElement {
+fn render_dialog(
+    view: SnippetFormView,
+    groups: Vec<GroupEntry>,
+    container_bounds: Bounds<Pixels>,
+) -> impl IntoElement {
     let SnippetFormView {
         open,
         editing,
@@ -300,27 +309,45 @@ fn render_dialog(view: SnippetFormView, groups: Vec<GroupEntry>) -> impl IntoEle
         t!("snippets.new_button").to_string()
     };
 
-    form_dialog("snippet-edit-dialog", open, 420.0, |d| d.p_6())
-        // Title
-        .child(form_title(title))
-        // Name
-        .child(text_field(
-            "snippet-edit-name",
-            name_input,
-            t!("snippets.name").to_string(),
-            errors.name.clone(),
-        ))
-        // Group dropdown
-        .child(render_group_selector(
-            group_id,
-            group_dropdown_open,
-            groups,
-            group_search_input,
-            app.clone(),
-        ))
-        // Command (multi-line)
-        .child(
-            div().child(
+    pop_form_dialog(
+        "snippet-edit-dialog",
+        open,
+        container_bounds,
+        size(px(420.0), px(520.0)),
+        |d| d,
+    )
+    // Fixed header: Title + Name + Group
+    .child(
+        div()
+            .flex_shrink_0()
+            .p_6()
+            .pb_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(form_title(title))
+            .child(text_field(
+                "snippet-edit-name",
+                name_input,
+                t!("snippets.name").to_string(),
+                errors.name.clone(),
+            ))
+            .child(render_group_selector(
+                group_id,
+                group_dropdown_open,
+                groups,
+                group_search_input,
+                app.clone(),
+            )),
+    )
+    // Scrollable body below Group: Command (multi-line)
+    .child(
+        ScrollView::new("snippet-form-scroll")
+            .flex_1()
+            .min_h_0()
+            .mode(ScrollbarMode::Always)
+            .content_style(|d| d.px_6().pb_4().flex().flex_col().gap_4())
+            .child(
                 text_field(
                     "snippet-edit-command",
                     command_input,
@@ -330,9 +357,15 @@ fn render_dialog(view: SnippetFormView, groups: Vec<GroupEntry>) -> impl IntoEle
                 .multi_line(true)
                 .rows(5),
             ),
-        )
-        // Buttons
-        .child(render_buttons(app, on_close, on_save))
+    )
+    // Fixed footer: Buttons
+    .child(
+        div()
+            .flex_shrink_0()
+            .p_6()
+            .pt_2()
+            .child(render_buttons(app, on_close, on_save)),
+    )
 }
 
 fn render_buttons(

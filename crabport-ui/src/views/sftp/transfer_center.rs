@@ -32,13 +32,18 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_component::scroll::{Scrollbar, ScrollbarShow};
+use gpui_animation::preset::pop::{PopConfig, PopTarget, PopTransitionExt, record_pop_origin};
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
+use crate::components::scroll::ScrollbarOverlay;
 use crate::color::*;
+use crate::components::list_row::mono_font;
 use crate::layouts::toolbar::color_accent;
-use crate::motion::{EASE_STANDARD, RADIUS_LG, RADIUS_SM, duration_base, duration_fast};
+use crate::motion::{
+    EASE_STANDARD, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, duration_base, duration_fast,
+    speed_multiplier,
+};
 use crabport_sftp::TransferControl;
 use crabport_terminal::terminal::SftpTransferKind;
 
@@ -47,10 +52,9 @@ const MAX_RECORDS: usize = 200;
 /// Hard cap on simultaneous job rows — a runaway caller can't grow the panel
 /// without bound. Transfers past the cap still run; they just aren't listed.
 const MAX_JOBS: usize = 32;
-/// Pop-in/out animation duration. Must match the `transition_when_else`
-/// duration in `render_panel` so the dismiss timer clears state at the right
-/// moment.
-const DISMISS_MS: u64 = 180;
+/// Base dismiss delay (ms) at 1.0× speed so the `preset::pop` spring shrink-out
+/// completes before unmounting. Scaled by [`speed_multiplier`].
+const DISMISS_MS: u64 = 240;
 
 /// Panel width in px. Wide enough for a two-line job row with two trailing
 /// buttons, narrow enough to read as a popover anchored to the toolbar.
@@ -232,12 +236,17 @@ impl TransferCenter {
         self.generation = self.generation.wrapping_add(1);
         self.anchor = Some(anchor);
         self.open = true;
-        gpui_animation::reset_transition(&ElementId::Name("sftp-transfer-panel".into()));
+        // Record the click coordinate as the `preset::pop` launch origin
+        // (covers both the toolbar toggle button and the in-flight progress
+        // chip) and reset any settled transition state so the popover always
+        // grows freshly out of the trigger.
+        record_pop_origin("sftp-transfer-panel", anchor);
         cx.notify();
     }
 
-    /// Begin the dismiss animation. After [`DISMISS_MS`] the anchor is
-    /// dropped so the panel no longer captures renders.
+    /// Begin the dismiss animation. After [`DISMISS_MS`] (scaled by the user's
+    /// animation speed setting) the anchor is dropped so the panel no longer
+    /// captures renders.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         if !self.open {
             return;
@@ -247,9 +256,10 @@ impl TransferCenter {
         self.open = false;
         cx.notify();
 
+        let dismiss_ms = ((DISMISS_MS as f32) * speed_multiplier()).round().max(40.0) as u64;
         let entity = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| {
-            smol::Timer::after(std::time::Duration::from_millis(DISMISS_MS)).await;
+            smol::Timer::after(std::time::Duration::from_millis(dismiss_ms)).await;
             let _ = entity.update(cx, |this, cx| {
                 if this.generation == dismiss_gen {
                     this.anchor = None;
@@ -285,7 +295,6 @@ impl Render for TransferCenter {
             return div().into_any_element();
         };
         let open = self.open;
-        let viewport = _window.viewport_size();
         let entity = cx.entity().downgrade();
         let active = self.jobs.len();
 
@@ -340,51 +349,58 @@ impl Render for TransferCenter {
             .track_scroll(&scroll_handle);
             div()
                 .relative()
+                .w_full()
                 .flex_1()
                 .min_h_0()
                 .child(list)
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .bottom_0()
-                        .w(px(10.0))
-                        .child(
-                            Scrollbar::vertical(&scroll_handle)
-                                .scrollbar_show(ScrollbarShow::Hover),
-                        ),
-                )
+                .child(ScrollbarOverlay::vertical(
+                    "sftp-transfer-center-scrollbar",
+                    scroll_handle.clone(),
+                ))
                 .into_any_element()
         };
 
-        render_panel(anchor, open, body, active, viewport, entity).into_any_element()
+        render_panel(anchor, open, body, active, _window, entity).into_any_element()
     }
 }
 
-/// Render the panel. Anchored to `anchor` (the trigger's position), clamped
-/// to stay inside the window.
+/// Render the panel with an origin-anchored `preset::pop` grow-in / shrink-out
+/// spring animation emerging directly from the clicked trigger button or
+/// progress chip, clamped cleanly inside the window.
 fn render_panel(
     anchor: Point<Pixels>,
     open: bool,
     body: AnyElement,
     active: usize,
-    viewport: Size<Pixels>,
+    window: &mut Window,
     entity: WeakEntity<TransferCenter>,
 ) -> impl IntoElement {
     let overlay_id = ElementId::Name("sftp-transfer-overlay".into());
     let panel_id = ElementId::Name("sftp-transfer-panel".into());
+    let viewport = window.viewport_size();
+    let margin = 10.0_f32;
+    let win_w = f32::from(viewport.width);
+    let win_h = f32::from(viewport.height);
 
+    // Align the panel's right edge near the trigger when on the right side
+    // (typical bottom-right toolbar button) and open above the bottom bar.
     let mut x = f32::from(anchor.x);
-    let mut y = f32::from(anchor.y) + 28.0; // below the trigger
-    // Flip left when the panel would overflow the right edge.
-    if x + PANEL_W > f32::from(viewport.width) {
-        x = (f32::from(anchor.x) - PANEL_W).max(0.0);
+    if x + PANEL_W + margin > win_w {
+        x = (f32::from(anchor.x) - PANEL_W + 12.0).max(margin);
     }
-    // Flip up when it would overflow the bottom edge.
-    if y + PANEL_H > f32::from(viewport.height) {
-        y = (f32::from(anchor.y) - PANEL_H - 4.0).max(0.0);
+    x = x.clamp(margin, (win_w - PANEL_W - margin).max(margin));
+
+    let mut y = f32::from(anchor.y) + 20.0;
+    if y + PANEL_H + margin > win_h {
+        y = (f32::from(anchor.y) - PANEL_H - 14.0).max(margin);
     }
+    y = y.clamp(margin, (win_h - PANEL_H - margin).max(margin));
+
+    let pop_config = PopConfig::new(size(px(PANEL_W), px(PANEL_H)))
+        .target(PopTarget::Point(point(px(x), px(y))))
+        .viewport_margin(px(margin))
+        .initial_scale_xy(0.38, 0.30)
+        .spring(SPRING_POPOVER);
 
     div()
         .id(overlay_id.clone())
@@ -411,29 +427,16 @@ fn render_panel(
         .child(
             div()
                 .id(panel_id.clone())
-                .absolute()
-                .top(px(y))
-                .left(px(x))
-                .w(px(PANEL_W))
                 .h(px(PANEL_H))
                 .flex()
                 .flex_col()
-                .bg(rgb(bg_base()))
+                .bg(rgb(command_bg()))
                 .border_1()
-                .border_color(rgb(border()))
+                .border_color(rgb(command_border()))
                 .rounded(RADIUS_LG)
                 .shadow_lg()
                 .overflow_hidden()
-                .opacity(0.0)
-                .mt(px(-4.0))
-                .with_transition(panel_id)
-                .transition_when_else(
-                    open,
-                    duration_base(),
-                    EASE_STANDARD,
-                    |el| el.opacity(1.0).mt_0(),
-                    |el| el.opacity(0.0).mt(px(-4.0)),
-                )
+                .with_pop_origin(panel_id, open, window, pop_config)
                 .when(open, |el| {
                     el.on_click(|_e, _w, cx| {
                         cx.stop_propagation();
@@ -539,6 +542,7 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
 
     div()
         .relative()
+        .w_full()
         .h(px(JOB_ROW_HEIGHT))
         .px_3()
         .border_b_1()
@@ -548,6 +552,7 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
         .justify_center()
         .child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -690,6 +695,7 @@ fn render_history_row(idx: usize, record: TransferRecord) -> impl IntoElement {
 
     div()
         .id(ElementId::Name(format!("history-row-{}", idx).into()))
+        .w_full()
         .h(px(RECORD_ROW_HEIGHT))
         .flex()
         .flex_row()
@@ -713,23 +719,34 @@ fn render_history_row(idx: usize, record: TransferRecord) -> impl IntoElement {
                 .text_color(rgb(text_muted()))
                 .min_w_0()
                 .flex_1()
-                .truncate()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
                 .child(message),
         )
+        // Right-aligned timestamp + success/failure icon cluster.
         .child(
             div()
-                .text_xs()
                 .flex_shrink_0()
-                .text_color(rgb(text_muted()))
-                .child(time_label),
-        )
-        // Trailing status: check / cross icon instead of "Success" / "Failed".
-        .child(
-            svg()
-                .path(status_icon)
-                .size(px(13.0))
-                .flex_shrink_0()
-                .text_color(rgb(status_color)),
+                .ml_auto()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_xs()
+                        .text_color(rgb(text_muted()))
+                        .child(time_label),
+                )
+                .child(
+                    svg()
+                        .path(status_icon)
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(status_color)),
+                ),
         )
 }
 

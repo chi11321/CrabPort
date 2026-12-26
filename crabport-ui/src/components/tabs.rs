@@ -1,5 +1,5 @@
 use crate::components::segmented_control::{Segment, SegmentedControl};
-use crate::motion::{EASE_STANDARD, duration_slower};
+use crate::motion::{EASE_OUT, SPRING_SMOOTH, duration_slower};
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
 
@@ -161,7 +161,8 @@ impl RenderOnce for Tabs {
             self.on_change;
 
         let mut ctrl = SegmentedControl::new(ElementId::Name(format!("{}-ctrl", self.id).into()))
-            .active(active);
+            .active(active)
+            .flex_shrink_0();
         ctrl.style().refine(&self.ctrl_style);
 
         let track_id = ElementId::Name(format!("{}-slide-track", self.id).into());
@@ -211,7 +212,7 @@ impl RenderOnce for Tabs {
                 .transition_when_else(
                     is_active,
                     duration_slower(),
-                    EASE_STANDARD,
+                    EASE_OUT,
                     |state| state.opacity(1.),
                     |state| state.opacity(0.),
                 )
@@ -245,7 +246,7 @@ impl RenderOnce for Tabs {
             track = track.transition_when_else(
                 active == i,
                 duration_slower(),
-                EASE_STANDARD,
+                SPRING_SMOOTH,
                 move |state| state.left(target),
                 |state| state,
             );
@@ -274,7 +275,7 @@ impl RenderOnce for Tabs {
                 sizing = sizing.transition_when_else(
                     active == i,
                     duration_slower(),
-                    EASE_STANDARD,
+                    SPRING_SMOOTH,
                     move |state| state.h(h).max_h(h),
                     |state| state,
                 );
@@ -290,7 +291,7 @@ impl RenderOnce for Tabs {
                 area = area.transition_when_else(
                     active == i,
                     duration_slower(),
-                    EASE_STANDARD,
+                    SPRING_SMOOTH,
                     move |state| state.max_h(h),
                     |state| state,
                 );
@@ -302,6 +303,7 @@ impl RenderOnce for Tabs {
                 .relative()
                 .w_full()
                 .flex_1()
+                .min_h_0()
                 .overflow_hidden()
                 .child(track)
                 .into_any_element()
@@ -316,7 +318,7 @@ impl RenderOnce for Tabs {
         // flex-fill mode: `h_full` so the content area's `flex_1` can fill
         //   the remaining vertical space.
         // -----------------------------------------------------------------------
-        let mut root = div().id(self.id).flex().flex_col().w_full().gap_2();
+        let mut root = div().id(self.id).flex().flex_col().w_full().min_h_0().gap_2();
 
         if !height_driven {
             root = root.h_full();

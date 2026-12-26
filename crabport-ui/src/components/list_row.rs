@@ -7,12 +7,420 @@
 //! while the ids, spacing, and transitions live here once.
 
 use std::rc::Rc;
+use std::time::Instant;
 
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::preset::pop::PopOriginExt;
+use gpui_animation::presence::Presence;
 
 use crate::color::*;
-use crate::motion::{EASE_STANDARD, RADIUS_MD, duration_fast, duration_moderate};
+use crate::motion::{
+    EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_base, duration_fast,
+};
+
+#[inline]
+fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let h_from = if a.s <= 0.0 || a.l <= 0.0 || a.l >= 1.0 {
+        b.h
+    } else {
+        a.h
+    };
+    let h_to = if b.s <= 0.0 || b.l <= 0.0 || b.l >= 1.0 {
+        a.h
+    } else {
+        b.h
+    };
+    let mut dh = h_to - h_from;
+    if dh > 0.5 {
+        dh -= 1.0;
+    } else if dh < -0.5 {
+        dh += 1.0;
+    }
+    Hsla {
+        h: (h_from + dh * t).rem_euclid(1.0),
+        s: (a.s + (b.s - a.s) * t).clamp(0.0, 1.0),
+        l: (a.l + (b.l - a.l) * t).clamp(0.0, 1.0),
+        a: (a.a + (b.a - a.a) * t).clamp(0.0, 1.0),
+    }
+}
+
+/// Monospace font family for technical readouts (host addresses, ports,
+/// tunnel routes, snippet commands).
+pub fn mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Consolas"
+    } else {
+        "monospace"
+    }
+}
+
+/// Per-card GPU glow animation state stored in GPUI's keyed window state
+/// (automatically reclaimed when the card unmounts).
+struct CardGlowState {
+    intensity: f32,
+    target_pos: Point<f32>,
+    cur_pos: Point<f32>,
+    bounds: Bounds<Pixels>,
+    last_tick: Instant,
+    has_pointer: bool,
+    was_animating: bool,
+}
+
+impl Default for CardGlowState {
+    fn default() -> Self {
+        Self {
+            intensity: 0.0,
+            target_pos: point(0.5, 0.5),
+            cur_pos: point(0.5, 0.5),
+            bounds: Bounds::default(),
+            last_tick: Instant::now(),
+            has_pointer: false,
+            was_animating: false,
+        }
+    }
+}
+
+impl CardGlowState {
+    fn update_pointer(&mut self, window_pos: Point<Pixels>) -> bool {
+        let w = f32::from(self.bounds.size.width);
+        let h = f32::from(self.bounds.size.height);
+        if w <= 1.0 || h <= 1.0 {
+            return false;
+        }
+        let nx = ((f32::from(window_pos.x - self.bounds.origin.x)) / w).clamp(0.0, 1.0);
+        let ny = ((f32::from(window_pos.y - self.bounds.origin.y)) / h).clamp(0.0, 1.0);
+        let next = point(nx, ny);
+        if !self.has_pointer {
+            self.target_pos = next;
+            self.cur_pos = next;
+            self.has_pointer = true;
+            return true;
+        }
+        let moved = (next.x - self.target_pos.x).abs() > 0.002
+            || (next.y - self.target_pos.y).abs() > 0.002;
+        if moved {
+            self.target_pos = next;
+        }
+        moved
+    }
+
+    /// Advance fade progress (`[0, 1]`) and smoothed cursor position.
+    /// Uses wall-clock linear progress (`240 ms` fade-in, `320 ms` fade-out)
+    /// shaped with cubic smoothstep so fade-in and fade-out are unmistakably
+    /// gradual on dark surfaces instead of snapping.
+    /// Returns `(eased_intensity, pos, needs_next_frame)`.
+    fn tick(&mut self, active: bool) -> (f32, Point<f32>, bool) {
+        let now = Instant::now();
+        let dt = if self.was_animating {
+            now.duration_since(self.last_tick)
+                .as_secs_f32()
+                .clamp(0.0, 0.05)
+        } else {
+            // Fresh transition from settled state: start from 0 step on frame 0
+            // and begin advancing on the very next VSync frame.
+            0.0
+        };
+        self.last_tick = now;
+
+        const FADE_IN_SECS: f32 = 0.24;
+        const FADE_OUT_SECS: f32 = 0.32;
+        let mult = crate::motion::speed_multiplier().max(0.05);
+
+        if active {
+            self.intensity = (self.intensity + dt / (FADE_IN_SECS * mult)).min(1.0);
+        } else {
+            self.intensity = (self.intensity - dt / (FADE_OUT_SECS * mult)).max(0.0);
+        }
+
+        let target_i = if active { 1.0 } else { 0.0 };
+        if self.intensity == 0.0 && !active {
+            self.has_pointer = false;
+            self.cur_pos = self.target_pos;
+            self.was_animating = false;
+            return (0.0, self.cur_pos, false);
+        }
+
+        if dt > 0.0 {
+            let kp = 1.0 - (-dt * 18.0).exp();
+            self.cur_pos.x += (self.target_pos.x - self.cur_pos.x) * kp;
+            self.cur_pos.y += (self.target_pos.y - self.cur_pos.y) * kp;
+            if (self.cur_pos.x - self.target_pos.x).abs() < 0.001 {
+                self.cur_pos.x = self.target_pos.x;
+            }
+            if (self.cur_pos.y - self.target_pos.y).abs() < 0.001 {
+                self.cur_pos.y = self.target_pos.y;
+            }
+        }
+
+        let needs_next = (self.intensity - target_i).abs() > 0.0
+            || (self.cur_pos.x - self.target_pos.x).abs() > 0.0
+            || (self.cur_pos.y - self.target_pos.y).abs() > 0.0;
+        self.was_animating = needs_next;
+
+        // Cubic smoothstep for soft ease-in / ease-out.
+        let p = self.intensity;
+        let eased = p * p * (3.0 - 2.0 * p);
+        (eased, self.cur_pos, needs_next)
+    }
+}
+
+#[derive(IntoElement)]
+struct GlowCard {
+    card_id: ElementId,
+    width: Pixels,
+    is_highlighted: bool,
+    glow_accent: u32,
+    surface: Stateful<Div>,
+    on_hover: Box<dyn Fn(&bool, &mut Window, &mut App)>,
+    children: Vec<AnyElement>,
+}
+
+impl RenderOnce for GlowCard {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let glow_key = ElementId::NamedChild(self.card_id.clone().into(), "__card_glow".into());
+        let glow_state = window.use_keyed_state(glow_key, cx, |_, _| CardGlowState::default());
+
+        let mouse_pos = window.mouse_position();
+        let (intensity, cur_pos, needs_next_frame) = glow_state.update(cx, |state, _| {
+            if self.is_highlighted && !state.has_pointer && state.bounds.contains(&mouse_pos) {
+                state.update_pointer(mouse_pos);
+            }
+            state.tick(self.is_highlighted)
+        });
+
+        if needs_next_frame {
+            window.request_animation_frame();
+        }
+
+        let glow_rgb = self.glow_accent & 0x00FF_FFFF;
+        let raw_accent: Hsla = rgb(glow_rgb).into();
+        // Restrained, desaturated glow tint so the under-card light feels
+        // architectural and calm rather than garish neon.
+        let soft_accent = Hsla {
+            s: (raw_accent.s * 0.48).min(0.45),
+            l: raw_accent.l.clamp(0.50, 0.68),
+            ..raw_accent
+        };
+        let sheen_color = Hsla {
+            h: raw_accent.h,
+            s: (raw_accent.s * 0.22).min(0.20),
+            l: 0.88,
+            a: 1.0,
+        };
+        // Gamma-aware alpha (`intensity^2`) keeps dark-surface fade-in/out
+        // perceptually smooth from 0 → full and full → 0, while scaling blur
+        // radius makes the light softly bloom in and dissolve away.
+        let alpha_curve = intensity * intensity;
+        let blur_scale = 0.35 + 0.65 * intensity;
+
+        // Under-card GPU glow backdrop painted BEFORE the card surface so the
+        // soft halo blooms cleanly out from underneath the card's edges
+        // without getting clipped, following the pointer at full VSync.
+        let glow_state_for_prepaint = glow_state.clone();
+        let under_glow = canvas(
+            move |bounds, _window, cx| {
+                glow_state_for_prepaint.update(cx, |state, _| {
+                    state.bounds = bounds;
+                });
+            },
+            move |bounds, (), window, _cx| {
+                if alpha_curve <= 0.001 {
+                    return;
+                }
+                let card_radii = Corners::all(RADIUS_LG);
+                let dx = (cur_pos.x - 0.5) * 14.0;
+                let dy = (cur_pos.y - 0.5) * 8.0 + 3.0;
+
+                // Layer 1: subtle grounding elevation shadow + Layer 2: restrained
+                // directional under-card ambient aura biased toward the pointer.
+                window.paint_drop_shadows(
+                    bounds,
+                    card_radii,
+                    &[
+                        BoxShadow {
+                            color: Hsla {
+                                h: 0.0,
+                                s: 0.0,
+                                l: 0.0,
+                                a: 0.28 * intensity,
+                            },
+                            offset: point(px(0.0), px(4.0 * intensity)),
+                            blur_radius: px(16.0 * blur_scale),
+                            spread_radius: px(-2.0),
+                            inset: false,
+                        },
+                        BoxShadow {
+                            color: Hsla {
+                                a: 0.16 * alpha_curve,
+                                ..soft_accent
+                            },
+                            offset: point(px(dx), px(dy)),
+                            blur_radius: px(22.0 * blur_scale),
+                            spread_radius: px(-3.0),
+                            inset: false,
+                        },
+                    ],
+                );
+
+                // Layer 3: focused cursor-following radial glow orb tucked
+                // underneath the card so soft light tracks the pointer along
+                // the card's edges.
+                let orb_w = px(90.0);
+                let orb_h = px(60.0);
+                let cx_px = bounds.origin.x + bounds.size.width * cur_pos.x;
+                let cy_px = bounds.origin.y + bounds.size.height * cur_pos.y;
+                let orb_bounds = Bounds::new(
+                    point(cx_px - orb_w * 0.5, cy_px - orb_h * 0.5),
+                    size(orb_w, orb_h),
+                );
+                window.paint_drop_shadows(
+                    orb_bounds,
+                    Corners::all(px(30.0)),
+                    &[BoxShadow {
+                        color: Hsla {
+                            a: 0.26 * alpha_curve,
+                            ..soft_accent
+                        },
+                        offset: point(px(0.0), px(3.0)),
+                        blur_radius: px(26.0 * blur_scale),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }],
+                );
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        // Subtle inner frosted sheen clipped inside the card's rounded border,
+        // moving in lockstep with the outer under-card glow.
+        let inner_sheen = canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, (), window, _cx| {
+                if alpha_curve <= 0.001 {
+                    return;
+                }
+                let spot_size = px(120.0);
+                let cx_px = bounds.origin.x + bounds.size.width * cur_pos.x;
+                let cy_px = bounds.origin.y + bounds.size.height * cur_pos.y;
+                let spot_bounds = Bounds::new(
+                    point(cx_px - spot_size * 0.5, cy_px - spot_size * 0.5),
+                    size(spot_size, spot_size),
+                );
+                window.paint_drop_shadows(
+                    spot_bounds,
+                    Corners::all(px(60.0)),
+                    &[BoxShadow {
+                        color: Hsla {
+                            a: 0.055 * alpha_curve,
+                            ..sheen_color
+                        },
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(38.0 * blur_scale),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }],
+                );
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let view_id = window.current_view();
+        let glow_state_for_move = glow_state;
+        let on_hover = self.on_hover;
+
+        let card_surface = self
+            .surface
+            .on_mouse_move(move |event, _window, cx| {
+                let moved = glow_state_for_move.update(cx, |state, _| {
+                    state.update_pointer(event.position)
+                });
+                if moved {
+                    cx.notify(view_id);
+                }
+            })
+            .with_transition(self.card_id)
+            .on_hover(move |hovered, window, cx| {
+                (on_hover)(hovered, window, cx);
+            })
+            .transition_when_else(
+                self.is_highlighted,
+                duration_fast(),
+                EASE_STANDARD,
+                |el| {
+                    el.bg(rgb(surface_active()))
+                        .border_color(rgb(input_border_hover()))
+                },
+                |el| el.bg(rgb(surface_hover())).border_color(rgb(border())),
+            )
+            .child(inner_sheen)
+            .children(self.children);
+
+        div()
+            .relative()
+            .w(self.width)
+            .child(under_glow)
+            .child(card_surface)
+    }
+}
+
+/// Termius-style elevated card container for the responsive Sessions /
+/// Tunnels / Snippets grid. Rests on `surface_hover()` with a 1px hairline
+/// border, and illuminates on hover with a GPU-rendered cursor-following
+/// under-card glow + subtle surface sheen tinted by `glow_accent` at full
+/// VSync framerate.
+pub fn interactive_card<V: 'static>(
+    card_id: ElementId,
+    width: Pixels,
+    is_highlighted: bool,
+    glow_accent: u32,
+    entity: WeakEntity<V>,
+    key: (i64, bool),
+    hover_slot: fn(&mut V) -> &mut Option<(i64, bool)>,
+    decorate: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+    children: Vec<AnyElement>,
+) -> impl IntoElement {
+    let base = div()
+        .id(card_id.clone())
+        .relative()
+        .w_full()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .p_3()
+        .rounded(RADIUS_LG)
+        .bg(rgb(surface_hover()))
+        .border_1()
+        .border_color(rgb(border()))
+        .cursor_pointer();
+    let surface = decorate(base);
+    GlowCard {
+        card_id,
+        width,
+        is_highlighted,
+        glow_accent,
+        surface,
+        on_hover: Box::new(move |hovered, _w, cx| {
+            let _ = entity.update(cx, |view, cx| {
+                let slot = hover_slot(view);
+                if *hovered {
+                    *slot = Some(key);
+                } else if *slot == Some(key) {
+                    *slot = None;
+                }
+                cx.notify();
+            });
+        }),
+        children,
+    }
+}
 
 /// Standard list-row container: the shared layout chain, then the caller's
 /// interactive handlers (`decorate` — attached *before* `with_transition`
@@ -64,71 +472,174 @@ pub fn interactive_row<V: 'static>(
         .children(children)
 }
 
-/// Favorite star toggle at the far right of a row. Fades in on hover;
-/// stays visible (yellow) when already favorited so the user can see +
-/// unstar.
+#[derive(IntoElement)]
+struct CardIconButton {
+    id: ElementId,
+    icon: &'static str,
+    visible: bool,
+    rest_icon_color: u32,
+    hover_icon_color: u32,
+    pop_target: Option<ElementId>,
+    on_click: Box<dyn Fn(&mut Window, &mut App) + 'static>,
+}
+
+impl RenderOnce for CardIconButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let hover_state_key =
+            ElementId::NamedChild(self.id.clone().into(), "__card_btn_hovered".into());
+        let hover_state = window.use_keyed_state(hover_state_key, cx, |_, _| false);
+        let is_hovered = *hover_state.read(cx) && self.visible;
+        let view_id = window.current_view();
+
+        let color_presence_key =
+            ElementId::NamedChild(self.id.clone().into(), "__card_btn_color".into());
+        let hover_t = Presence::new(
+            color_presence_key,
+            is_hovered,
+            duration_base(),
+            EASE_STANDARD,
+        )
+        .sample(window, cx)
+        .progress;
+
+        let rest_hsla: Hsla = rgb(self.rest_icon_color & 0x00FF_FFFF).into();
+        let hover_hsla: Hsla = rgb(self.hover_icon_color & 0x00FF_FFFF).into();
+        let icon_color = lerp_hsla(rest_hsla, hover_hsla, hover_t);
+        let bg_color = Hsla {
+            a: 0.16 * hover_t,
+            ..hover_hsla
+        };
+
+        let visible = self.visible;
+        let on_click = self.on_click;
+
+        div()
+            .id(self.id.clone())
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size_6()
+            .rounded(RADIUS_SM)
+            .bg(bg_color)
+            .opacity(if visible { 1.0 } else { 0.0 })
+            .top(if visible { px(0.0) } else { px(3.0) })
+            .when(visible, |el| {
+                el.cursor_pointer()
+                    .when_some(self.pop_target, |el, target| el.pop_origin(target))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        (on_click)(w, cx);
+                    })
+            })
+            .child(svg().path(self.icon).size_3p5().text_color(icon_color))
+            .with_transition(self.id)
+            .on_hover(move |hovered, _w, cx| {
+                hover_state.update(cx, |v, _| *v = *hovered);
+                cx.notify(view_id);
+            })
+            .transition_when_else(
+                visible,
+                duration_fast(),
+                SPRING_TACTILE,
+                |el| el.opacity(1.0).translate_y(px(0.0)),
+                |el| el.opacity(0.0).translate_y(px(3.0)),
+            )
+    }
+}
+
+/// Compact icon action button rendered inside a card's top-right action strip
+/// (Edit, SFTP quick-open, etc.).
+///
+/// Always stays mounted so `gpui-animation` drives a crisp spring pop-up &
+/// fade-in whenever the parent card is hovered, smoothly eases the icon &
+/// background toward `hover_color` on hover, and optionally registers itself
+/// as a `pop_origin` trigger for a modal (`pop_target`).
+pub fn card_action_button(
+    id: ElementId,
+    icon: &'static str,
+    visible: bool,
+    hover_color: u32,
+    pop_target: Option<&'static str>,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    CardIconButton {
+        id,
+        icon,
+        visible,
+        rest_icon_color: text_muted(),
+        hover_icon_color: hover_color,
+        pop_target: pop_target.map(|s| ElementId::Name(s.into())),
+        on_click: Box::new(on_click),
+    }
+}
+
+/// Favorite star toggle at the far right of a card/row. Pops up and fades in
+/// smoothly on hover, easing its icon toward warm gold on pointer hover; stays
+/// visible (yellow) when already favorited so the user can see and unstar it
+/// at a glance.
 pub fn favorite_star(
     id_prefix: &str,
     item_id: i64,
+    is_favorite_copy: bool,
     is_favorite: bool,
     visible: bool,
     on_toggle: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
-    let star_id = ElementId::Name(format!("{}-star-{}", id_prefix, item_id).into());
-    div()
-        .id(star_id.clone())
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            svg()
-                .path("icons/star.svg")
-                .size_4()
-                .text_color(rgb(if is_favorite {
-                    term_yellow()
-                } else {
-                    text_muted()
-                })),
+    let star_id = ElementId::Name(
+        format!(
+            "{}-star-{}{}",
+            id_prefix,
+            item_id,
+            if is_favorite_copy { "-fav" } else { "" }
         )
-        .with_transition(star_id)
-        .transition_when_else(
-            visible,
-            duration_fast(),
-            EASE_STANDARD,
-            |el| el.opacity(1.0),
-            |el| el.opacity(0.0),
-        )
-        .on_click(move |_e, _w, cx| {
-            on_toggle(cx);
-        })
+        .into(),
+    );
+    CardIconButton {
+        id: star_id,
+        icon: "icons/star.svg",
+        visible,
+        rest_icon_color: if is_favorite {
+            term_yellow()
+        } else {
+            text_muted()
+        },
+        hover_icon_color: if is_favorite {
+            term_bright_yellow()
+        } else {
+            term_yellow()
+        },
+        pop_target: None,
+        on_click: Box::new(move |_w, cx| on_toggle(cx)),
+    }
 }
 
-/// Animated group body: eases height + opacity between collapsed (0) and
-/// expanded (`row_count * row_height - 4`). Rows are always built (even
-/// when collapsed) so the expand animation has content to reveal.
+/// Collapsible group body rendered as a responsive multi-column Termius card
+/// grid. Toggles crisply without fixed-height clipping so wrapped rows flow
+/// naturally at any window width.
 pub fn collapsible_group_body(
     id_prefix: &str,
     group_id: i64,
     expanded: bool,
-    row_count: usize,
-    row_height: f32,
+    _row_count: usize,
+    _row_height: f32,
     rows: Vec<AnyElement>,
 ) -> AnyElement {
     let body_id = ElementId::Name(format!("{}-group-body-{}", id_prefix, group_id).into());
+    if !expanded {
+        return div().id(body_id).into_any_element();
+    }
     div()
-        .id(body_id.clone())
+        .id(body_id)
         .flex()
-        .flex_col()
-        .gap_1()
-        .overflow_hidden()
-        .with_transition(body_id)
-        .transition_when_else(
-            expanded,
-            duration_moderate(),
-            EASE_STANDARD,
-            move |el| el.h(px(row_count as f32 * row_height - 4.0)).opacity(1.0),
-            |el| el.h(px(0.0)).opacity(0.0),
-        )
+        .flex_row()
+        .flex_wrap()
+        .gap_3()
+        .pt_1()
+        .pb_3()
         .children(rows)
         .into_any_element()
 }

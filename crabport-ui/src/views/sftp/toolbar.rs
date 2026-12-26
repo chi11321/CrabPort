@@ -10,53 +10,43 @@
 
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::preset::pop::PopOriginExt;
 
 use crate::color::*;
-use crate::motion::{EASE_STANDARD, RADIUS_SM, duration_slower};
+use crate::motion::{EASE_STANDARD, RADIUS_SM, duration_fast};
 use crate::views::sftp::TransferCenter;
 
 // ---------------------------------------------------------------------------
 // render_transfers_toggle
 // ---------------------------------------------------------------------------
 
-/// Render the transfer-panel toggle button shown in the SFTP tab's toolbar
-/// (right-aligned, before the history button).
+/// Render the transfer-panel toggle button shown in the bottom toolbar.
 ///
-/// Ghost button mirroring the terminal pane's split buttons: default bg
-/// is fully transparent so it blends with the toolbar background; the
-/// `selected` state (i.e. the panel is currently open) tints the bg
-/// and switches the icon to `text_primary()` so the user can tell at a
-/// glance whether the panel is open.
-///
-/// On click the button calls `controller.toggle(event.position)` so the
-/// panel anchors to the button. Clicking the in-flight progress chip in the
-/// toolbar does the same thing (see `render_terminal_toolbar`), so both
-/// affordances lead to the same panel.
-///
-/// `on` is the controller's current open state, read by the caller
-/// (which has a `&App` available). We take it as a param rather than
-/// reading inside the element builder because `Entity::read_with`
-/// needs a `&App` that isn't available at element-build time.
+/// Uses the Lucide `arrow-up-down` icon (upload/download transfers) and acts
+/// as the `preset::pop` launch origin for the [`TransferCenter`] popover so
+/// the panel springs open directly out of this button and folds back into it
+/// on close.
 pub fn render_transfers_toggle(controller: Entity<TransferCenter>, on: bool) -> impl IntoElement {
     let btn_id = ElementId::Name("sftp-transfers-toggle".into());
 
-    // Resting bg: transparent (alpha 0) so the toolbar background reads
-    // through. The `selected` state swaps in `surface_hover()` with full
-    // alpha and switches the icon to `text_primary()` so the user can
-    // tell at a glance whether the popover is open.
-    let rest_bg = rgba((surface_hover() << 8) | 0x00);
-    let active_bg = rgba((surface_hover() << 8) | 0xFF);
+    let hover_bg = rgba((surface_hover() << 8) | 0xFF);
+    let active_bg = rgba((surface_active() << 8) | 0xCC);
+    let rest_bg = if on {
+        active_bg
+    } else {
+        rgba((surface_hover() << 8) | 0x00)
+    };
 
     div()
         .id(btn_id.clone())
         .flex()
         .items_center()
         .justify_center()
-        .size(px(24.0))
+        .size(px(22.0))
         .rounded(RADIUS_SM)
-        // Pre-set the rest bg so the transition registry has a concrete
-        // `Some(bg)` to interpolate *from* on the first toggle.
+        .cursor_pointer()
         .bg(rest_bg)
+        .pop_origin("sftp-transfer-panel")
         .with_transition(btn_id)
         .on_click(move |e, _w, cx| {
             // Toggle the popover, anchoring it to the click position.
@@ -65,19 +55,16 @@ pub fn render_transfers_toggle(controller: Entity<TransferCenter>, on: bool) -> 
             });
             cx.stop_propagation();
         })
-        // Drive bg through the transition system so the selected↔rest
-        // toggle animates smoothly. No hover transition — the button
-        // only reacts to the toggle state, not to mouse hover.
-        .transition_when_else(
-            on,
-            duration_slower(),
-            EASE_STANDARD,
-            move |el| el.bg(active_bg),
-            move |el| el.bg(rest_bg),
-        )
+        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+            if *hovered {
+                el.bg(hover_bg)
+            } else {
+                el.bg(rest_bg)
+            }
+        })
         .child(
             svg()
-                .path("icons/history.svg")
+                .path("icons/arrow-up-down.svg")
                 .size(px(14.0))
                 .flex_shrink_0()
                 .text_color(rgb(if on { text_primary() } else { text_muted() })),

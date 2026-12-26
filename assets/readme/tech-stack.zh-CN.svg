@@ -31,7 +31,7 @@
     <text x="16" y="32" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2" fill="#8b90a0" font-weight="600">语言</text>
     <line x1="16" y1="40" x2="248" y2="40" stroke="#23262f"/>
     <text x="16" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#e6e9ef">Rust 2024 Edition</text>
-    <text x="16" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#6b7080">MSRV 1.91+</text>
+    <text x="16" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#6b7080">MSRV 1.100+</text>
     <use href="#port-dot" x="228" y="120" width="10" height="10"/>
   </g>
 

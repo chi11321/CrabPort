@@ -1,7 +1,10 @@
 use crate::color::*;
-use crate::motion::{EASE_STANDARD, RADIUS_MD, RADIUS_XS, duration_fast, duration_slow};
+use crate::motion::{
+    EASE_STANDARD, RADIUS_MD, RADIUS_XS, SPRING_TACTILE, duration_fast, duration_slow,
+};
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::preset::pop::{PopOriginExt, PopTarget};
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
@@ -54,6 +57,13 @@ pub struct Button {
     /// Optional platform window-control area to register on the root div.
     /// See [`Self::window_control_area`].
     window_control: Option<gpui::WindowControlArea>,
+    /// True when `.tab()` preset was applied: unselected labels render muted
+    /// and smoothly brighten on hover or selection so active tabs stand out.
+    is_tab: bool,
+    /// Optional modal/popover target ID (+ optional resting destination
+    /// override) so pressing this button records its click position via
+    /// `gpui_animation::pop::PopOriginExt`.
+    pop_origin_target: Option<(ElementId, Option<PopTarget>)>,
 }
 
 impl Styled for Button {
@@ -91,6 +101,8 @@ impl Button {
             icon_color: None,
             occlude_mouse: false,
             window_control: None,
+            is_tab: false,
+            pop_origin_target: None,
         }
     }
 
@@ -121,6 +133,7 @@ impl Button {
             bg_disabled: tab_btn_bg_disabled(),
             border: tab_btn_border(),
             text_disabled: tab_btn_text_disabled(),
+            is_tab: true,
             ..self
         }
     }
@@ -174,24 +187,20 @@ impl Button {
     }
 
     /// Mark this button's hitbox as blocking the mouse for elements behind
-    /// it. Forwarded to the button's root `div` during render.
+    /// it (`HitboxBehavior::BlockMouse`, via [`InteractiveElement::occlude`]).
+    /// Forwarded to the button's root `div` during render.
     ///
-    /// Used by window-control buttons (and tab buttons) so they win the
-    /// hit-test over a window-drag region registered on a parent container
-    /// (see [`crate::layouts::tabbar::render_tab_bar`] and
-    /// [`crate::components::window_layout::render_sidebar_window`]). Without
-    /// this, Windows' `WM_NCHITTEST` would return `HTCAPTION` over the
-    /// button area and the button's `on_click` would never fire.
-    ///
-    /// Deliberately uses `block_mouse_except_scroll` rather than `occlude`:
-    /// `occlude` sets `HitboxBehavior::BlockMouse`, which makes GPUI's
-    /// hit-test *stop collecting* at this hitbox. Any scroll container
-    /// behind the button then never sees the wheel at all — that is what
-    /// used to break horizontal scrolling over the tab chips (only the bare
-    /// strip below them scrolled). `BlockMouseExceptScroll` still hides
-    /// hover from the elements behind (so the drag region stays
-    /// non-hovered and `WM_NCHITTEST` behaves), while leaving
-    /// `should_handle_scroll()` true for the enclosing scroller.
+    /// Used by window-control buttons and `+` / sidebar-tab buttons so they
+    /// win the hit-test over a `WindowControlArea::Drag` region registered on
+    /// a parent or sibling container (see
+    /// [`crate::layouts::tabbar::render_tab_bar`] and
+    /// [`crate::components::window_layout::render_sidebar_window`]). In GPUI
+    /// 0.3, `on_hit_test_window_control` checks the full `mouse_hit_test.ids`
+    /// list (not just hovered hitboxes), so `block_mouse_except_scroll()`
+    /// still allows a `Drag` hitbox behind the button to win `WM_NCHITTEST`
+    /// (`HTCAPTION`) and swallow clicks on Windows. `occlude()` stops hit-test
+    /// collection at this button so clicks and native `Min`/`Max`/`Close`
+    /// hit-tests work reliably.
     pub fn occlude_mouse(mut self) -> Self {
         self.occlude_mouse = true;
         self
@@ -215,6 +224,21 @@ impl Button {
     /// (e.g. a primary button on a saturated accent fill).
     pub fn icon_color(mut self, color: u32) -> Self {
         self.icon_color = Some(color);
+        self
+    }
+
+    /// Register this button as a click-origin launcher for any modal/popover
+    /// keyed by `target_id` (`gpui_animation::pop::PopOriginExt`).
+    pub fn pop_origin(mut self, target_id: impl Into<ElementId>) -> Self {
+        self.pop_origin_target = Some((target_id.into(), None));
+        self
+    }
+
+    /// Like [`Self::pop_origin`], but also specifies where the modal comes to
+    /// rest when opened from this button (e.g. `PopTarget::Center` for a
+    /// "+ New" button).
+    pub fn pop_origin_to(mut self, target_id: impl Into<ElementId>, target: PopTarget) -> Self {
+        self.pop_origin_target = Some((target_id.into(), Some(target)));
         self
     }
 
@@ -276,8 +300,22 @@ impl Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let has_close = self.on_close.is_some();
+        let is_selected = self.selected.unwrap_or_default();
+        let is_tab = self.is_tab;
+
+        // Track hover in GPUI keyed state when a close button is present so
+        // hovering anywhere on the tab smoothly fades in the `×` close button.
+        let hover_state = has_close.then(|| {
+            let hover_key = ElementId::Name(format!("{}-hovered", self.id).into());
+            window.use_keyed_state(hover_key, cx, |_, _| false)
+        });
+        let is_hovered = hover_state
+            .as_ref()
+            .map(|s| *s.read(cx))
+            .unwrap_or(false);
+        let view_id = window.current_view();
 
         // Move colors out of self so closures can capture by value
         let bg = self.bg;
@@ -286,6 +324,12 @@ impl RenderOnce for Button {
         let bg_disabled = self.bg_disabled;
         let border = self.border;
         let text_disabled = self.text_disabled;
+        let text_rest = if is_tab {
+            text_muted()
+        } else {
+            text_primary()
+        };
+        let text_active = text_primary();
         // Interpret each color as rgba() so the alpha channel is respected.
         // Constants ≤ 0xFFFFFF (3-byte RGB) get an implicit opaque alpha
         // (0xff) appended; 4-byte 0xRRGGBBAA constants use their own alpha.
@@ -307,18 +351,19 @@ impl RenderOnce for Button {
             .h_8()
             .overflow_hidden()
             .bg(to_color(bg))
-            .when(self.occlude_mouse, |el| el.block_mouse_except_scroll())
-            .when_some(self.window_control, |el, area| el.window_control_area(area));
+            .when(self.occlude_mouse, |el| el.occlude())
+            .when_some(self.window_control, |el, area| el.window_control_area(area))
+            .when_some(self.pop_origin_target, |el, (id, target)| match target {
+                Some(dest) => el.pop_origin_to(id, dest),
+                None => el.pop_origin(id),
+            });
         root.style().refine(&self.style);
 
         let multiline = self.multiline;
-        // Icon color follows the selection state so unselected tabs read as
-        // muted and the active tab pops. GPUI's svg does not inherit
-        // text_color from the parent div, so this must be set on the svg
-        // itself. A primary button overrides this to keep the icon light on
-        // a colored fill.
+        // Icon color follows the selection/hover state so unselected tabs read
+        // as muted and the active (or hovered) tab pops.
         let icon_color = self.icon_color.unwrap_or_else(|| {
-            if self.selected.unwrap_or_default() {
+            if is_selected || is_hovered {
                 text_primary()
             } else {
                 text_muted()
@@ -363,13 +408,21 @@ impl RenderOnce for Button {
 
         let content = content.children(self.children);
 
-        // Close area
-        // The close container is sized to the icon plus a little padding so
-        // the hover region is a comfortable click target without spanning
-        // the whole right half of the button.
+        // Close area: smoothly fades & glides in when the tab is hovered
+        // (or stays softly visible on the active tab so it's always reachable).
         let close_el = if has_close {
             let close_bg_id = ElementId::Name(format!("{}-close-bg", self.id).into());
             let close_opacity_id = ElementId::Name(format!("{}-close-opacity", self.id).into());
+            let show_close = is_hovered || is_selected;
+            let target_opacity = if is_hovered {
+                1.0
+            } else if is_selected {
+                0.65
+            } else {
+                0.0
+            };
+            let rest_close_bg = rgba((btn_bg_hover() << 8) | 0x00);
+            let hover_close_bg = rgba((btn_bg_hover() << 8) | 0xFF);
 
             Some(
                 div()
@@ -378,23 +431,27 @@ impl RenderOnce for Button {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .mr_1()
                     .opacity(0.)
                     .child(
                         div()
-                            .id(close_bg_id)
+                            .id(close_bg_id.clone())
                             .flex()
                             .items_center()
                             .justify_center()
                             .h_5()
                             .w_5()
                             .rounded(RADIUS_XS)
+                            .bg(rest_close_bg)
+                            .cursor_pointer()
                             .child(
                                 svg()
                                     .path("icons/close.svg")
                                     .size_3p5()
                                     .text_color(rgb(text_primary())),
                             )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click({
                                 let on_close = self.on_close.clone();
                                 move |_e, w, cx| {
@@ -404,16 +461,27 @@ impl RenderOnce for Button {
                                     cx.stop_propagation();
                                 }
                             })
-                            .bg(rgb(surface_active())),
+                            .with_transition(close_bg_id)
+                            .transition_on_hover(
+                                duration_fast(),
+                                EASE_STANDARD,
+                                move |hovered, el| {
+                                    if *hovered {
+                                        el.bg(hover_close_bg)
+                                    } else {
+                                        el.bg(rest_close_bg)
+                                    }
+                                },
+                            ),
                     )
                     .with_transition(close_opacity_id)
-                    .transition_on_hover(duration_fast(), EASE_STANDARD, |hovered, el| {
-                        if *hovered {
-                            el.opacity(1.)
-                        } else {
-                            el.opacity(0.)
-                        }
-                    })
+                    .transition_when_else(
+                        show_close,
+                        duration_fast(),
+                        SPRING_TACTILE,
+                        move |el| el.opacity(target_opacity),
+                        |el| el.opacity(0.0),
+                    )
                     .into_any_element(),
             )
         } else {
@@ -426,6 +494,8 @@ impl RenderOnce for Button {
         }
 
         // State transitions — use `move` closures so u32 values are captured by value ('static)
+        let user_on_hover = self.on_hover;
+        let has_hover_cb = user_on_hover.is_some() || hover_state.is_some();
         root.with_transition(self.id).when_else(
             self.disabled.unwrap_or_default(),
             move |this| {
@@ -433,9 +503,17 @@ impl RenderOnce for Button {
                     .text_color(to_color(text_disabled))
             },
             move |this| {
-                this.text_color(rgb(text_primary()))
-                    .when_some(self.on_hover, |this, on_hover| {
-                        this.on_hover(move |h, w, a| (on_hover)(h, w, a))
+                this.text_color(rgb(text_rest))
+                    .when(has_hover_cb, |this| {
+                        this.on_hover(move |h, w, cx| {
+                            if let Some(ref state) = hover_state {
+                                state.update(cx, |v, _| *v = *h);
+                                cx.notify(view_id);
+                            }
+                            if let Some(ref on_hover) = user_on_hover {
+                                (on_hover)(h, w, cx);
+                            }
+                        })
                     })
                     .when_some(self.on_click, |this, on_click| {
                         this.on_click(move |e, w, a| {
@@ -446,15 +524,15 @@ impl RenderOnce for Button {
                         })
                     })
                     .transition_when_else(
-                        self.selected.unwrap_or_default(),
+                        is_selected,
                         duration_slow(),
                         EASE_STANDARD,
-                        move |this| this.bg(to_color(bg_selected)),
-                        move |this| this.bg(to_color(bg)),
+                        move |this| this.bg(to_color(bg_selected)).text_color(rgb(text_active)),
+                        move |this| this.bg(to_color(bg)).text_color(rgb(text_rest)),
                     )
                     .transition_on_hover(duration_slow(), EASE_STANDARD, move |hovered, this| {
                         if *hovered {
-                            this.bg(to_color(bg_hover))
+                            this.bg(to_color(bg_hover)).text_color(rgb(text_active))
                         } else {
                             this
                         }

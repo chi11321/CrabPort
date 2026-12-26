@@ -6,6 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::{AnimatedWrapper, TransitionExt};
+use gpui_animation::preset::pop::{PopConfig, PopTransitionExt};
 use gpui_component::input::InputState;
 
 use crabport_core::credential::{GroupEntry, GroupKind};
@@ -15,8 +16,8 @@ use crate::app_state::AppState;
 use crate::color::*;
 use crate::components::button::Button;
 use crate::components::dropdown::Dropdown;
-use crate::components::input::{StyledInput, StyledPasswordInput};
-use crate::motion::{EASE_STANDARD, RADIUS_LG, duration_base};
+use crate::components::input::{StyledInput, StyledInputState, StyledPasswordInput};
+use crate::motion::{RADIUS_LG, SPRING_POPOVER, duration_base};
 
 // ---------------------------------------------------------------------------
 // Dialog shell
@@ -42,6 +43,7 @@ pub(crate) fn form_dialog(
     let dialog_id = ElementId::Name(id.into());
     div()
         .id(dialog_id.clone())
+        .relative()
         .w(px(width))
         .bg(rgb(bg_base()))
         .border_1()
@@ -53,7 +55,7 @@ pub(crate) fn form_dialog(
         .gap_4()
         .map(style)
         .opacity(0.0)
-        .mt(px(-16.0))
+        .top(px(8.0))
         .when(open, |el| {
             el.on_click(|_, _, cx| {
                 cx.stop_propagation();
@@ -63,9 +65,46 @@ pub(crate) fn form_dialog(
         .transition_when_else(
             open,
             duration_base(),
-            EASE_STANDARD,
-            |el| el.opacity(1.0).mt_0(),
-            |el| el.opacity(0.0).mt(px(-16.0)),
+            SPRING_POPOVER,
+            |el| el.opacity(1.0).translate_y(px(0.0)),
+            |el| el.opacity(0.0).translate_y(px(8.0)),
+        )
+}
+
+/// Origin-anchored variant of [`form_dialog`]: grows out from small to full
+/// size directly out of whichever button triggered it, settles cleanly in the
+/// center of `container_bounds`, and shrinks right back into that button when
+/// closed.
+pub(crate) fn pop_form_dialog(
+    id: &'static str,
+    open: bool,
+    container_bounds: Bounds<Pixels>,
+    dialog_size: Size<Pixels>,
+    style: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+) -> AnimatedWrapper<Stateful<Div>> {
+    let dialog_id = ElementId::Name(id.into());
+    div()
+        .id(dialog_id.clone())
+        .h(dialog_size.height)
+        .bg(rgb(bg_base()))
+        .border_1()
+        .border_color(rgb(input_border_hover()))
+        .rounded(RADIUS_LG)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .map(style)
+        .when(open, |el| {
+            el.on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+        })
+        .with_pop_origin_in(
+            dialog_id,
+            open,
+            container_bounds,
+            PopConfig::center_from_origin(dialog_size).spring(SPRING_POPOVER),
         )
 }
 
@@ -127,7 +166,7 @@ pub(crate) fn form_footer(
 /// `.prefix(..)`, …).
 pub(crate) fn text_field(
     id: &'static str,
-    state: Entity<InputState>,
+    state: impl Into<StyledInputState>,
     label: String,
     error: Option<SharedString>,
 ) -> StyledInput {

@@ -39,8 +39,7 @@ use std::time::{Duration, Instant};
 use async_broadcast::Receiver;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Sizable as _, Size};
 use rust_i18n::t;
 
@@ -509,7 +508,7 @@ pub struct AiPanel {
     generation: u64,
     /// Lazily-created message input area. Auto-grow: starts at 3 visible
     /// rows, expands with the draft up to 6 (then scrolls internally).
-    input: Option<Entity<InputState>>,
+    input: Option<Entity<TextareaState>>,
     /// Lazily-created search box for the combined picker.
     combo_search: Option<Entity<InputState>>,
     /// Set by `send`, consumed by the next `set_state` (which has a
@@ -692,7 +691,7 @@ impl AiPanel {
             // the box holds anything — including IME composition text, which
             // lands in the editor's text while it is being composed. Keep it
             // short: the library never wraps a placeholder.
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(6, 12)
                 .placeholder(t!("ai_panel.placeholder").to_string())
         });
@@ -700,7 +699,7 @@ impl AiPanel {
             match event {
                 // Plain Enter sends; Cmd/Ctrl+Enter (`secondary`) keeps
                 // the newline the multi-line editor just inserted.
-                InputEvent::PressEnter { secondary } => {
+                InputEvent::PressEnter { secondary, .. } => {
                     if !*secondary {
                         this.submit(cx);
                     }
@@ -2250,6 +2249,7 @@ impl Render for AiPanel {
                 _ => base,
             })),
             code_block: StyleRefinement::default().p_2().text_size(px(12.)),
+            ..Default::default()
         };
         let has_conversation = !self.messages.is_empty()
             || self.stream.is_some()
@@ -2303,7 +2303,7 @@ impl Render for AiPanel {
         // refinements run after that, so `h_full` (empty state only) makes
         // the editor take the whole input area instead of hugging its rows.
         let input_el: AnyElement = match &self.input {
-            Some(state) => Input::new(state)
+            Some(state) => Textarea::new(state)
                 .appearance(false)
                 .bordered(false)
                 .with_size(Size::XSmall)
@@ -2473,7 +2473,10 @@ impl Render for AiPanel {
                     .min_h_0()
                     .relative()
                     .child(list_el.size_full())
-                    .vertical_scrollbar(&self.list_state),
+                    .child(crate::components::scroll::ScrollbarOverlay::vertical(
+                        "ai-conversation-scrollbar",
+                        self.list_state.clone(),
+                    )),
             );
         }
         root = root
@@ -2532,6 +2535,20 @@ impl Render for AiPanel {
                     ),
             );
         root
+    }
+}
+
+impl crate::views::panel::PanelPane for AiPanel {
+    fn panel_id(&self) -> &'static str {
+        "ai"
+    }
+
+    fn panel_icon(&self) -> &'static str {
+        "icons/sparkles.svg"
+    }
+
+    fn panel_order(&self) -> u32 {
+        50
     }
 }
 
@@ -2733,8 +2750,8 @@ fn tool_card(
     tunnel: Option<&str>,
     entity: &WeakEntity<AiPanel>,
     md_style: &TextViewStyle,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
     let name = state.call.name.clone();
     let kind = ToolKind::of(&name);
@@ -3157,8 +3174,6 @@ fn tool_card(
                                     let fence = code_fence(&result);
                                     format!("{fence}\n{}\n{fence}", result.trim())
                                 },
-                                window,
-                                cx,
                             )
                             .selectable(true)
                             .h_auto()
@@ -3444,8 +3459,6 @@ fn assistant_block(
                 TextView::markdown(
                     ElementId::Name(format!("ai-assistant-{ix}").into()),
                     content,
-                    window,
-                    cx,
                 )
                 .selectable(true)
                 .h_auto()
@@ -3526,8 +3539,8 @@ fn summary_block(
     expanded: bool,
     entity: &WeakEntity<AiPanel>,
     md_style: &TextViewStyle,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
     let h = entity.clone();
     let mut col = div().flex().flex_col().gap_1().w_full().child(
@@ -3567,8 +3580,6 @@ fn summary_block(
                     TextView::markdown(
                         ElementId::Name(format!("ai-summary-{ix}").into()),
                         text,
-                        window,
-                        cx,
                     )
                     .selectable(true)
                     .h_auto()
@@ -3586,8 +3597,8 @@ fn user_bubble(
     text: SharedString,
     id: String,
     md_style: &TextViewStyle,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
     div()
         .w_full()
@@ -3602,7 +3613,7 @@ fn user_bubble(
                 .border_color(rgb(border()))
                 .text_size(px(CONVERSATION_TEXT_SIZE))
                 .child(
-                    TextView::markdown(ElementId::Name(id.into()), text, window, cx)
+                    TextView::markdown(ElementId::Name(id.into()), text)
                         .selectable(true)
                         .h_auto()
                         .style(md_style.clone()),
@@ -3617,8 +3628,8 @@ fn thinking_body(
     text: SharedString,
     id: String,
     md_style: &TextViewStyle,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
     div()
         .mt_1()
@@ -3629,7 +3640,7 @@ fn thinking_body(
         .text_xs()
         .text_color(rgb(text_muted()))
         .child(
-            TextView::markdown(ElementId::Name(id.into()), text, window, cx)
+            TextView::markdown(ElementId::Name(id.into()), text)
                 .selectable(true)
                 .h_auto()
                 .style(md_style.clone()),

@@ -670,6 +670,14 @@ mod tests {
         assert!(!session.dump_text(50).contains("\n\n"));
     }
 
+    #[test]
+    fn dump_text_skips_wide_char_spacers_for_cjk() {
+        let backend = std::sync::Arc::new(crate::pty::FailedPtyBackend::new("test".into()));
+        let session = super::TerminalSession::new(backend, 40, 5);
+        session.feed_escape("中文测试 hello\r\n".as_bytes());
+        assert_eq!(session.dump_text(10), "中文测试 hello");
+    }
+
     /// The AI agent's implicit execution mode goes through
     /// `TerminalSession::exec_capture`; a backend that can't run commands
     /// out of band must say so — and answer with exactly one outcome —
@@ -1823,11 +1831,23 @@ impl TerminalSession {
         let lines: Vec<String> = (grid.topmost_line().0..=grid.bottommost_line().0)
             .map(|row| {
                 let line = &grid[Line(row)];
-                (0..=grid.last_column().0)
-                    .map(|column| line[Column(column)].c)
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
+                let mut s = String::new();
+                for column in 0..=grid.last_column().0 {
+                    let cell = &line[Column(column)];
+                    if cell.flags.intersects(
+                        alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER
+                            | alacritty_terminal::term::cell::Flags::LEADING_WIDE_CHAR_SPACER,
+                    ) {
+                        continue;
+                    }
+                    s.push(cell.c);
+                    if let Some(extra) = cell.zerowidth() {
+                        for &zw in extra {
+                            s.push(zw);
+                        }
+                    }
+                }
+                s.trim_end().to_string()
             })
             .collect();
         let end = lines

@@ -13,12 +13,15 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::InputState;
-use gpui_component::scroll::Scrollbar;
+use rust_i18n::t;
+use rustc_hash::FxHashSet;
 
 use crate::color::*;
 use crate::components::host_selector::PanelSide;
 use crate::components::input::StyledInput;
-use crate::motion::{EASE_STANDARD, duration_fast};
+use crate::components::list_row::mono_font;
+use crate::components::scroll::ScrollbarOverlay;
+use crate::motion::{EASE_OUT, EASE_STANDARD, RADIUS_SM, duration_fast};
 
 use super::view::SftpTabView;
 
@@ -133,8 +136,12 @@ pub(crate) fn cmp_remote_listing(
     }
 }
 
+/// Unified file-row height across both the terminal SFTP side panel and the
+/// full-screen SFTP tab.
+pub(crate) const SFTP_ROW_HEIGHT: f32 = 28.0;
+
 /// Sort `entries` with `cmp`, prepend the `..` parent-navigation row,
-/// and precompute the fixed 26px row-size table for the virtual list.
+/// and precompute the uniform 28px row-size table for the virtual list.
 pub(crate) fn build_entry_rows(
     mut entries: Vec<crabport_sftp::FileEntry>,
     cmp: fn(&crabport_sftp::FileEntry, &crabport_sftp::FileEntry) -> std::cmp::Ordering,
@@ -154,7 +161,7 @@ pub(crate) fn build_entry_rows(
             .iter()
             .map(|_| Size {
                 width: px(0.0),
-                height: px(26.0),
+                height: px(SFTP_ROW_HEIGHT),
             })
             .collect::<Vec<_>>(),
     );
@@ -218,7 +225,8 @@ fn format_modified(opt: Option<i64>) -> String {
     }
 }
 
-/// Render the 3 metadata columns (size, permissions, modified) for a file row.
+/// Render the 3 metadata columns (size, permissions, modified) for a file row,
+/// using the same monospace muted treatment as the right-hand SFTP panel.
 fn render_metadata_columns(
     size: Option<u64>,
     permissions: &Option<String>,
@@ -228,31 +236,30 @@ fn render_metadata_columns(
         .flex()
         .flex_row()
         .items_center()
-        .gap_1p5()
+        .gap_2()
+        .flex_shrink_0()
+        .font_family(mono_font())
+        .text_xs()
+        .text_color(rgb(text_muted()))
+        .opacity(0.75)
         .child(
             div()
-                .w(px(80.0))
+                .w(px(76.0))
                 .text_right()
-                .text_xs()
-                .text_color(rgb(text_muted()))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .child(format_size(size)),
         )
         .child(
             div()
-                .w(px(90.0))
-                .text_xs()
-                .text_color(rgb(text_muted()))
+                .w(px(86.0))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .child(permissions.clone().unwrap_or_default()),
         )
         .child(
             div()
-                .w(px(120.0))
-                .text_xs()
-                .text_color(rgb(text_muted()))
+                .w(px(116.0))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .child(format_modified(modified)),
@@ -343,11 +350,10 @@ pub(crate) fn render_selection_bar(bar_id: String, is_selected: bool) -> impl In
         )
 }
 
-/// Attach the shared visual tail to an SFTP tab file row: hover
-/// transition, selection accent bar, type icon, and either the inline
-/// rename input or the name label, followed by the metadata columns.
-/// Interactive handlers (drag / mouse-down) must already be attached to
-/// `row` — `.with_transition` does not forward them.
+/// Attach the shared visual tail to an SFTP tab file row, matching the
+/// right-hand SFTP panel's exact visual treatment: blue tinted selection bg +
+/// left accent bar, `term_blue()` folder icons, `arrow-left` parent icon,
+/// dimmed dotfiles, monospace metadata columns, and subtle folder chevrons.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn file_row_visuals(
     row: Stateful<Div>,
@@ -355,17 +361,32 @@ pub(super) fn file_row_visuals(
     id_prefix: &str,
     i: usize,
     name: String,
+    is_dir: bool,
     entity: WeakEntity<SftpTabView>,
     side: PanelSide,
     is_highlighted: bool,
     is_selected: bool,
     is_renaming: bool,
     rename_input: Option<Entity<InputState>>,
-    icon_path: &'static str,
     entry_size: Option<u64>,
     entry_permissions: Option<String>,
     entry_modified: Option<i64>,
 ) -> impl IntoElement {
+    let is_parent = name == "..";
+    let is_hidden = name.starts_with('.') && !is_parent;
+    let icon_path = if is_parent {
+        "icons/arrow-left.svg"
+    } else if is_dir {
+        "icons/folder.svg"
+    } else {
+        "icons/file.svg"
+    };
+    let icon_color = if is_dir && !is_parent {
+        term_blue()
+    } else {
+        text_muted()
+    };
+
     row.with_transition(transition_id)
         .on_hover({
             let name = name.clone();
@@ -382,10 +403,16 @@ pub(super) fn file_row_visuals(
             }
         })
         .transition_when_else(
-            is_highlighted,
+            is_highlighted || is_selected,
             duration_fast(),
-            EASE_STANDARD,
-            |el| el.bg(rgba((surface_hover() << 8) | 0xFF)),
+            EASE_OUT,
+            move |el| {
+                if is_selected {
+                    el.bg(rgba((term_blue() << 8) | 0x20))
+                } else {
+                    el.bg(rgb(surface_hover()))
+                }
+            },
             |el| el.bg(rgba((surface_hover() << 8) | 0x00)),
         )
         .relative()
@@ -398,7 +425,8 @@ pub(super) fn file_row_visuals(
                 .path(icon_path)
                 .size(px(14.0))
                 .flex_shrink_0()
-                .text_color(rgb(text_muted())),
+                .text_color(rgb(icon_color))
+                .when(is_hidden, |el| el.opacity(0.6)),
         )
         .when_some(
             if is_renaming { rename_input } else { None },
@@ -421,11 +449,34 @@ pub(super) fn file_row_visuals(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_xs()
-                    .text_color(rgb(text_primary()))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(name.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(if is_parent || is_hidden {
+                                text_muted()
+                            } else {
+                                text_primary()
+                            }))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(name.clone()),
+                    )
+                    .when(is_dir && !is_parent, |el| {
+                        el.child(
+                            svg()
+                                .path("icons/chevron-right.svg")
+                                .size(px(11.0))
+                                .flex_shrink_0()
+                                .text_color(rgb(text_muted()))
+                                .opacity(if is_highlighted { 0.85 } else { 0.35 }),
+                        )
+                    }),
             )
             .child(render_metadata_columns(
                 entry_size,
@@ -435,23 +486,203 @@ pub(super) fn file_row_visuals(
         })
 }
 
+/// Compact Ghostty-style 24px status footer shared between the right-hand SFTP
+/// panel and both panes of the full-screen SFTP tab.
+pub(crate) fn render_sftp_status_footer(entry_count: usize, selected_count: usize) -> Div {
+    div()
+        .h(px(24.0))
+        .flex_shrink_0()
+        .px_2p5()
+        .border_t_1()
+        .border_color(rgb(border()))
+        .bg(rgb(bg_tab_bar()))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .font_family(mono_font())
+        .text_xs()
+        .text_color(rgb(text_muted()))
+        .child(t!("sftp.footer_items", count = entry_count).to_string())
+        .when(selected_count > 0, |el| {
+            el.child(
+                div()
+                    .text_color(rgb(term_blue()))
+                    .child(t!("sftp.footer_selected", count = selected_count).to_string()),
+            )
+        })
+}
+
+/// Shared inline "new folder" input row used above the file list in both the
+/// right-hand SFTP panel and the full-screen SFTP tab.
+pub(crate) fn render_sftp_mkdir_row(id: SharedString, input: Entity<InputState>) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("{id}-row")))
+        .w_full()
+        .h(px(SFTP_ROW_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px(px(14.0))
+        .bg(rgba((surface_hover() << 8) | 0x55))
+        .border_b_1()
+        .border_color(rgb(border()))
+        .child(
+            svg()
+                .path("icons/folder.svg")
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(rgb(term_blue())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .rounded(RADIUS_SM)
+                .child(StyledInput::new(id, input).xsmall()),
+        )
+}
+
 // ---------------------------------------------------------------------------
 // Scroll + action button chrome
 // ---------------------------------------------------------------------------
 
 /// Scrollbar overlay: absolutely positioned on the list's right edge,
-/// transparent track, thumb only on hover — so rows keep full width.
+/// transparent track, thumb only on hover, with smooth mouse-wheel scrolling.
 pub(crate) fn render_scrollbar_overlay(
+    id: impl Into<ElementId>,
     scroll_handle: &VirtualListScrollHandle,
 ) -> impl IntoElement {
-    div()
-        .absolute()
-        .top_0()
-        .right_0()
-        .bottom_0()
-        .w(px(16.0))
-        .child(
-            Scrollbar::vertical(scroll_handle)
-                .scrollbar_show(gpui_component::scroll::ScrollbarShow::Hover),
-        )
+    ScrollbarOverlay::vertical(id, scroll_handle.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Selection helpers (plain click, Ctrl/Cmd toggle, Shift range select)
+// ---------------------------------------------------------------------------
+
+/// Update `selected` and `anchor` for a left-click on `clicked_name` against
+/// the currently **rendered** row order (`rendered_entries`).
+///
+/// - `Shift + click`: selects every selectable (`!= "." && != ".."`) rendered
+///   entry between `anchor` and `clicked_name` (inclusive), keeping `anchor`
+///   fixed so subsequent Shift-clicks expand or shrink from the same pivot.
+///   Replaces the prior selection unless `secondary` (Ctrl/Cmd) is also held.
+/// - `Ctrl/Cmd + click`: toggles `clicked_name` and moves `anchor` to it.
+/// - Plain click: selects only `clicked_name` and sets `anchor` to it.
+pub(crate) fn apply_selection_click(
+    selected: &mut FxHashSet<String>,
+    anchor: &mut Option<String>,
+    rendered_entries: &[crabport_sftp::FileEntry],
+    clicked_name: &str,
+    shift: bool,
+    secondary: bool,
+) {
+    if clicked_name == "." || clicked_name == ".." {
+        return;
+    }
+
+    if shift {
+        let anchor_idx = anchor
+            .as_deref()
+            .and_then(|a| rendered_entries.iter().position(|e| e.name == a));
+        let target_idx = rendered_entries.iter().position(|e| e.name == clicked_name);
+        if let (Some(a), Some(t)) = (anchor_idx, target_idx) {
+            if !secondary {
+                selected.clear();
+            }
+            let (lo, hi) = if a <= t { (a, t) } else { (t, a) };
+            for entry in &rendered_entries[lo..=hi] {
+                if entry.name != "." && entry.name != ".." {
+                    selected.insert(entry.name.clone());
+                }
+            }
+            return;
+        }
+    }
+
+    if secondary {
+        if selected.contains(clicked_name) {
+            selected.remove(clicked_name);
+        } else {
+            selected.insert(clicked_name.to_string());
+        }
+        *anchor = Some(clicked_name.to_string());
+    } else {
+        selected.clear();
+        selected.insert(clicked_name.to_string());
+        *anchor = Some(clicked_name.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustc_hash::FxHashSet;
+
+    use super::apply_selection_click;
+
+    fn entry(name: &str, is_dir: bool) -> crabport_sftp::FileEntry {
+        crabport_sftp::FileEntry {
+            name: name.to_string(),
+            is_dir,
+            size: None,
+            permissions: None,
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn shift_click_selects_rendered_range_forward_and_backward() {
+        let rows = vec![
+            entry("..", true),
+            entry("alpha", true),
+            entry("beta", false),
+            entry("gamma", false),
+            entry("delta", false),
+            entry("epsilon", false),
+        ];
+        let mut selected = FxHashSet::default();
+        let mut anchor = None;
+
+        // First click establishes anchor at "beta".
+        apply_selection_click(&mut selected, &mut anchor, &rows, "beta", false, false);
+        assert_eq!(anchor.as_deref(), Some("beta"));
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains("beta"));
+
+        // Shift+click forward to "delta" selects beta, gamma, delta (anchor stays "beta").
+        apply_selection_click(&mut selected, &mut anchor, &rows, "delta", true, false);
+        assert_eq!(anchor.as_deref(), Some("beta"));
+        assert_eq!(selected.len(), 3);
+        assert!(selected.contains("beta"));
+        assert!(selected.contains("gamma"));
+        assert!(selected.contains("delta"));
+
+        // Shift+click backward to "alpha" pivots around "beta" → alpha, beta.
+        apply_selection_click(&mut selected, &mut anchor, &rows, "alpha", true, false);
+        assert_eq!(anchor.as_deref(), Some("beta"));
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains("alpha"));
+        assert!(selected.contains("beta"));
+        assert!(!selected.contains(".."));
+
+        // Ctrl+Shift+click adds another range without clearing existing selection.
+        apply_selection_click(&mut selected, &mut anchor, &rows, "epsilon", true, true);
+        assert_eq!(selected.len(), 5);
+        assert!(selected.contains("alpha"));
+        assert!(selected.contains("epsilon"));
+    }
+
+    #[test]
+    fn shift_click_without_anchor_falls_back_to_single_select() {
+        let rows = vec![entry("..", true), entry("a.txt", false), entry("b.txt", false)];
+        let mut selected = FxHashSet::default();
+        let mut anchor = None;
+
+        apply_selection_click(&mut selected, &mut anchor, &rows, "b.txt", true, false);
+        assert_eq!(anchor.as_deref(), Some("b.txt"));
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains("b.txt"));
+    }
 }

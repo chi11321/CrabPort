@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::input::InputState;
+use gpui_component::input::{InputState, TextareaState};
 use rust_i18n::t;
 
 use crate::app::CrabportApp;
@@ -11,7 +11,7 @@ use crate::motion::RADIUS_SM;
 #[derive(IntoElement)]
 pub struct WithCertificateForm {
     pub passphrase_input: Entity<InputState>,
-    pub private_key_input: Entity<InputState>,
+    pub private_key_input: Entity<TextareaState>,
     /// Read-only file path filled by the "Browse…" button. Either this or
     /// `private_key_input` (pasted key content) must be set to pass validation.
     pub private_key_path_input: Entity<InputState>,

@@ -22,12 +22,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::*;
+use gpui_animation::animation::TransitionExt;
 use gpui_component::label::Label;
 use gpui_component::v_virtual_list;
 use rust_i18n::t;
 
 use super::scaffold::{self, PanelListState};
 use crate::color::*;
+use crate::components::list_row::mono_font;
+use crate::motion::{EASE_OUT, RADIUS_MD, duration_fast};
 
 /// A single saved snippet, mirroring the Store row.
 #[derive(Clone, Debug)]
@@ -114,9 +117,8 @@ impl SnippetsPanel {
     }
 }
 
-/// Fixed height of each snippet row. The virtual list requires uniform
-/// item sizes.
-const ROW_HEIGHT: f32 = 32.0;
+/// Fixed height of each snippet card row (52px card + 6px gap).
+const ROW_HEIGHT: f32 = 58.0;
 
 impl Render for SnippetsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -127,9 +129,22 @@ impl Render for SnippetsPanel {
         let scroll_handle = self.list.scroll_handle.clone();
 
         // Compute the filtered list + per-row data once per render.
+        let total_count = self.snippets.len();
+        let filtered_indices = self.filtered();
+        let filtered_count = filtered_indices.len();
         let (filtered_for_list, item_sizes, is_empty) =
-            scaffold::prepare_list_items(&self.snippets, &self.filtered(), ROW_HEIGHT);
+            scaffold::prepare_list_items(&self.snippets, &filtered_indices, ROW_HEIGHT);
         let hovered_row = self.list.hovered_row;
+        let footer_text = if filtered_count == total_count {
+            t!("panel.footer_snippets", count = total_count).to_string()
+        } else {
+            t!(
+                "panel.footer_snippets_filtered",
+                filtered = filtered_count,
+                total = total_count
+            )
+            .to_string()
+        };
 
         let list = v_virtual_list(
             cx.entity(),
@@ -153,14 +168,16 @@ impl Render for SnippetsPanel {
                         // terminal, executing it immediately.
                         let cmd_for_run = cmd.clone();
                         let on_run_for_btn = on_run.clone();
-                        let run_btn = scaffold::panel_icon_button(
+                        let run_btn = scaffold::panel_icon_button_tinted(
                             format!("snippet-run-{i}"),
                             20.0,
                             false,
-                            "icons/file-terminal.svg",
+                            "icons/play.svg",
+                            term_green(),
                             "panel.run_tooltip",
                             tooltip.clone(),
                             move |_e, _w, cx| {
+                                cx.stop_propagation();
                                 if let Some(cb) = on_run_for_btn.as_ref() {
                                     cb(cmd_for_run.clone(), cx);
                                 }
@@ -168,59 +185,134 @@ impl Render for SnippetsPanel {
                         );
 
                         // Paste button: writes the command text (no Enter)
-                        // so the user can edit before running. Uses
-                        // `write_raw` to avoid re-capturing as history.
+                        // so the user can edit before running.
                         let cmd_for_paste = cmd.clone();
                         let on_paste_for_btn = on_paste.clone();
-                        let paste_btn = scaffold::panel_icon_button(
+                        let paste_btn = scaffold::panel_icon_button_tinted(
                             format!("snippet-paste-{i}"),
                             20.0,
                             false,
                             "icons/clipboard-copy.svg",
+                            term_cyan(),
                             "panel.paste_tooltip",
                             tooltip.clone(),
                             move |_e, _w, cx| {
+                                cx.stop_propagation();
                                 if let Some(cb) = on_paste_for_btn.as_ref() {
                                     cb(cmd_for_paste.clone(), cx);
                                 }
                             },
                         );
 
-                        scaffold::row_hover_chrome(
-                            scaffold::row_base(row_id.clone(), ROW_HEIGHT).relative(),
-                            row_id,
-                            is_hovered,
-                            entity.clone(),
-                            i,
-                            |view: &mut Self| Some(&mut view.list.hovered_row),
-                        )
-                        // Snippet name fills the full row width so long
-                        // names don't shift when the hover buttons fade
-                        // in — the buttons overlay on top (below).
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(rgb(text_primary()))
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(Label::new(if name.is_empty() {
-                                    cmd.clone()
-                                } else {
-                                    name
-                                })),
-                        )
-                        // Buttons: absolutely positioned over the right
-                        // edge of the row, layered above the snippet name
-                        // with a transparent background so they don't
-                        // displace the text when they fade in.
-                        .child(scaffold::hover_button_strip(
-                            format!("snippet-btns-{i}"),
-                            is_hovered,
-                            [run_btn.into_any_element(), paste_btn.into_any_element()],
-                        ))
+                        let title_text = if name.is_empty() {
+                            cmd.clone()
+                        } else {
+                            name
+                        };
+                        let cmd_for_dblclick = cmd.clone();
+                        let on_paste_for_card = on_paste.clone();
+                        let entity_for_hover = entity.clone();
+
+                        div()
+                            .h(px(ROW_HEIGHT))
+                            .w_full()
+                            .pb_1p5()
+                            .child(
+                                div()
+                                    .id(row_id.clone())
+                                    .relative()
+                                    .h_full()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap_1()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(RADIUS_MD)
+                                    .bg(rgb(surface_hover()))
+                                    .border_1()
+                                    .border_color(rgb(border()))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, move |e, _w, cx| {
+                                        if e.click_count >= 2 {
+                                            if let Some(cb) = on_paste_for_card.as_ref() {
+                                                cb(cmd_for_dblclick.clone(), cx);
+                                            }
+                                        }
+                                    })
+                                    .with_transition(row_id)
+                                    .on_hover(move |hovered, _w, cx| {
+                                        let _ = entity_for_hover.update(cx, |view, cx| {
+                                            if *hovered {
+                                                view.list.hovered_row = Some(i);
+                                            } else if view.list.hovered_row == Some(i) {
+                                                view.list.hovered_row = None;
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .transition_when_else(
+                                        is_hovered,
+                                        duration_fast(),
+                                        EASE_OUT,
+                                        |el| {
+                                            el.bg(rgb(surface_active()))
+                                                .border_color(rgb(input_border_hover()))
+                                        },
+                                        |el| {
+                                            el.bg(rgb(surface_hover()))
+                                                .border_color(rgb(border()))
+                                        },
+                                    )
+                                    // Top line: braces icon + snippet title.
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(
+                                                svg()
+                                                    .path("icons/braces.svg")
+                                                    .size(px(12.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(rgb(term_cyan())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(text_primary()))
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .child(Label::new(title_text)),
+                                            ),
+                                    )
+                                    // Bottom line: monospace command preview.
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .text_color(rgb(text_muted()))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(cmd),
+                                    )
+                                    // Floating action pill on hover.
+                                    .child(scaffold::hover_button_strip(
+                                        format!("snippet-btns-{i}"),
+                                        is_hovered,
+                                        [run_btn.into_any_element(), paste_btn.into_any_element()],
+                                    )),
+                            )
                     })
                     .collect::<Vec<_>>()
             },
@@ -232,9 +324,25 @@ impl Render for SnippetsPanel {
             search_input,
             scaffold::SearchRow::Bare,
             is_empty,
+            "icons/braces.svg",
             t!("sidebar.snippets").to_string(),
+            Some(footer_text),
             list,
             &scroll_handle,
         )
+    }
+}
+
+impl crate::views::panel::PanelPane for SnippetsPanel {
+    fn panel_id(&self) -> &'static str {
+        "snippets"
+    }
+
+    fn panel_icon(&self) -> &'static str {
+        "icons/braces.svg"
+    }
+
+    fn panel_order(&self) -> u32 {
+        30
     }
 }

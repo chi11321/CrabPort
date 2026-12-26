@@ -1477,44 +1477,55 @@ fn shell_basename() -> Option<String> {
     }
     #[cfg(windows)]
     {
-        // Mirror `default_shell()`'s cascade. We must NOT spawn
-        // `where.exe` here — this runs on the UI thread when a new local
-        // terminal tab is created, and `CreateProcess(where.exe)`+
-        // PATH walk can take hundreds of milliseconds to multiple seconds
-        // (antivirus scanning, large PATH, slow disk), visibly freezing
-        // the whole window. Instead we check fixed absolute paths (the
-        // inbox PowerShell and cmd are at well-known locations on every
-        // Windows 10+ install) plus a pure in-process PATHEXT-aware PATH
-        // walk for `pwsh.exe` (whose install location varies). The result
-        // is only a first-guess tab title anyway; the PTY's
-        // `ProcessWatcher` overwrites it once the shell is up.
-        if which_executable_on_path("pwsh.exe").is_some() {
-            Some("pwsh".to_string())
-        } else if std::path::Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            .is_file()
-        {
-            Some("powershell".to_string())
-        } else if std::path::Path::new(r"C:\Windows\System32\cmd.exe").is_file() {
-            Some("cmd".to_string())
-        } else {
-            None
-        }
+        // Cached process-wide so subsequent local tabs don't re-stat PATH.
+        static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                // Mirror `default_shell()`'s cascade without spawning
+                // `where.exe` on the UI thread. Check fixed well-known paths
+                // plus a fast PATH check for `pwsh.exe`.
+                if which_executable_on_path("pwsh.exe").is_some() {
+                    Some("pwsh".to_string())
+                } else if std::path::Path::new(
+                    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                )
+                .is_file()
+                {
+                    Some("powershell".to_string())
+                } else if std::path::Path::new(r"C:\Windows\System32\cmd.exe").is_file() {
+                    Some("cmd".to_string())
+                } else {
+                    None
+                }
+            })
+            .clone()
     }
 }
 
 /// PATHEXT-aware PATH walk — returns `Some(())` if `program` resolves on
-/// `PATH` (or is an absolute path that exists), `None` otherwise. Mirrors
-/// `crabport_terminal::pty::which_executable` but inlined here to avoid
-/// leaking that helper across the crate boundary.
+/// `PATH` (or is an absolute path that exists), `None` otherwise. When
+/// `program` already carries an extension (e.g. `"pwsh.exe"`), we check it
+/// directly instead of appending every `PATHEXT` entry (which previously
+/// produced hundreds of fruitless `pwsh.exe.COM` / `pwsh.exe.EXE` stats on
+/// the UI thread).
 #[cfg(windows)]
 fn which_executable_on_path(program: &str) -> Option<()> {
     if program.contains('\\') || program.contains('/') {
         return std::path::Path::new(program).is_file().then_some(());
     }
     let path = std::env::var("PATH").ok()?;
+    let has_ext = std::path::Path::new(program).extension().is_some();
+    if has_ext {
+        for dir in path.split(';').filter(|d| !d.is_empty()) {
+            if std::path::Path::new(dir).join(program).is_file() {
+                return Some(());
+            }
+        }
+        return None;
+    }
     let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE".to_string());
-    for ext in pathext.split(';') {
-        for dir in path.split(';') {
+    for dir in path.split(';').filter(|d| !d.is_empty()) {
+        for ext in pathext.split(';').filter(|e| !e.is_empty()) {
             let candidate = std::path::Path::new(dir).join(format!("{}{}", program, ext));
             if candidate.is_file() {
                 return Some(());

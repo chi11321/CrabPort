@@ -25,9 +25,10 @@ use crate::app_state::AppState;
 use crate::color::*;
 use crate::components::dropdown::Dropdown;
 use crate::components::form::{
-    form_dialog, form_footer, form_title, group_dropdown, label_block, text_field,
+    form_footer, form_title, group_dropdown, label_block, pop_form_dialog, text_field,
 };
-use crate::components::overlay::render_overlay;
+use crate::components::overlay::render_pop_overlay;
+use crate::components::scroll::{ScrollView, ScrollbarMode};
 use crate::components::tabs::{TabPane, Tabs};
 use crate::motion::RADIUS_MD;
 use crate::views::sessions::ConnectionHost;
@@ -414,12 +415,16 @@ impl TunnelFormView {
 }
 
 impl RenderOnce for TunnelFormView {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        render_overlay(
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let open = self.open;
+        let on_close = self.on_close.clone();
+        render_pop_overlay(
             ElementId::Name("tunnel-form-overlay".into()),
-            self.open,
-            self.on_close.clone(),
-            render_dialog(self),
+            open,
+            on_close,
+            window,
+            cx,
+            |container_bounds, _cx| render_dialog(self, container_bounds),
         )
     }
 }
@@ -428,7 +433,10 @@ impl RenderOnce for TunnelFormView {
 // Render helpers
 // ---------------------------------------------------------------------------
 
-fn render_dialog(view: TunnelFormView) -> impl IntoElement {
+fn render_dialog(
+    view: TunnelFormView,
+    container_bounds: Bounds<Pixels>,
+) -> impl IntoElement {
     let TunnelFormView {
         open,
         editing,
@@ -459,13 +467,6 @@ fn render_dialog(view: TunnelFormView) -> impl IntoElement {
 
     let active_kind_index = kind_as_tab_index(tunnel_kind);
 
-    // Hint text under the kind selector, varies by kind.
-    let hint = match tunnel_kind {
-        TunnelKind::Local => t!("tunnel_form.hint_local").to_string(),
-        TunnelKind::Remote => t!("tunnel_form.hint_remote").to_string(),
-        TunnelKind::Dynamic => t!("tunnel_form.hint_dynamic").to_string(),
-    };
-
     // The same entities + errors back every kind pane; only `TunnelKind`
     // differs per `render_kind_pane` call.
     let pane_fields = KindPaneFields {
@@ -476,57 +477,91 @@ fn render_dialog(view: TunnelFormView) -> impl IntoElement {
         errors: errors.clone(),
     };
 
-    form_dialog("tunnel-form-dialog", open, 440.0, |d| d.p_6())
-        // Title
-        .child(form_title(title))
-        // Name
-        .child(text_field(
-            "tunnel-name",
-            name_input,
-            t!("tunnel_form.name").to_string(),
-            None,
-        ))
-        // Group selector (dropdown of tunnel groups, or "None" = ungrouped).
-        .child(render_group_selector(
-            group_id,
-            group_dropdown_open,
-            groups,
-            group_search_input,
-            app.clone(),
-        ))
-        // Host selector (dropdown of saved hosts, or a hint if none).
-        .child(render_host_selector(
-            host_id,
-            host_dropdown_open,
-            hosts,
-            errors.host.clone(),
-            app.clone(),
-        ))
-        // Kind tabs (Local / Remote / Dynamic). Each pane shows the
-        // bind/target fields appropriate for that kind.
-        .child(
-            Tabs::new("tunnel-kind-tabs")
-                .active(active_kind_index)
-                .pane(render_kind_pane(TunnelKind::Local, &pane_fields))
-                .pane(render_kind_pane(TunnelKind::Remote, &pane_fields))
-                .pane(render_kind_pane(TunnelKind::Dynamic, &pane_fields))
-                .on_change({
-                    let app = app.clone();
-                    move |index, _w, cx| {
-                        let kind = kind_from_tab_index(index);
-                        app.update(cx, |app, cx| {
-                            if let Some(ref mut form) = app.tunnel_form {
-                                form.tunnel_kind = kind;
-                                cx.notify();
-                            }
-                        });
-                    }
-                }),
-        )
-        // Kind-specific hint
-        .child(div().text_xs().text_color(rgb(text_muted())).child(hint))
-        // Buttons
-        .child(render_buttons(app, on_close, on_save))
+    pop_form_dialog(
+        "tunnel-form-dialog",
+        open,
+        container_bounds,
+        size(px(440.0), px(580.0)),
+        |d| d,
+    )
+    // Fixed header: Title + Name + Group + Host (matches Connection form).
+    .child(
+        div()
+            .flex_shrink_0()
+            .p_6()
+            .pb_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            // Title
+            .child(form_title(title))
+            // Name
+            .child(text_field(
+                "tunnel-name",
+                name_input,
+                t!("tunnel_form.name").to_string(),
+                None,
+            ))
+            // Group selector (dropdown of tunnel groups, or "None" = ungrouped).
+            .child(render_group_selector(
+                group_id,
+                group_dropdown_open,
+                groups,
+                group_search_input,
+                app.clone(),
+            ))
+            // Host selector (dropdown of saved hosts, or a hint if none).
+            .child(render_host_selector(
+                host_id,
+                host_dropdown_open,
+                hosts,
+                errors.host.clone(),
+                app.clone(),
+            )),
+    )
+    // Kind tabs (Local / Remote / Dynamic): the tab bar stays pinned below
+    // Host while each kind pane owns its own ScrollView + scrollbar.
+    .child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                Tabs::new("tunnel-kind-tabs")
+                    .flex_1()
+                    .min_h_0()
+                    .ctrl_style(|mut s| {
+                        s.margin.left = Some(px(24.0).into());
+                        s.margin.right = Some(px(24.0).into());
+                        s
+                    })
+                    .active(active_kind_index)
+                    .pane(render_kind_pane(TunnelKind::Local, &pane_fields))
+                    .pane(render_kind_pane(TunnelKind::Remote, &pane_fields))
+                    .pane(render_kind_pane(TunnelKind::Dynamic, &pane_fields))
+                    .on_change({
+                        let app = app.clone();
+                        move |index, _w, cx| {
+                            let kind = kind_from_tab_index(index);
+                            app.update(cx, |app, cx| {
+                                if let Some(ref mut form) = app.tunnel_form {
+                                    form.tunnel_kind = kind;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+            ),
+    )
+    // Fixed footer: Cancel & Save buttons
+    .child(
+        div()
+            .flex_shrink_0()
+            .p_6()
+            .pt_2()
+            .child(render_buttons(app, on_close, on_save)),
+    )
 }
 
 /// The shared field entities + validation errors rendered by every kind pane
@@ -541,24 +576,29 @@ struct KindPaneFields {
 
 /// Build a `TabPane` for one TunnelKind. The pane content adapts to the kind:
 /// Local/Remote show bind + target fields; Dynamic shows only bind fields.
-/// The pane's `.height(...)` drives the Tabs component's animated max-height
-/// so switching kinds eases the dialog taller/shorter.
+/// Each pane wraps its fields + hint in its own [`ScrollView`] so the tab bar
+/// stays fixed while the pane body scrolls.
 fn render_kind_pane(kind: TunnelKind, fields: &KindPaneFields) -> TabPane {
-    let label = match kind {
-        TunnelKind::Local => t!("tunnel_form.kind_local").to_string(),
-        TunnelKind::Remote => t!("tunnel_form.kind_remote").to_string(),
-        TunnelKind::Dynamic => t!("tunnel_form.kind_dynamic").to_string(),
+    let (label, scroll_id, hint) = match kind {
+        TunnelKind::Local => (
+            t!("tunnel_form.kind_local").to_string(),
+            "tunnel-form-local-scroll",
+            t!("tunnel_form.hint_local").to_string(),
+        ),
+        TunnelKind::Remote => (
+            t!("tunnel_form.kind_remote").to_string(),
+            "tunnel-form-remote-scroll",
+            t!("tunnel_form.hint_remote").to_string(),
+        ),
+        TunnelKind::Dynamic => (
+            t!("tunnel_form.kind_dynamic").to_string(),
+            "tunnel-form-dynamic-scroll",
+            t!("tunnel_form.hint_dynamic").to_string(),
+        ),
     };
 
     let target_host_error = fields.errors.target_host.clone();
     let target_port_error = fields.errors.target_port.clone();
-
-    // Each error row adds ~24px below its input (gap_1 4px + error text
-    // line_height 19px + 1px rounding). Add that to the pane height so the
-    // layout doesn't clip the error message during the height anim.
-    let err_extra = |e: &Option<SharedString>| if e.is_some() { 24.0_f32 } else { 0.0_f32 };
-    let bind_row_h =
-        56.0 + err_extra(&fields.errors.bind_addr).max(err_extra(&fields.errors.bind_port));
 
     // Bind addr + bind port share a row (mirrors the host:port row in the
     // connection form). Both columns are `flex_none` so the error rows
@@ -583,40 +623,34 @@ fn render_kind_pane(kind: TunnelKind, fields: &KindPaneFields) -> TabPane {
             fields.errors.bind_port.clone(),
         )));
 
-    let (content, height) = match kind {
-        TunnelKind::Local | TunnelKind::Remote => {
-            let target_host_h = 56.0 + err_extra(&target_host_error);
-            let target_port_h = 56.0 + err_extra(&target_port_error);
-            (
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(bind_row)
-                    .child(div().child(text_field(
-                        "tunnel-target-host",
-                        fields.target_host_input.clone(),
-                        t!("tunnel_form.target_host").to_string(),
-                        target_host_error,
-                    )))
-                    .child(div().child(text_field(
-                        "tunnel-target-port",
-                        fields.target_port_input.clone(),
-                        t!("tunnel_form.target_port").to_string(),
-                        target_port_error,
-                    ))),
-                // bind row + gap + target_host + gap + target_port
-                px(bind_row_h + 16.0 + target_host_h + 16.0 + target_port_h),
-            )
-        }
-        TunnelKind::Dynamic => (
-            div().flex().flex_col().gap_4().child(bind_row),
-            // bind row only
-            px(bind_row_h),
-        ),
+    let content = match kind {
+        TunnelKind::Local | TunnelKind::Remote => ScrollView::new(scroll_id)
+            .size_full()
+            .mode(ScrollbarMode::Always)
+            .content_style(|d| d.flex().flex_col().gap_4().px_6().pb_4())
+            .child(bind_row)
+            .child(div().child(text_field(
+                "tunnel-target-host",
+                fields.target_host_input.clone(),
+                t!("tunnel_form.target_host").to_string(),
+                target_host_error,
+            )))
+            .child(div().child(text_field(
+                "tunnel-target-port",
+                fields.target_port_input.clone(),
+                t!("tunnel_form.target_port").to_string(),
+                target_port_error,
+            )))
+            .child(div().text_xs().text_color(rgb(text_muted())).child(hint)),
+        TunnelKind::Dynamic => ScrollView::new(scroll_id)
+            .size_full()
+            .mode(ScrollbarMode::Always)
+            .content_style(|d| d.flex().flex_col().gap_4().px_6().pb_4())
+            .child(bind_row)
+            .child(div().text_xs().text_color(rgb(text_muted())).child(hint)),
     };
 
-    TabPane::new(label, content).height(height)
+    TabPane::new(label, content)
 }
 
 /// Render the host dropdown. If `hosts` is empty, show a hint instead.

@@ -288,31 +288,33 @@ impl SettingsWindow {
                 ))
             })
             .child(
-                div()
-                    .id("known-hosts-list")
+                crate::components::scroll::ScrollView::new("known-hosts-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .rounded(RADIUS_MD)
                     .border_1()
                     .border_color(rgb(border()))
                     .bg(rgb(bg_base()))
-                    .when_else(
-                        is_empty,
-                        |el| {
+                    .content_style(move |d| {
+                        d.when(is_empty, |el| {
                             el.flex()
                                 .flex_col()
                                 .items_center()
                                 .justify_center()
                                 .gap_2()
-                                .child(
-                                    svg()
-                                        .path("icons/key.svg")
-                                        .size_4()
-                                        .text_color(rgb(text_muted()))
-                                        .opacity(0.5),
-                                )
-                                .child(div().text_sm().text_color(rgb(text_muted())).child(
+                        })
+                    })
+                    .when_else(
+                        is_empty,
+                        |el| {
+                            el.child(
+                                svg()
+                                    .path("icons/key.svg")
+                                    .size_4()
+                                    .text_color(rgb(text_muted()))
+                                    .opacity(0.5),
+                            )
+                            .child(div().text_sm().text_color(rgb(text_muted())).child(
                                     if total == 0 {
                                         t!("window.settings.known_hosts.empty").to_string()
                                     } else {

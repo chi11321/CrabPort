@@ -29,7 +29,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 
 use crate::color::*;
-use crate::motion::{EASE_STANDARD, duration_moderate};
+use crate::motion::{EASE_STANDARD, SPRING_TACTILE, duration_moderate};
 
 /// Dimensions for the switch track and knob. Tuned to match the height of
 /// the `StyledInput` shell (`px(32.0)`) so a switch aligns with a labelled
@@ -132,7 +132,7 @@ impl RenderOnce for Switch {
             .transition_when_else(
                 checked && !disabled,
                 duration_moderate(),
-                EASE_STANDARD,
+                SPRING_TACTILE,
                 move |s| s.left(on_left).bg(rgb(knob_on)),
                 move |s| s.left(off_left).bg(rgb(knob_off)),
             );

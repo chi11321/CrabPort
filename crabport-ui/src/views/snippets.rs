@@ -33,8 +33,10 @@ use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
 use crate::components::dialog::AlertController;
-use crate::components::list_row::{favorite_star, interactive_row};
-use crate::motion::RADIUS_SM;
+use crate::components::list_row::{
+    card_action_button, favorite_star, interactive_card, mono_font,
+};
+use crate::motion::{RADIUS_MD, RADIUS_SM};
 use crate::views::collection::{GroupedListView, render_grouped_list};
 use crate::views::group_rename::{GroupRenameState, GroupRenameView};
 
@@ -175,6 +177,7 @@ impl GroupedListView for SnippetsView {
     const NEW_BUTTON_ID: &'static str = "snippets-new-btn";
     const NEW_BUTTON_KEY: &'static str = "snippets.new_button";
     const EMPTY_KEY: &'static str = "snippets.empty";
+    const FORM_DIALOG_ID: &'static str = "snippet-edit-dialog";
 
     fn items(&self) -> &[SnippetRow] {
         &self.snippets
@@ -279,59 +282,11 @@ fn snippet_row(
     let is_favorite = snippet.favorite;
     let is_highlighted = is_hovered || force_highlight;
 
-    // Snippet info (kind badge + name + command). Snippets don't have a
-    // "kind" enum, so the badge uses a single consistent "#" glyph
-    // (evokes snippet/command) tinted with `term_cyan()`.
     let badge_color = snippet_badge_color();
-    let info = div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .min_w_0()
-        .flex_1()
-        // Kind badge (single glyph, color-coded)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_5()
-                .rounded(RADIUS_SM)
-                .bg(rgba((badge_color << 8) | 0x22))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(badge_color))
-                .child("#".to_string()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .flex_1()
-                .child(div().text_sm().text_color(rgb(text_primary())).child(
-                    if snippet.name.is_empty() {
-                        snippet_command.clone()
-                    } else {
-                        snippet.name.clone()
-                    },
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(snippet_command.clone()),
-                ),
-        )
-        .into_any_element();
-
     let star = favorite_star(
         "snippet",
         snippet_id,
+        is_favorite_copy,
         is_favorite,
         is_highlighted || is_favorite,
         {
@@ -345,9 +300,105 @@ fn snippet_row(
     )
     .into_any_element();
 
-    interactive_row(
-        row_id,
+    let edit_quick_btn = card_action_button(
+        ElementId::Name(
+            format!(
+                "snippet-edit-{}{}",
+                snippet_id,
+                if is_favorite_copy { "-fav" } else { "" }
+            )
+            .into(),
+        ),
+        "icons/square-pen.svg",
         is_highlighted,
+        term_blue(),
+        Some("snippet-edit-dialog"),
+        {
+            let on_edit = on_edit.clone();
+            move |w, cx| {
+                if let Some(ref cb) = on_edit {
+                    cb(snippet_id, w, cx);
+                }
+            }
+        },
+    )
+    .into_any_element();
+
+    let header_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size_7()
+                .rounded(RADIUS_MD)
+                .bg(rgba((badge_color << 8) | 0x16))
+                .border_1()
+                .border_color(rgba((badge_color << 8) | 0x30))
+                .child(
+                    svg()
+                        .path("icons/braces.svg")
+                        .size_3p5()
+                        .text_color(rgb(badge_color)),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(text_primary()))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(if snippet.name.is_empty() {
+                    snippet_command.clone()
+                } else {
+                    snippet.name.clone()
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .flex_shrink_0()
+                .child(edit_quick_btn)
+                .child(star),
+        )
+        .into_any_element();
+
+    let command_row = div()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded(RADIUS_SM)
+        .bg(rgb(bg_base()))
+        .border_1()
+        .border_color(rgb(border()))
+        .font_family(mono_font())
+        .text_xs()
+        .text_color(rgb(text_muted()))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
+        .child(snippet_command.clone())
+        .into_any_element();
+
+    interactive_card(
+        row_id,
+        px(280.0),
+        is_highlighted,
+        badge_color,
         entity.clone(),
         (snippet_id, is_favorite_copy),
         |view| &mut view.hovered_snippet_id,
@@ -375,6 +426,7 @@ fn snippet_row(
                                 items: build_snippet_context_menu(
                                     snippet_id,
                                     is_favorite,
+                                    pos,
                                     on_edit,
                                     entity_for_delete.clone(),
                                     alert_controller.clone(),
@@ -389,7 +441,7 @@ fn snippet_row(
                 }
             })
         },
-        vec![info, star],
+        vec![header_row, command_row],
     )
 }
 
@@ -399,6 +451,7 @@ fn snippet_row(
 fn build_snippet_context_menu(
     snippet_id: i64,
     is_favorite: bool,
+    menu_pos: Point<Pixels>,
     on_edit: Option<Rc<dyn Fn(i64, &mut Window, &mut App)>>,
     entity: WeakEntity<SnippetsView>,
     alert_controller: Option<Entity<AlertController>>,
@@ -429,6 +482,7 @@ fn build_snippet_context_menu(
     items.push(ContextMenuItem::new(t!("snippets.edit").to_string(), {
         let on_edit = on_edit.clone();
         move |w, cx| {
+            gpui_animation::preset::pop::record_pop_origin("snippet-edit-dialog", menu_pos);
             if let Some(ref cb) = on_edit {
                 cb(snippet_id, w, cx);
             }

@@ -10,12 +10,15 @@ use gpui::*;
 use gpui_animation::animation::AnimatedWrapper;
 use gpui_animation::animation::TransitionExt;
 use gpui_component::input::InputState;
-use gpui_component::scroll::ScrollableElement as _;
+use crate::components::scroll::ScrollView;
 use rust_i18n::t;
 use std::rc::Rc;
 
 use crate::color::*;
-use crate::motion::{EASE_LINEAR, RADIUS_LG, RADIUS_SM, duration_base, duration_fast};
+use crate::components::overlay::modal_glow_shadows;
+use crate::motion::{
+    EASE_LINEAR, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, duration_base, duration_fast,
+};
 use crate::views::sessions::ConnectionHost;
 use crate::views::sessions::ConnectionKind;
 
@@ -202,21 +205,22 @@ fn render_dialog(
     on_select: Option<Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
     let dialog_id = ElementId::Name("host-selector-dialog".into());
+    let open_shadows = modal_glow_shadows(input_border_focused());
 
     div()
         .id(dialog_id.clone())
+        .relative()
         .w(px(520.0))
         .max_h(px(420.0))
         .bg(rgb(command_bg()))
         .border_1()
-        .border_color(rgb(command_border()))
+        .border_color(rgb(input_border_hover()))
         .rounded(RADIUS_LG)
-        .shadow_lg()
         .flex()
         .flex_col()
         .overflow_hidden()
         .opacity(0.0)
-        .mt(px(-16.0))
+        .top(px(-8.0))
         .when(is_open, |el| {
             el.on_click(|_, _, cx| {
                 cx.stop_propagation();
@@ -226,9 +230,13 @@ fn render_dialog(
         .transition_when_else(
             is_open,
             duration_base(),
-            EASE_LINEAR,
-            |el| el.opacity(1.0).mt_0(),
-            |el| el.opacity(0.0).mt(px(-16.0)),
+            SPRING_POPOVER,
+            move |el| {
+                el.opacity(1.0)
+                    .translate_y(px(0.0))
+                    .shadow(open_shadows)
+            },
+            |el| el.opacity(0.0).translate_y(px(-8.0)).shadow(vec![]),
         )
         // --- Search bar ---
         .child(
@@ -241,13 +249,10 @@ fn render_dialog(
         )
         // --- Scrollable item list ---
         .child(
-            div()
+            ScrollView::new("host-selector-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .p_2()
-                .flex()
-                .flex_col()
+                .content_style(|d| d.p_2().flex().flex_col())
                 .child(render_items_list(hosts, query, is_open, on_select)),
         )
 }

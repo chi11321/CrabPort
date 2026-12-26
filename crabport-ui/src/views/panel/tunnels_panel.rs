@@ -24,9 +24,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_component::label::Label;
 use gpui_component::v_virtual_list;
 use rust_i18n::t;
 
@@ -34,7 +34,8 @@ use super::scaffold::{self, PanelListState};
 use crate::app::CrabportApp;
 use crate::color::*;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
-use crate::motion::{EASE_STANDARD, duration_fast};
+use crate::components::list_row::mono_font;
+use crate::motion::{RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_fast};
 use crate::views::tunnels::TunnelView;
 
 /// Color accents for the kind badge (mirrors the Tunnels page). Read live
@@ -208,13 +209,8 @@ impl TunnelsPanel {
     }
 }
 
-/// Fixed height of each tunnel row. The virtual list requires uniform
-/// item sizes.
-///
-/// 52px fits the two-line layout (name + address) with real breathing room.
-/// The previous 36px packed two 12px lines edge to edge, which read as a
-/// dense wall of text in the narrow side panel.
-const ROW_HEIGHT: f32 = 52.0;
+/// Fixed height of each tunnel card row (62px card + 6px vertical gap).
+const ROW_HEIGHT: f32 = 68.0;
 
 impl Render for TunnelsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -225,8 +221,35 @@ impl Render for TunnelsPanel {
         let context_menu = self.context_menu.clone();
 
         // Compute the filtered list + per-row data once per render.
+        let total_count = self.tunnels.len();
+        let running_count = self.tunnels.iter().filter(|t| t.running).count();
+        let filtered_indices = self.filtered();
+        let filtered_count = filtered_indices.len();
         let (filtered_for_list, item_sizes, is_empty) =
-            scaffold::prepare_list_items(&self.tunnels, &self.filtered(), ROW_HEIGHT);
+            scaffold::prepare_list_items(&self.tunnels, &filtered_indices, ROW_HEIGHT);
+        let footer_text = {
+            let count_part = if filtered_count == total_count {
+                t!("panel.footer_tunnels", count = total_count).to_string()
+            } else {
+                t!(
+                    "panel.footer_tunnels_filtered",
+                    filtered = filtered_count,
+                    total = total_count
+                )
+                .to_string()
+            };
+            if running_count > 0 {
+                t!(
+                    "panel.footer_tunnels_active",
+                    active = running_count,
+                    count = count_part
+                )
+                .to_string()
+            } else {
+                count_part
+            }
+        };
+
         let hovered_row = self
             .active_tab_id
             .and_then(|id| self.tab_states.get(&id))
@@ -271,18 +294,20 @@ impl Render for TunnelsPanel {
                         let is_hovered = hovered_row == Some(i);
                         let force_highlight = context_menu_row == Some(i);
                         let is_highlighted = is_hovered || force_highlight;
+                        let is_running = t.running;
+                        let is_borrowed = t.borrowed_tab_id.is_some();
                         let row_id = ElementId::Name(format!("tunnel-panel-{i}").into());
 
-                        // Kind badge accent + letter.
-                        let (kind_letter, kind_color) = match t.kind {
+                        // Kind badge Lucide icon + accent color.
+                        let (kind_icon, kind_color) = match t.kind {
                             crabport_core::credential::TunnelKind::Local => {
-                                ("L", kind_local_color())
+                                ("icons/arrow-up-right.svg", kind_local_color())
                             }
                             crabport_core::credential::TunnelKind::Remote => {
-                                ("R", kind_remote_color())
+                                ("icons/arrow-down-left.svg", kind_remote_color())
                             }
                             crabport_core::credential::TunnelKind::Dynamic => {
-                                ("D", kind_dynamic_color())
+                                ("icons/shuffle.svg", kind_dynamic_color())
                             }
                         };
 
@@ -302,205 +327,395 @@ impl Render for TunnelsPanel {
                             }
                         };
 
-                        // Status dot color.
-                        let status_dot = if t.running {
+                        let status_dot = if is_running {
                             status_running_color()
                         } else {
                             status_stopped_color()
+                        };
+                        let rest_border = if is_running {
+                            rgba((status_running_color() << 8) | 0x4D)
+                        } else {
+                            rgba((border() << 8) | 0xFF)
+                        };
+                        let hover_border = if is_running {
+                            rgba((status_running_color() << 8) | 0x99)
+                        } else {
+                            rgba((input_border_hover() << 8) | 0xFF)
                         };
 
                         let on_start_for_row = on_start.clone();
                         let on_stop_for_row = on_stop.clone();
                         let context_menu_for_row = context_menu.clone();
                         let entity_for_menu = entity.clone();
+                        let entity_for_hover = entity.clone();
                         let tunnel_for_menu = tunnel.clone();
 
-                        // Capture the running flag for the double-click
-                        // toggle below — `tunnel` is moved into the
-                        // right-click closure after this.
-                        let running_for_dblclick = tunnel.running;
-                        let tunnel_id_for_dblclick = tunnel.id;
+                        let tunnel_id = tunnel.id;
                         let favorite_for_star = t.favorite;
-                        let tunnel_id_for_star = tunnel.id;
                         let app_for_star = app.clone();
+                        let app_for_menu = app.clone();
 
-                        scaffold::row_hover_chrome(
-                            scaffold::row_base(row_id.clone(), ROW_HEIGHT)
-                                // Double-click toggles start/stop based on the
-                                // current running state — mirrors the full-page
-                                // TunnelsView. Must be on the pre-transition div;
-                                // the AnimatedWrapper from `with_transition`
-                                // doesn't expose `on_mouse_down`.
-                                .on_mouse_down(MouseButton::Left, {
-                                    let on_start = on_start_for_row.clone();
-                                    let on_stop = on_stop_for_row.clone();
-                                    move |event, _w, cx| {
-                                        if event.click_count >= 2 {
-                                            if running_for_dblclick {
-                                                if let Some(ref cb) = on_stop {
-                                                    cb(tunnel_id_for_dblclick, cx);
-                                                }
-                                            } else if let Some(ref cb) = on_start {
-                                                cb(tunnel_id_for_dblclick, cx);
-                                            }
+                        // One-click Start / Stop button using the shared
+                        // `PanelIconButton` style (smooth icon + translucent
+                        // tinted pill hover easing, matching History & Snippets
+                        // panels) with spring reveal on card hover.
+                        let toggle_visible = is_running || is_highlighted;
+                        let toggle_wrap_id =
+                            ElementId::Name(format!("tunnel-panel-toggle-wrap-{i}").into());
+                        let on_start_btn = on_start_for_row.clone();
+                        let on_stop_btn = on_stop_for_row.clone();
+                        let toggle_btn = div()
+                            .id(toggle_wrap_id.clone())
+                            .relative()
+                            .opacity(if toggle_visible { 1.0 } else { 0.0 })
+                            .top(if toggle_visible { px(0.0) } else { px(3.0) })
+                            .with_transition(toggle_wrap_id)
+                            .transition_when_else(
+                                toggle_visible,
+                                duration_fast(),
+                                SPRING_TACTILE,
+                                |el| el.opacity(1.0).translate_y(px(0.0)),
+                                |el| el.opacity(0.0).translate_y(px(3.0)),
+                            )
+                            .child(scaffold::panel_icon_button_colors(
+                                format!("tunnel-panel-toggle-{i}"),
+                                22.0,
+                                true,
+                                if is_running {
+                                    "icons/square.svg"
+                                } else {
+                                    "icons/play.svg"
+                                },
+                                if is_running {
+                                    status_running_color()
+                                } else {
+                                    text_muted()
+                                },
+                                if is_running {
+                                    term_red()
+                                } else {
+                                    term_green()
+                                },
+                                None,
+                                None,
+                                move |_, _w, cx| {
+                                    if !toggle_visible {
+                                        return;
+                                    }
+                                    if is_running {
+                                        if let Some(ref cb) = on_stop_btn {
+                                            cb(tunnel_id, cx);
                                         }
+                                    } else if let Some(ref cb) = on_start_btn {
+                                        cb(tunnel_id, cx);
                                     }
-                                })
-                                // Right-click context menu: Start / Stop
-                                // (contextual on running state).
-                                .on_mouse_down(MouseButton::Right, {
-                                    let on_start = on_start_for_row.clone();
-                                    let on_stop = on_stop_for_row.clone();
-                                    let cm = context_menu_for_row.clone();
-                                    let entity = entity_for_menu.clone();
-                                    let tunnel = tunnel_for_menu.clone();
-                                    move |event, _w, cx| {
-                                        let Some(ref cm) = cm else {
-                                            return;
-                                        };
-                                        let _ = entity.update(cx, |view, cx| {
-                                            if let Some(id) = view.active_tab_id {
-                                                view.tab_states
-                                                    .entry(id)
-                                                    .or_default()
-                                                    .context_menu_row = Some(i);
-                                            }
-                                            cx.notify();
-                                        });
-                                        let pos = event.position;
-                                        let running = tunnel.running;
-                                        let on_start = on_start.clone();
-                                        let on_stop = on_stop.clone();
-                                        let tunnel_id = tunnel.id;
-                                        cm.update(cx, |c, cx| {
-                                            let toggle_item = if running {
-                                                ContextMenuItem::new(
-                                                    t!("tunnels.stop").to_string(),
-                                                    {
-                                                        let on_stop = on_stop.clone();
-                                                        move |_w, cx| {
-                                                            if let Some(ref cb) = on_stop {
-                                                                cb(tunnel_id, cx);
-                                                            }
-                                                        }
-                                                    },
-                                                )
-                                            } else {
-                                                ContextMenuItem::new(
-                                                    t!("tunnels.start").to_string(),
-                                                    {
-                                                        let on_start = on_start.clone();
-                                                        move |_w, cx| {
-                                                            if let Some(ref cb) = on_start {
-                                                                cb(tunnel_id, cx);
-                                                            }
-                                                        }
-                                                    },
-                                                )
-                                            };
-                                            c.show(
-                                                ContextMenuState {
-                                                    position: pos,
-                                                    items: vec![toggle_item],
-                                                    ..ContextMenuState::default()
-                                                },
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }),
-                            row_id,
-                            is_highlighted,
-                            entity.clone(),
-                            i,
-                            |view: &mut Self| {
-                                let id = view.active_tab_id?;
-                                Some(&mut view.tab_states.entry(id).or_default().hovered_row)
-                            },
-                        )
-                        // Kind badge (single letter, color-coded). Sized to
-                        // match the taller 52px row so it doesn't look lost.
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size_5()
-                                .rounded(px(3.0))
-                                .bg(rgba((kind_color << 8) | 0x22))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(kind_color))
-                                .child(kind_letter.to_string()),
-                        )
-                        // Name + address (two-line, flex-1).
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(text_primary()))
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(Label::new(tunnel.name.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(text_muted()))
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(address_line),
-                                ),
-                        )
-                        // Status dot.
-                        .child(div().size_2().rounded_full().bg(rgb(status_dot)))
-                        // Favorite star toggle (far right, compact). Fades
-                        // in on hover; stays visible (yellow) when already
-                        // favorited so the user can see + unstar.
-                        .child({
-                            let app = app_for_star.clone();
-                            let star_id = ElementId::Name(format!("tunnel-panel-star-{i}").into());
-                            let star_visible = is_highlighted || favorite_for_star;
-                            div()
-                                .id(star_id.clone())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(svg().path("icons/star.svg").size(px(14.0)).text_color(rgb(
-                                    if favorite_for_star {
-                                        term_yellow()
-                                    } else {
-                                        text_muted()
-                                    },
-                                )))
-                                .with_transition(star_id)
-                                .transition_when_else(
-                                    star_visible,
-                                    duration_fast(),
-                                    EASE_STANDARD,
-                                    |el| el.opacity(1.0),
-                                    |el| el.opacity(0.0),
-                                )
-                                .on_click({
-                                    let app = app.clone();
+                                },
+                            ));
+
+                        // Favorite star button using the same unified panel
+                        // icon button style + spring reveal.
+                        let star_wrap_id =
+                            ElementId::Name(format!("tunnel-panel-star-wrap-{i}").into());
+                        let star_visible = is_highlighted || favorite_for_star;
+                        let star_btn = div()
+                            .id(star_wrap_id.clone())
+                            .relative()
+                            .opacity(if star_visible { 1.0 } else { 0.0 })
+                            .top(if star_visible { px(0.0) } else { px(3.0) })
+                            .with_transition(star_wrap_id)
+                            .transition_when_else(
+                                star_visible,
+                                duration_fast(),
+                                SPRING_TACTILE,
+                                |el| el.opacity(1.0).translate_y(px(0.0)),
+                                |el| el.opacity(0.0).translate_y(px(3.0)),
+                            )
+                            .child(scaffold::panel_icon_button_colors(
+                                format!("tunnel-panel-star-{i}"),
+                                22.0,
+                                true,
+                                "icons/star.svg",
+                                if favorite_for_star {
+                                    term_yellow()
+                                } else {
+                                    text_muted()
+                                },
+                                term_yellow(),
+                                None,
+                                None,
+                                {
+                                    let app = app_for_star.clone();
                                     move |_e, _w, cx| {
+                                        if !star_visible {
+                                            return;
+                                        }
                                         if let Some(app) = app.clone() {
                                             app.update(cx, |app, cx| {
-                                                app.toggle_tunnel_favorite(tunnel_id_for_star, cx);
+                                                app.toggle_tunnel_favorite(tunnel_id, cx);
                                             });
                                         }
                                     }
-                                })
-                        })
+                                },
+                            ));
+
+                        let mode_tag = is_running.then(|| {
+                            if is_borrowed {
+                                t!("tunnels.borrowed").to_string()
+                            } else {
+                                t!("tunnels.owned").to_string()
+                            }
+                        });
+
+                        div()
+                            .h(px(ROW_HEIGHT))
+                            .w_full()
+                            .pb_1p5()
+                            .child(
+                                div()
+                                    .id(row_id.clone())
+                                    .relative()
+                                    .h_full()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(RADIUS_MD)
+                                    .bg(rgb(surface_hover()))
+                                    .border_1()
+                                    .border_color(rest_border)
+                                    .cursor_pointer()
+                                    // Double-click toggles start/stop.
+                                    .on_mouse_down(MouseButton::Left, {
+                                        let on_start = on_start_for_row.clone();
+                                        let on_stop = on_stop_for_row.clone();
+                                        move |event, _w, cx| {
+                                            if event.click_count >= 2 {
+                                                if is_running {
+                                                    if let Some(ref cb) = on_stop {
+                                                        cb(tunnel_id, cx);
+                                                    }
+                                                } else if let Some(ref cb) = on_start {
+                                                    cb(tunnel_id, cx);
+                                                }
+                                            }
+                                        }
+                                    })
+                                    // Right-click context menu: Start / Stop + Favorite.
+                                    .on_mouse_down(MouseButton::Right, {
+                                        let on_start = on_start_for_row.clone();
+                                        let on_stop = on_stop_for_row.clone();
+                                        let cm = context_menu_for_row.clone();
+                                        let entity = entity_for_menu.clone();
+                                        let tunnel = tunnel_for_menu.clone();
+                                        let app = app_for_menu.clone();
+                                        move |event, _w, cx| {
+                                            let Some(ref cm) = cm else {
+                                                return;
+                                            };
+                                            let _ = entity.update(cx, |view, cx| {
+                                                if let Some(id) = view.active_tab_id {
+                                                    view.tab_states
+                                                        .entry(id)
+                                                        .or_default()
+                                                        .context_menu_row = Some(i);
+                                                }
+                                                cx.notify();
+                                            });
+                                            let pos = event.position;
+                                            let running = tunnel.running;
+                                            let fav = tunnel.favorite;
+                                            let on_start = on_start.clone();
+                                            let on_stop = on_stop.clone();
+                                            let app = app.clone();
+                                            cm.update(cx, |c, cx| {
+                                                let toggle_item = if running {
+                                                    ContextMenuItem::new(
+                                                        t!("tunnels.stop").to_string(),
+                                                        {
+                                                            let on_stop = on_stop.clone();
+                                                            move |_w, cx| {
+                                                                if let Some(ref cb) = on_stop {
+                                                                    cb(tunnel_id, cx);
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                } else {
+                                                    ContextMenuItem::new(
+                                                        t!("tunnels.start").to_string(),
+                                                        {
+                                                            let on_start = on_start.clone();
+                                                            move |_w, cx| {
+                                                                if let Some(ref cb) = on_start {
+                                                                    cb(tunnel_id, cx);
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                };
+                                                let mut items = vec![toggle_item];
+                                                if let Some(app) = app {
+                                                    items.push(ContextMenuItem::new(
+                                                        if fav {
+                                                            t!("tunnels.unfavorite").to_string()
+                                                        } else {
+                                                            t!("tunnels.favorite").to_string()
+                                                        },
+                                                        move |_w, cx| {
+                                                            app.update(cx, |app, cx| {
+                                                                app.toggle_tunnel_favorite(
+                                                                    tunnel_id, cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    ));
+                                                }
+                                                c.show(
+                                                    ContextMenuState {
+                                                        position: pos,
+                                                        items,
+                                                        ..ContextMenuState::default()
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .with_transition(row_id)
+                                    .on_hover(move |hovered, _w, cx| {
+                                        let _ = entity_for_hover.update(cx, |view, cx| {
+                                            if let Some(id) = view.active_tab_id {
+                                                let slot = &mut view
+                                                    .tab_states
+                                                    .entry(id)
+                                                    .or_default()
+                                                    .hovered_row;
+                                                if *hovered {
+                                                    *slot = Some(i);
+                                                } else if *slot == Some(i) {
+                                                    *slot = None;
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .transition_when_else(
+                                        is_highlighted,
+                                        duration_fast(),
+                                        SPRING_TACTILE,
+                                        move |el| {
+                                            el.bg(rgb(surface_active()))
+                                                .border_color(hover_border)
+                                        },
+                                        move |el| {
+                                            el.bg(rgb(surface_hover())).border_color(rest_border)
+                                        },
+                                    )
+                                    // Top row: kind badge + status dot + name + quick actions.
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .w_full()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .size_5()
+                                                    .rounded(RADIUS_SM)
+                                                    .bg(rgba((kind_color << 8) | 0x16))
+                                                    .border_1()
+                                                    .border_color(rgba((kind_color << 8) | 0x34))
+                                                    .child(
+                                                        svg()
+                                                            .path(kind_icon)
+                                                            .size(px(12.0))
+                                                            .text_color(rgb(kind_color)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .size_1p5()
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(rgb(status_dot)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(text_primary()))
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .child(tunnel.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .flex_shrink_0()
+                                                    .child(toggle_btn)
+                                                    .child(star_btn),
+                                            ),
+                                    )
+                                    // Bottom row: recessed monospace route strip + running mode tag.
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(RADIUS_SM)
+                                            .bg(rgb(bg_base()))
+                                            .border_1()
+                                            .border_color(rgb(border()))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(mono_font())
+                                                    .text_xs()
+                                                    .text_color(rgb(if is_running {
+                                                        text_primary()
+                                                    } else {
+                                                        text_muted()
+                                                    }))
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .child(address_line),
+                                            )
+                                            .when_some(mode_tag, |el, tag| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .rounded_full()
+                                                        .bg(rgba((status_running_color() << 8) | 0x1F))
+                                                        .text_color(rgb(status_running_color()))
+                                                        .text_size(px(10.0))
+                                                        .child(tag),
+                                                )
+                                            }),
+                                    ),
+                            )
                     })
                     .collect::<Vec<_>>()
             },
@@ -512,9 +727,25 @@ impl Render for TunnelsPanel {
             search_input,
             scaffold::SearchRow::Bare,
             is_empty,
+            "icons/waypoints.svg",
             t!("tunnels.panel_empty").to_string(),
+            Some(footer_text),
             list,
             &scroll_handle,
         )
+    }
+}
+
+impl crate::views::panel::PanelPane for TunnelsPanel {
+    fn panel_id(&self) -> &'static str {
+        "tunnels"
+    }
+
+    fn panel_icon(&self) -> &'static str {
+        "icons/waypoints.svg"
+    }
+
+    fn panel_order(&self) -> u32 {
+        40
     }
 }
