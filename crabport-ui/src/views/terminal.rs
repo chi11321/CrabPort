@@ -3275,18 +3275,11 @@ impl Render for TerminalView {
                 // `content_size()` math agrees with the latest font metrics.
                 scrollbar_handle.set_line_height(line_height);
                 el.child(
-                    div()
-                        .id("terminal-scrollbar-overlay")
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .bottom_0()
-                        .w(px(16.0))
-                        .child(
-                            gpui_component::scroll::Scrollbar::vertical(&scrollbar_handle)
-                                .viewport_from_layout()
-                                .mode(gpui_component::scroll::ScrollbarMode::Hover),
-                        ),
+                    crate::components::scroll::ScrollbarOverlay::vertical(
+                        "terminal-scrollbar-overlay",
+                        scrollbar_handle.clone(),
+                    )
+                    .smooth(false),
                 )
             })
             // Connection overlay — shown for remote sessions (SSH / Telnet)

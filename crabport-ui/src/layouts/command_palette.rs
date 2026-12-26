@@ -2,7 +2,7 @@ use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::AnimatedWrapper;
 use gpui_animation::animation::TransitionExt;
 use gpui_component::input::InputState;
-use gpui_component::scroll::ScrollableElement as _;
+use crate::components::scroll::ScrollView;
 use rust_i18n::t;
 use std::rc::Rc;
 
@@ -335,13 +335,10 @@ fn render_dialog(
         )
         // --- Scrollable item list ---
         .child(
-            div()
+            ScrollView::new("command-palette-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .p_2()
-                .flex()
-                .flex_col()
+                .content_style(|d| d.p_2().flex().flex_col())
                 .child(render_hosts_list(hosts, query, is_open, on_select_host))
                 .child(render_connection_list(is_open, on_new_connection)),
         )

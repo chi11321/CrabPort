@@ -768,7 +768,10 @@ impl SftpTabView {
                         )
                         .track_scroll(&scroll_handle),
                     )
-                    .child(render_scrollbar_overlay(&scroll_handle))
+                    .child(render_scrollbar_overlay(
+                        SharedString::from(format!("{id_prefix}-scrollbar")),
+                        &scroll_handle,
+                    ))
                     .child(
                         DropZoneOverlay::new(drag_over)
                             .hint(t!("sftp_tab.drop_download_hint").to_string())
@@ -1556,7 +1559,10 @@ impl SftpTabView {
                         )
                         .track_scroll(&scroll_handle),
                     )
-                    .child(render_scrollbar_overlay(&scroll_handle))
+                    .child(render_scrollbar_overlay(
+                        SharedString::from(format!("{id_prefix}-scrollbar")),
+                        &scroll_handle,
+                    ))
                     .child(
                         DropZoneOverlay::new(drag_over)
                             .hint(t!("sftp.drop_upload_hint").to_string())

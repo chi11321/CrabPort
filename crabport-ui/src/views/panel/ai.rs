@@ -40,7 +40,6 @@ use async_broadcast::Receiver;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Sizable as _, Size};
 use rust_i18n::t;
 
@@ -2474,7 +2473,10 @@ impl Render for AiPanel {
                     .min_h_0()
                     .relative()
                     .child(list_el.size_full())
-                    .vertical_scrollbar(&self.list_state),
+                    .child(crate::components::scroll::ScrollbarOverlay::vertical(
+                        "ai-conversation-scrollbar",
+                        self.list_state.clone(),
+                    )),
             );
         }
         root = root

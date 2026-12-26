@@ -13,7 +13,6 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::InputState;
-use gpui_component::scroll::Scrollbar;
 use rust_i18n::t;
 use rustc_hash::FxHashSet;
 
@@ -21,6 +20,7 @@ use crate::color::*;
 use crate::components::host_selector::PanelSide;
 use crate::components::input::StyledInput;
 use crate::components::list_row::mono_font;
+use crate::components::scroll::ScrollbarOverlay;
 use crate::motion::{EASE_OUT, EASE_STANDARD, RADIUS_SM, duration_fast};
 
 use super::view::SftpTabView;
@@ -550,21 +550,12 @@ pub(crate) fn render_sftp_mkdir_row(id: SharedString, input: Entity<InputState>)
 // ---------------------------------------------------------------------------
 
 /// Scrollbar overlay: absolutely positioned on the list's right edge,
-/// transparent track, thumb only on hover — so rows keep full width.
+/// transparent track, thumb only on hover, with smooth mouse-wheel scrolling.
 pub(crate) fn render_scrollbar_overlay(
+    id: impl Into<ElementId>,
     scroll_handle: &VirtualListScrollHandle,
 ) -> impl IntoElement {
-    div()
-        .absolute()
-        .top_0()
-        .right_0()
-        .bottom_0()
-        .w(px(16.0))
-        .child(
-            Scrollbar::vertical(scroll_handle)
-                .viewport_from_layout()
-                .mode(gpui_component::scroll::ScrollbarMode::Hover),
-        )
+    ScrollbarOverlay::vertical(id, scroll_handle.clone())
 }
 
 // ---------------------------------------------------------------------------

@@ -161,7 +161,8 @@ impl RenderOnce for Tabs {
             self.on_change;
 
         let mut ctrl = SegmentedControl::new(ElementId::Name(format!("{}-ctrl", self.id).into()))
-            .active(active);
+            .active(active)
+            .flex_shrink_0();
         ctrl.style().refine(&self.ctrl_style);
 
         let track_id = ElementId::Name(format!("{}-slide-track", self.id).into());
@@ -302,6 +303,7 @@ impl RenderOnce for Tabs {
                 .relative()
                 .w_full()
                 .flex_1()
+                .min_h_0()
                 .overflow_hidden()
                 .child(track)
                 .into_any_element()
@@ -316,7 +318,7 @@ impl RenderOnce for Tabs {
         // flex-fill mode: `h_full` so the content area's `flex_1` can fill
         //   the remaining vertical space.
         // -----------------------------------------------------------------------
-        let mut root = div().id(self.id).flex().flex_col().w_full().gap_2();
+        let mut root = div().id(self.id).flex().flex_col().w_full().min_h_0().gap_2();
 
         if !height_driven {
             root = root.h_full();

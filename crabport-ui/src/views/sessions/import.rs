@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::InputState;
-use gpui_component::scroll::ScrollableElement as _;
+use crate::components::scroll::ScrollView;
 use rust_i18n::t;
 
 use crabport_core::credential::{HostEntry, HostKind};
@@ -780,11 +780,9 @@ fn render_dialog(state: SshImportState, app: Entity<CrabportApp>) -> impl IntoEl
     )
     .child(div().h_px().bg(rgb(border())).mx_6())
     .child(
-        div()
-            .id("ssh-import-scroll")
+        ScrollView::new("ssh-import-scroll")
             .flex_1()
             .min_h_0()
-            .overflow_y_scrollbar()
             .child(
                 div()
                     .px_6()

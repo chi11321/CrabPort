@@ -1,7 +1,5 @@
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::InteractiveElementExt as _;
 use gpui_component::input::{InputState, TextareaState};
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use rust_i18n::t;
 use std::rc::Rc;
 
@@ -15,6 +13,7 @@ use crate::components::form::{
     form_title, group_dropdown, label_column, password_field, pop_form_dialog, text_field,
 };
 use crate::components::overlay::render_pop_overlay;
+use crate::components::scroll::{ScrollView, ScrollbarMode};
 use crate::components::tabs::{TabPane, Tabs};
 use crabport_core::credential::PrivateKeyKind;
 use crabport_serial::available_ports as available_serial_ports;
@@ -569,14 +568,6 @@ impl ConnectionFormView {
 
 impl RenderOnce for ConnectionFormView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let scroll_handle = window
-            .use_keyed_state(
-                ElementId::Name("conn-form-scroll-handle".into()),
-                cx,
-                |_, _| ScrollHandle::default(),
-            )
-            .read(cx)
-            .clone();
         let active = self.active;
         let on_close = self.on_close.clone();
         render_pop_overlay(
@@ -585,7 +576,7 @@ impl RenderOnce for ConnectionFormView {
             on_close,
             window,
             cx,
-            |container_bounds, cx| render_dialog(self, cx, scroll_handle, container_bounds),
+            |container_bounds, cx| render_dialog(self, cx, container_bounds),
         )
     }
 }
@@ -597,7 +588,6 @@ impl RenderOnce for ConnectionFormView {
 fn render_dialog(
     view: ConnectionFormView,
     cx: &App,
-    scroll_handle: ScrollHandle,
     container_bounds: Bounds<Pixels>,
 ) -> impl IntoElement + use<> {
     let ConnectionFormView {
@@ -688,61 +678,41 @@ fn render_dialog(
                 cx,
             )),
     )
-    // Scrollable area: connection-type tabs. The `flex_1` + `min_h_0`
-    // lets this region shrink when the dialog hits `max_h`.
-    //
-    // The scrollbar is ALWAYS visible (`ScrollbarShow::Always`) so users
-    // can tell the form scrolls — GitHub issue #66: fields below the
-    // fold were invisible and users reported phantom "required field"
-    // errors. `overflow_y_scrollbar()` can't do this (it inherits the
-    // theme's fade-out mode), so the scroll area is built manually:
-    // `track_scroll` shares the scroll handle with the `Scrollbar`
-    // overlay rendered as an absolutely-positioned sibling.
-    //
-    // IMPORTANT: the horizontal/bottom padding (px_6 / pb_4) lives on an
-    // INNER wrapper, NOT on the scroller — the scrollbar track stays
-    // exactly as tall as the scroll area, so the thumb can't overshoot
-    // the real bottom.
+    // Connection-type tabs: the tab bar stays pinned directly below Group,
+    // while each tab's content pane owns its own ScrollView + scrollbar.
     .child(
         div()
-            .id(ElementId::Name("conn-form-scroll".into()))
-            .relative()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .flex_auto()
-            .overflow_y_hidden()
             .child(
-                div()
-                    .id(ElementId::Name("conn-form-scroll-area".into()))
-                    .flex()
-                    .flex_col()
-                    .flex_auto()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .lock_scroll_axis()
-                    .track_scroll(&scroll_handle)
-                    .child(
-                        div().w_full().flex_none().px_6().pb_4().child(
-                            Tabs::new("conn-type-tabs")
-                                .active(active_type_index)
-                                .pane(
-                                    TabPane::new(
-                                        t!("new_connection.ssh").to_string(),
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_4()
-                                            // Username (shared across auth types)
-                                            // Host + Port row
-                                            .child(render_host_port_row(
-                                                host_input.clone(),
-                                                port_input.clone(),
-                                                errors.host.clone(),
-                                            ))
-                                            // Username (shared across auth types)
-                                            .child(div().child(text_field(
-                                                "username",
-                                                user_input.clone(),
+                Tabs::new("conn-type-tabs")
+                    .flex_1()
+                    .min_h_0()
+                    .ctrl_style(|mut s| {
+                        s.margin.left = Some(px(24.0).into());
+                        s.margin.right = Some(px(24.0).into());
+                        s
+                    })
+                    .active(active_type_index)
+                    .pane(
+                        TabPane::new(
+                            t!("new_connection.ssh").to_string(),
+                            ScrollView::new("conn-form-ssh-scroll")
+                                .size_full()
+                                .mode(ScrollbarMode::Always)
+                                .content_style(|d| d.px_6().pb_4().flex().flex_col().gap_4())
+                                // Host + Port row
+                                .child(render_host_port_row(
+                                    host_input.clone(),
+                                    port_input.clone(),
+                                    errors.host.clone(),
+                                ))
+                                // Username (shared across auth types)
+                                .child(div().child(text_field(
+                                    "username",
+                                    user_input.clone(),
                                                 t!("connection_form.username").to_string(),
                                                 errors.user.clone(),
                                             )))
@@ -845,46 +815,17 @@ fn render_dialog(
                                                 .multi_line(true)
                                                 .rows(3),
                                             ),
-                                    )
-                                    .height(px({
-                                        let field_h = |err: bool| if err { 80.0 } else { 57.0 };
-                                        let auth_pane = match auth_kind {
-                                            AuthKind::Password => field_h(errors.pass.is_some()),
-                                            AuthKind::Certificate => {
-                                                let has_err = errors.private_key.is_some();
-                                                let pass_h = field_h(has_err);
-                                                let path_h = field_h(has_err);
-                                                let pk_h = if has_err { 148.0 } else { 125.0 };
-                                                pass_h + 16.0 + path_h + 16.0 + pk_h
-                                            }
-                                        };
-                                        let auth_h = field_h(errors.host.is_some())
-                                            + 16.0
-                                            + field_h(errors.user.is_some())
-                                            + 16.0
-                                            + 35.0
-                                            + 8.0
-                                            + auth_pane;
-                                        let proxy_pane = if proxy_kind == ProxyKind::Custom {
-                                            field_h(errors.proxy_url.is_some())
-                                        } else {
-                                            0.0
-                                        };
-                                        let proxy_h = 16.0 + 21.0 + 4.0 + 35.0 + 8.0 + proxy_pane;
-                                        // Jump-host selector: gap + label + gap +
-                                        // dropdown (mirrors the group selector).
-                                        let jump_h = 16.0 + 21.0 + 4.0 + 35.0;
-                                        let startup_h = 16.0 + 85.0;
-                                        auth_h + proxy_h + jump_h + startup_h
-                                    })),
+                                    ),
                                 )
                                 .pane(
                                     TabPane::new(
                                         t!("new_connection.telnet").to_string(),
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_4()
+                                        ScrollView::new("conn-form-telnet-scroll")
+                                            .size_full()
+                                            .mode(ScrollbarMode::Always)
+                                            .content_style(|d| {
+                                                d.px_6().pb_4().flex().flex_col().gap_4()
+                                            })
                                             // Host + Port row
                                             .child(render_host_port_row(
                                                 host_input.clone(),
@@ -925,36 +866,17 @@ fn render_dialog(
                                                 .multi_line(true)
                                                 .rows(3),
                                             ),
-                                    )
-                                    .height(px({
-                                        let field_h = |err: bool| if err { 80.0 } else { 57.0 };
-                                        let proxy_pane = if proxy_kind == ProxyKind::Custom {
-                                            field_h(errors.proxy_url.is_some())
-                                        } else {
-                                            0.0
-                                        };
-                                        field_h(errors.host.is_some())
-                                            + 16.0
-                                            + field_h(errors.user.is_some())
-                                            + 16.0
-                                            + field_h(errors.pass.is_some())
-                                            + 16.0
-                                            + 21.0
-                                            + 4.0
-                                            + 35.0
-                                            + 8.0
-                                            + proxy_pane
-                                            + 16.0
-                                            + 85.0
-                                    })),
+                                    ),
                                 )
                                 .pane(
                                     TabPane::new(
                                         t!("new_connection.serial").to_string(),
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_4()
+                                        ScrollView::new("conn-form-serial-scroll")
+                                            .size_full()
+                                            .mode(ScrollbarMode::Always)
+                                            .content_style(|d| {
+                                                d.px_6().pb_4().flex().flex_col().gap_4()
+                                            })
                                             // Serial port selector — enumerates
                                             // available serial ports on the
                                             // system via `serialport`. The
@@ -1080,27 +1002,7 @@ fn render_dialog(
                                                 .multi_line(true)
                                                 .rows(3),
                                             ),
-                                    )
-                                    .height(px({
-                                        let field_h = 57.0;
-                                        // device + baud + 4 dropdowns + startup
-                                        // + 16px bottom padding so the startup
-                                        // command isn't flush against the pane edge.
-                                        field_h
-                                            + 16.0
-                                            + field_h
-                                            + 16.0
-                                            + field_h
-                                            + 16.0
-                                            + field_h
-                                            + 16.0
-                                            + field_h
-                                            + 16.0
-                                            + field_h
-                                            + 16.0
-                                            + 85.0
-                                            + 16.0
-                                    })),
+                                    ),
                                 )
                                 .on_change({
                                     let app = app.clone();
@@ -1128,22 +1030,6 @@ fn render_dialog(
                                         });
                                     }
                                 }),
-                        ), // close inner padding div's .child(Tabs)
-                    ), // close scroll-area div's .child (inner padding div)
-            ) // close scroll-area div
-            // Always-visible scrollbar overlay (issue #66).
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .bottom_0()
-                    .w(px(16.0))
-                    .child(
-                        Scrollbar::vertical(&scroll_handle)
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always),
-                    ),
             ),
     ) // close scroll container
     // Buttons (fixed at bottom — do not scroll)

@@ -572,14 +572,10 @@ impl SettingsWindow {
         };
 
         div().size_full().flex().flex_col().p_6().gap_6().child(
-            div()
-                .id("settings-general-scroll")
+            crate::components::scroll::ScrollView::new("settings-general-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_6()
+                .content_style(|d| d.flex().flex_col().gap_6())
                 // --- Startup page section ---
                 .child(
                     Section::new()
@@ -657,14 +653,10 @@ impl SettingsWindow {
         let handle = cx.entity().clone();
 
         div().size_full().flex().flex_col().p_6().gap_6().child(
-            div()
-                .id("settings-ai-scroll")
+            crate::components::scroll::ScrollView::new("settings-ai-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_6()
+                .content_style(|d| d.flex().flex_col().gap_6())
                 // --- Enabled section (phrased as a *disable* toggle: AI is
                 // on by default) ---
                 .child(
@@ -794,14 +786,10 @@ impl SettingsWindow {
             .p_6()
             .gap_6()
             .child(
-                div()
-                    .id("settings-ai-providers-scroll")
+                crate::components::scroll::ScrollView::new("settings-ai-providers-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
+                    .content_style(|d| d.flex().flex_col().gap_6())
                     .child(
                         Section::new()
                             .header(t!("window.settings.ai.section_providers"))
@@ -921,14 +909,10 @@ impl SettingsWindow {
             .p_6()
             .gap_6()
             .child(
-                div()
-                    .id("settings-ai-agent-scroll")
+                crate::components::scroll::ScrollView::new("settings-ai-agent-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
+                    .content_style(|d| d.flex().flex_col().gap_6())
                     .children(sections),
             )
     }
@@ -1423,14 +1407,10 @@ impl SettingsWindow {
 
         // Build the pane from declarative sections.
         div().size_full().flex().flex_col().p_6().gap_6().child(
-            div()
-                .id("settings-appearance-scroll")
+            crate::components::scroll::ScrollView::new("settings-appearance-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_6()
+                .content_style(|d| d.flex().flex_col().gap_6())
                 // --- Language ---
                 .child(
                     Section::new()
@@ -1524,14 +1504,10 @@ impl SettingsWindow {
         };
 
         div().size_full().flex().flex_col().p_6().gap_6().child(
-            div()
-                .id("settings-panels-scroll")
+            crate::components::scroll::ScrollView::new("settings-panels-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_6()
+                .content_style(|d| d.flex().flex_col().gap_6())
                 .child(
                     Section::new()
                         .header(t!("window.settings.panels.section"))
@@ -1586,14 +1562,10 @@ impl SettingsWindow {
                 .step(1);
 
         div().size_full().flex().flex_col().p_6().gap_6().child(
-            div()
-                .id("settings-connection-scroll")
+            crate::components::scroll::ScrollView::new("settings-connection-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_6()
+                .content_style(|d| d.flex().flex_col().gap_6())
                 .child(
                     Section::new()
                         .header(t!("window.settings.connection.section"))
@@ -1774,14 +1746,10 @@ impl SettingsWindow {
             );
 
         div().size_full().flex().flex_col().p_6().gap_6().child(
-            div()
-                .id("keybinds-scroll")
+            crate::components::scroll::ScrollView::new("keybinds-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_6()
+                .content_style(|d| d.flex().flex_col().gap_6())
                 .child(section)
                 .child(reset_all),
         )

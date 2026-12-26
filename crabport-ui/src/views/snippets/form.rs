@@ -25,6 +25,7 @@ use crate::components::form::{
     form_footer, form_title, group_dropdown, label_block, pop_form_dialog, text_field,
 };
 use crate::components::overlay::render_pop_overlay;
+use crate::components::scroll::{ScrollView, ScrollbarMode};
 
 // ---------------------------------------------------------------------------
 // Output passed to the save callback
@@ -313,40 +314,58 @@ fn render_dialog(
         open,
         container_bounds,
         size(px(420.0), px(520.0)),
-        |d| d.p_6(),
+        |d| d,
     )
-    // Title
-    .child(form_title(title))
-    // Name
-    .child(text_field(
-        "snippet-edit-name",
-        name_input,
-        t!("snippets.name").to_string(),
-        errors.name.clone(),
-    ))
-    // Group dropdown
-    .child(render_group_selector(
-        group_id,
-        group_dropdown_open,
-        groups,
-        group_search_input,
-        app.clone(),
-    ))
-    // Command (multi-line)
+    // Fixed header: Title + Name + Group
     .child(
-        div().child(
-            text_field(
-                "snippet-edit-command",
-                command_input,
-                t!("snippets.command").to_string(),
-                errors.command.clone(),
-            )
-            .multi_line(true)
-            .rows(5),
-        ),
+        div()
+            .flex_shrink_0()
+            .p_6()
+            .pb_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(form_title(title))
+            .child(text_field(
+                "snippet-edit-name",
+                name_input,
+                t!("snippets.name").to_string(),
+                errors.name.clone(),
+            ))
+            .child(render_group_selector(
+                group_id,
+                group_dropdown_open,
+                groups,
+                group_search_input,
+                app.clone(),
+            )),
     )
-    // Buttons
-    .child(render_buttons(app, on_close, on_save))
+    // Scrollable body below Group: Command (multi-line)
+    .child(
+        ScrollView::new("snippet-form-scroll")
+            .flex_1()
+            .min_h_0()
+            .mode(ScrollbarMode::Always)
+            .content_style(|d| d.px_6().pb_4().flex().flex_col().gap_4())
+            .child(
+                text_field(
+                    "snippet-edit-command",
+                    command_input,
+                    t!("snippets.command").to_string(),
+                    errors.command.clone(),
+                )
+                .multi_line(true)
+                .rows(5),
+            ),
+    )
+    // Fixed footer: Buttons
+    .child(
+        div()
+            .flex_shrink_0()
+            .p_6()
+            .pt_2()
+            .child(render_buttons(app, on_close, on_save)),
+    )
 }
 
 fn render_buttons(

@@ -1295,7 +1295,10 @@ impl Render for SftpPanel {
                         )
                         .track_scroll(&scroll_handle),
                     )
-                    .child(render_scrollbar_overlay(&scroll_handle))
+                    .child(render_scrollbar_overlay(
+                        "sftp-panel-scrollbar",
+                        &scroll_handle,
+                    ))
                     // Drop-zone overlay: shows a translucent hint with icon
                     // when external files are dragged over the list. Fades
                     // in/out with an eased transition.

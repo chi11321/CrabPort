@@ -21,12 +21,12 @@ use gpui_animation::animation::{AnimatedWrapper, TransitionExt};
 use gpui_animation::presence::Presence;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::InputState;
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use rust_i18n::t;
 
 use crate::color::*;
 use crate::components::input::StyledInput;
 use crate::components::list_row::mono_font;
+use crate::components::scroll::ScrollbarOverlay;
 use crate::components::tooltip::TooltipController;
 use crate::motion::{
     EASE_OUT, EASE_STANDARD, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_base, duration_fast,
@@ -282,19 +282,10 @@ pub fn panel_shell(
                         .px_2()
                         .py_1p5()
                         .child(list)
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .bottom_0()
-                                .w(px(12.0))
-                                .child(
-                                    Scrollbar::vertical(&scroll_handle)
-                                        .viewport_from_layout()
-                                        .mode(ScrollbarMode::Hover),
-                                ),
-                        ),
+                        .child(ScrollbarOverlay::vertical(
+                            SharedString::from(format!("{search_id}-scrollbar")),
+                            scroll_handle.clone(),
+                        )),
                 )
             },
         )

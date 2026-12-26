@@ -5,7 +5,7 @@ use crate::motion::{
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
-use gpui_component::scroll::ScrollableElement;
+use crate::components::scroll::ScrollView;
 use rust_i18n::t;
 use std::cell::Cell;
 use std::f32::consts::PI;
@@ -601,11 +601,9 @@ impl RenderOnce for Dropdown {
             .when_some(search_el, |el, s| el.child(s))
             // Scrollable item body. Only this region scrolls.
             .child(
-                div()
-                    .id(ElementId::Name(format!("{id_str}-scroll").into()))
+                ScrollView::new(ElementId::Name(format!("{id_str}-scroll").into()))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
                     .child(
                         div()
                             .flex()

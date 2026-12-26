@@ -85,6 +85,7 @@ pub(crate) fn pop_form_dialog(
     let dialog_id = ElementId::Name(id.into());
     div()
         .id(dialog_id.clone())
+        .h(dialog_size.height)
         .bg(rgb(bg_base()))
         .border_1()
         .border_color(rgb(input_border_hover()))

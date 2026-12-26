@@ -431,14 +431,10 @@ impl ThemeEditorWindow {
             .gap_4()
             .child(self.render_header(cx))
             .child(
-                div()
-                    .id("theme-editor-scroll")
+                crate::components::scroll::ScrollView::new("theme-editor-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
+                    .content_style(|d| d.flex().flex_col().gap_6())
                     .child(section),
             )
     }

@@ -33,10 +33,10 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::preset::pop::{PopConfig, PopTarget, PopTransitionExt, record_pop_origin};
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
+use crate::components::scroll::ScrollbarOverlay;
 use crate::color::*;
 use crate::components::list_row::mono_font;
 use crate::layouts::toolbar::color_accent;
@@ -353,19 +353,10 @@ impl Render for TransferCenter {
                 .flex_1()
                 .min_h_0()
                 .child(list)
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .bottom_0()
-                        .w(px(10.0))
-                        .child(
-                            Scrollbar::vertical(&scroll_handle)
-                                .viewport_from_layout()
-                                .mode(ScrollbarMode::Hover),
-                        ),
-                )
+                .child(ScrollbarOverlay::vertical(
+                    "sftp-transfer-center-scrollbar",
+                    scroll_handle.clone(),
+                ))
                 .into_any_element()
         };
 

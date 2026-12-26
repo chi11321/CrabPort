@@ -16,7 +16,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::preset::pop::PopTarget;
-use gpui_component::scroll::ScrollableElement as _;
+use crate::components::scroll::ScrollView;
 use rust_i18n::t;
 
 use crabport_core::credential::{GroupEntry, GroupKind};
@@ -540,16 +540,18 @@ pub fn render_grouped_list<V: GroupedListView>(
         // never be reached). All other scroll regions in this crate pair
         // `flex_1` with `min_h_0` for the same reason.
         .child(
-            div()
+            ScrollView::new(SharedString::from(format!("{}-scroll", V::ID_PREFIX)))
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .px_6()
-                .py_4()
+                .content_style(|d| {
+                    d.px_6().py_4().when(items.is_empty(), |el| {
+                        el.flex().items_center().justify_center()
+                    })
+                })
                 .when_else(
                     items.is_empty(),
                     |el| {
-                        el.flex().items_center().justify_center().child(
+                        el.child(
                             div()
                                 .flex()
                                 .flex_col()
