@@ -7,7 +7,7 @@ name: dev
 # downloaded for smoke testing without cutting a release.
 #
 # Packaging strategy:
-#   - macOS  → `cargo bundle --format dmg`       → `.dmg` disk image
+#   - macOS   → `cargo bundle --format osx` + ad-hoc `codesign` + `hdiutil` → `.dmg`
 #   - Linux   → `cargo bundle --format appimage` → `.AppImage`
 #   - Windows → `cargo build` + `Compress-Archive` → `.zip`
 #     (cargo-bundle's MSI support has a bug in v0.11.0 where it inserts a
@@ -97,18 +97,20 @@ jobs:
           # 'macos-14-arm64-us-default' is not supported"). `macos-15`
           # cross-compiles x86_64 via `--target x86_64-apple-darwin` with no
           # extra setup (Apple's toolchain supports it out of the box).
-          # `dmg` format uses hdiutil (macOS built-in).
+          # `osx` format produces `.app`, which we ad-hoc sign and pack with
+          # `hdiutil` so Gatekeeper doesn't flag a broken linker-signed bundle
+          # as damaged.
           - os: macos
             arch: x86_64
             target: x86_64-apple-darwin
             runner: macos-15
-            bundle_format: dmg
+            bundle_format: osx
             artifact_ext: dmg
           - os: macos
             arch: aarch64
             target: aarch64-apple-darwin
             runner: macos-15
-            bundle_format: dmg
+            bundle_format: osx
             artifact_ext: dmg
           # Linux — x64 runs on a standard Ubuntu runner; aarch64 runs on
           # GitHub's native ARM Ubuntu runner so we avoid cross-compiling
@@ -191,8 +193,32 @@ jobs:
 
       # ---- Build --------------------------------------------------------
 
-      - name: Build bundle (non-Windows)
-        if: runner.os != 'Windows'
+      # Build `.app`, seal it with a complete ad-hoc signature (so Info.plist and
+      # Resources are bound instead of leaving a broken `linker-signed` Mach-O that
+      # Gatekeeper flags as "is damaged"), verify strictly, then pack `.dmg`.
+      - name: Build, sign, and package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          cargo bundle --release --target ${{ matrix.target }} --format osx
+          app_path="$(find "target/${{ matrix.target }}/release/bundle/osx" -maxdepth 2 -type d -name '*.app' | head -n1)"
+          xattr -cr "$app_path"
+          codesign --force --deep --sign - "$app_path"
+          codesign --verify --deep --strict --verbose=2 "$app_path"
+
+          ref="${GITHUB_REF_NAME//\//-}"
+          sha="${GITHUB_SHA::7}"
+          name="CrabPort-${ref}-${sha}-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.artifact_ext }}"
+          dmg_stage="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$dmg_stage"
+          mkdir -p "$dmg_stage"
+          cp -a "$app_path" "$dmg_stage/"
+          ln -s /Applications "$dmg_stage/Applications"
+          hdiutil create -volname "CrabPort" -srcfolder "$dmg_stage" -ov -format UDZO "$RUNNER_TEMP/$name"
+          echo "artifact=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
+
+      - name: Build bundle (Linux)
+        if: runner.os == 'Linux'
         run: cargo bundle --release --target ${{ matrix.target }} --format ${{ matrix.bundle_format }}
 
       # No Linux post-processing is needed with cargo-bundle 0.12+: it writes
@@ -210,7 +236,7 @@ jobs:
           $ref = "${{ github.ref_name }}" -replace '/', '-'
           $sha = "${{ github.sha }}".Substring(0, 7)
           $name = "CrabPort-$ref-$sha-windows-${{ matrix.arch }}.zip"
-          Compress-Archive -Path $exePath -DestinationPath "$env:RUNNER_TEMP\$name"
+          Compress-Archive -Path $exePath -DestinationPath "$env:RUNNER_TEMP\$name" -Force
           "artifact=$env:RUNNER_TEMP\$name" >> $env:GITHUB_ENV
 
       # ---- Stage artifacts to a predictable path ------------------------
@@ -218,8 +244,8 @@ jobs:
       # We locate the produced artifact and copy it to a predictable name
       # so the upload step has a single path to reference.
 
-      - name: Stage artifact (non-Windows)
-        if: runner.os != 'Windows'
+      - name: Stage artifact (Linux)
+        if: runner.os == 'Linux'
         run: |
           set -e
           bundle_dir="target/${{ matrix.target }}/release/bundle/${{ matrix.bundle_format }}"
