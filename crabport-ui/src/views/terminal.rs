@@ -1818,38 +1818,12 @@ impl TerminalView {
 
     fn copy_selected_text(session: &Arc<TerminalSession>, sel: &Selection) -> String {
         session.with_term(|term| {
-            let grid = term.grid();
-            let num_cols = grid.columns();
             // Selection rows are stored as absolute grid lines, so they stay
             // anchored to the text regardless of the current display_offset.
-            // We must NOT clamp them to the visible viewport: a selection that
-            // spans into scrollback (or that the user scrolled away from after
-            // selecting) still refers to valid grid rows and must be copied in
-            // full. The grid's ring-buffer storage covers the entire scrollback,
-            // so indexing by absolute line is always valid.
-            let (sr, er, sc, ec) = sel.range();
-            let mut result = String::new();
-            for row in sr..=er {
-                if row > sr {
-                    result.push('\n');
-                }
-                let li = alacritty_terminal::index::Line(row);
-                // `range()` normalizes sr<=er and returns (sc, ec) such that
-                // the first grid row (sr) starts at column `sc` and the last
-                // grid row (er) ends at column `ec` (inclusive), matching the
-                // visual highlight painted in the render loop. This holds for
-                // both top-down and bottom-up selections, so the column
-                // trimming logic is the same in both cases.
-                let cs = if row == sr { sc } else { 0 };
-                let ce = if row == er { ec + 1 } else { num_cols };
-                let mut line_text = String::new();
-                for col in cs..ce.min(num_cols) {
-                    let cell = &grid[li][alacritty_terminal::index::Column(col)];
-                    line_text.push(cell.c);
-                }
-                result.push_str(line_text.trim_end());
-            }
-            result
+            // `extract_selection_text` skips `WIDE_CHAR_SPACER` /
+            // `LEADING_WIDE_CHAR_SPACER` cells so CJK characters don't copy
+            // with phantom spaces between them.
+            crate::views::terminal::selection::extract_selection_text(term.grid(), sel)
         })
     }
 
@@ -2127,13 +2101,10 @@ impl Render for TerminalView {
                     let num_lines = grid.screen_lines();
                     let mut result = String::new();
                     for row in 0..num_lines {
-                        let li =
-                            alacritty_terminal::index::Line(row as i32 - display_offset as i32);
-                        let mut line_text = String::new();
-                        for col in 0..num_cols {
-                            let cell = &grid[li][alacritty_terminal::index::Column(col)];
-                            line_text.push(cell.c);
-                        }
+                        let grid_row = row as i32 - display_offset as i32;
+                        let line_text = crate::views::terminal::selection::extract_row_text(
+                            grid, grid_row, 0, num_cols,
+                        );
                         let trimmed = line_text.trim_end();
                         if !trimmed.is_empty() || row + 1 < num_lines {
                             result.push_str(trimmed);
