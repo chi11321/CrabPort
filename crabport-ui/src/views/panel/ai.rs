@@ -2536,6 +2536,20 @@ impl Render for AiPanel {
     }
 }
 
+impl crate::views::panel::PanelPane for AiPanel {
+    fn panel_id(&self) -> &'static str {
+        "ai"
+    }
+
+    fn panel_icon(&self) -> &'static str {
+        "icons/sparkles.svg"
+    }
+
+    fn panel_order(&self) -> u32 {
+        50
+    }
+}
+
 impl Drop for AiPanel {
     /// Agent tunnels ride this terminal's connection; when the panel goes
     /// away they must go too, or their accept loops would outlive the

@@ -735,3 +735,17 @@ impl Render for TunnelsPanel {
         )
     }
 }
+
+impl crate::views::panel::PanelPane for TunnelsPanel {
+    fn panel_id(&self) -> &'static str {
+        "tunnels"
+    }
+
+    fn panel_icon(&self) -> &'static str {
+        "icons/waypoints.svg"
+    }
+
+    fn panel_order(&self) -> u32 {
+        40
+    }
+}

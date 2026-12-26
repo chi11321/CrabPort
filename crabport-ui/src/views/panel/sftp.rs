@@ -1648,3 +1648,17 @@ fn trigger_download_from_button(
     let _ = cwd; // cwd is read from the entity above to stay fresh
     trigger_batch_download(entries, on_download, cx);
 }
+
+impl crate::views::panel::PanelPane for SftpPanel {
+    fn panel_id(&self) -> &'static str {
+        "sftp"
+    }
+
+    fn panel_icon(&self) -> &'static str {
+        "icons/folder.svg"
+    }
+
+    fn panel_order(&self) -> u32 {
+        10
+    }
+}

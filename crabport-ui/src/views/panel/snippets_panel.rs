@@ -332,3 +332,17 @@ impl Render for SnippetsPanel {
         )
     }
 }
+
+impl crate::views::panel::PanelPane for SnippetsPanel {
+    fn panel_id(&self) -> &'static str {
+        "snippets"
+    }
+
+    fn panel_icon(&self) -> &'static str {
+        "icons/braces.svg"
+    }
+
+    fn panel_order(&self) -> u32 {
+        30
+    }
+}

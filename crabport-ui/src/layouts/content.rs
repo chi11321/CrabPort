@@ -10,12 +10,10 @@ use crate::app::AppCtx;
 use crate::app::{CrabportApp, SidebarItem, Tab, TabKind};
 use crate::color::*;
 use crate::components::dialog::{AlertSeverity, AlertState};
-use crate::layouts::panel::{
-    PanelCaps, render_panel, render_panel_divider, render_panel_drag_canvas,
-};
+use crate::layouts::panel::{render_panel, render_panel_divider, render_panel_drag_canvas};
 use crate::layouts::tabbar::render_tab_bar;
 use crate::motion::{EASE_STANDARD, RADIUS_SM, duration_fast};
-use crate::views::panel::PanelKind;
+use crate::views::panel::{MountedPanel, PanelKind};
 use crate::views::panel::ai::AiPanel;
 use crate::views::panel::sftp::SftpDragValue;
 use crate::views::sessions::{ConnectionFormState, ConnectionHost};
@@ -862,58 +860,43 @@ pub fn render_content(
                 )
                 .child({
                     let handle_for_panel = handle.clone();
-                    // Capture the capability flags so the `on_change` closure
-                    // can recompute the visible-pane-kind list and map the
-                    // positional index back to a `PanelKind`. The flags are a
-                    // snapshot from this render — if the active tab changes
-                    // the next render rebuilds the closure with fresh flags.
-                    let c_sftp = cap_sftp;
-                    let c_history = cap_history;
-                    let c_snippets = cap_snippets;
-                    let c_tunnels = cap_tunnels;
-                    let c_ai = cap_ai;
+                    let mut mounted_panels: Vec<MountedPanel> = Vec::with_capacity(5);
+                    if let Some(p) = MountedPanel::mount_when(sftp_panel.clone(), cap_sftp, cx) {
+                        mounted_panels.push(p);
+                    }
+                    if let Some(p) =
+                        MountedPanel::mount_when(history_panel.clone(), cap_history, cx)
+                    {
+                        mounted_panels.push(p);
+                    }
+                    if let Some(p) =
+                        MountedPanel::mount_when(snippets_panel.clone(), cap_snippets, cx)
+                    {
+                        mounted_panels.push(p);
+                    }
+                    if let Some(p) =
+                        MountedPanel::mount_when(tunnels_panel.clone(), cap_tunnels, cx)
+                    {
+                        mounted_panels.push(p);
+                    }
+                    if let Some(ref ai) = ai_panel
+                        && let Some(p) = MountedPanel::mount_when(ai.clone(), cap_ai, cx)
+                    {
+                        mounted_panels.push(p);
+                    }
                     render_panel(
                         panel_show,
-                        panel_active_tab,
-                        PanelCaps {
-                            sftp: c_sftp,
-                            history: c_history,
-                            snippets: c_snippets,
-                            tunnels: c_tunnels,
-                            ai: c_ai,
-                        },
-                        sftp_panel.clone(),
-                        snippets_panel.clone(),
-                        history_panel.clone(),
-                        tunnels_panel.clone(),
-                        ai_panel.clone(),
-                        Some(std::rc::Rc::new(move |idx, _w, cx| {
-                            // Rebuild the visible-kind list in the same fixed
-                            // order as `render_panel` so the index aligns.
-                            let mut kinds: Vec<PanelKind> = Vec::with_capacity(5);
-                            if c_sftp {
-                                kinds.push(PanelKind::Sftp);
-                            }
-                            if c_history {
-                                kinds.push(PanelKind::History);
-                            }
-                            if c_snippets {
-                                kinds.push(PanelKind::Snippets);
-                            }
-                            if c_tunnels {
-                                kinds.push(PanelKind::Tunnels);
-                            }
-                            if c_ai {
-                                kinds.push(PanelKind::Ai);
-                            }
-                            handle_for_panel.update(cx, |app, cx| {
-                                if let Some(k) = kinds.get(idx).copied() {
+                        panel_active_tab.as_panel_id(),
+                        mounted_panels,
+                        Some(std::rc::Rc::new(move |panel_id, _w, cx| {
+                            if let Some(kind) = PanelKind::from_panel_id(panel_id) {
+                                handle_for_panel.update(cx, |app, cx| {
                                     // Store per-tab so each terminal
                                     // connection keeps its own panel choice.
-                                    app.panel_active_tab.insert(active_tab_id, k);
+                                    app.panel_active_tab.insert(active_tab_id, kind);
                                     cx.notify();
-                                }
-                            });
+                                });
+                            }
                         })),
                         panel_width,
                         panel_dragging,

@@ -341,3 +341,17 @@ impl Render for HistoryCommandPanel {
         )
     }
 }
+
+impl crate::views::panel::PanelPane for HistoryCommandPanel {
+    fn panel_id(&self) -> &'static str {
+        "history"
+    }
+
+    fn panel_icon(&self) -> &'static str {
+        "icons/clock.svg"
+    }
+
+    fn panel_order(&self) -> u32 {
+        20
+    }
+}

@@ -7,11 +7,7 @@ use crate::components::tabs::{TabPane, Tabs};
 use crate::motion::{
     EASE_FLUID, SPRING_SMOOTH, content_follow, duration_drawer, duration_instant,
 };
-use crate::views::panel::PanelKind;
-use crate::views::panel::ai::AiPanel;
-use crate::views::panel::history_command_panel::HistoryCommandPanel;
-use crate::views::panel::sftp::SftpPanel;
-use crate::views::panel::snippets_panel::SnippetsPanel;
+use crate::views::panel::MountedPanel;
 
 /// Default panel width for a fresh install / reset.
 pub const PANEL_WIDTH: f32 = 220.0;
@@ -43,33 +39,18 @@ pub struct PanelDrag {
     pub width: f32,
 }
 
-/// Right-hand panel capability set for the active terminal backend. Each
-/// flag maps to a `CrabPortTerminal` capability method; the panel renders
-/// only the panes whose flag is `true`, so a Telnet tab shows History +
-/// Snippets (no SFTP / Tunnels) while an SSH tab shows all four.
-pub struct PanelCaps {
-    pub sftp: bool,
-    pub history: bool,
-    pub snippets: bool,
-    pub tunnels: bool,
-    /// AI assistant pane — endpoint-scoped (driven by `config.ai.enabled`),
-    /// not backend-scoped.
-    pub ai: bool,
-}
-
+/// Render the collapsible right-hand side panel hosting any set of views that
+/// implement [`crate::views::panel::PanelPane`] (wrapped as [`MountedPanel`]).
+///
+/// Panes are sorted stably by [`MountedPanel::order`]. `active_id` selects
+/// which pane is shown (falling back to the first mounted pane if `active_id`
+/// isn't currently mounted), and `on_select` receives the chosen pane's stable
+/// `id` when the user clicks another tab.
 pub fn render_panel(
     show: bool,
-    active_kind: PanelKind,
-    caps: PanelCaps,
-    sftp_panel: Entity<SftpPanel>,
-    snippets_panel: Entity<SnippetsPanel>,
-    history_panel: Entity<HistoryCommandPanel>,
-    tunnels_panel: Entity<crate::views::panel::tunnels_panel::TunnelsPanel>,
-    // The active terminal pane's AI panel. `None` on tabs without a terminal
-    // session (the Home page): panels are per terminal, so there is nothing
-    // to show. Callers pass `caps.ai` already gated on this being `Some`.
-    ai_panel: Option<Entity<AiPanel>>,
-    on_change: Option<std::rc::Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
+    active_id: &str,
+    mut panes: Vec<MountedPanel>,
+    on_select: Option<std::rc::Rc<dyn Fn(&'static str, &mut Window, &mut App) + 'static>>,
     // Current panel width in px (live drag value or persisted config value).
     width: f32,
     // Whether a drag is in progress. When true the width is applied
@@ -77,66 +58,25 @@ pub fn render_panel(
     // the cursor with zero latency.
     dragging: bool,
 ) -> impl IntoElement {
-    // Fixed pane order so the positional index is stable for a given
-    // capability set. SFTP is first (only on SSH), then History, Snippets,
-    // Tunnels (only on SSH), and AI last (any terminal tab while enabled).
-    let any_visible = caps.sftp || caps.history || caps.snippets || caps.tunnels || caps.ai;
-    let visible = show && any_visible;
+    panes.sort_by_key(|p| p.order);
+    let visible = show && !panes.is_empty();
 
-    // Derive the positional index the active `PanelKind` maps to in the
-    // filtered pane list. Falls back to 0 (first visible pane) when the
-    // stored kind isn't available for this backend — e.g. switching from
-    // an SSH tab (Tunnels selected) to a Telnet tab.
-    let mut kinds: Vec<PanelKind> = Vec::with_capacity(5);
-    if caps.sftp {
-        kinds.push(PanelKind::Sftp);
-    }
-    if caps.history {
-        kinds.push(PanelKind::History);
-    }
-    if caps.snippets {
-        kinds.push(PanelKind::Snippets);
-    }
-    if caps.tunnels {
-        kinds.push(PanelKind::Tunnels);
-    }
-    if caps.ai {
-        kinds.push(PanelKind::Ai);
-    }
-    let active_idx = kinds
+    let active_idx = panes
         .iter()
-        .position(|k| *k == active_kind)
+        .position(|p| p.id == active_id)
         .unwrap_or(0)
-        .min(kinds.len().saturating_sub(1));
+        .min(panes.len().saturating_sub(1));
 
-    // The inner content is always rendered so the width transition has
-    // something to reveal/crop. When `visible` is false the outer div
-    // animates to w_0 and `overflow_hidden` clips the content away —
-    // giving a smooth shrink instead of the content vanishing instantly.
-    //
-    // `flex_shrink_0` is essential: this panel sits in a `flex_row` next to
-    // the terminal view (which requests `size_full` = 100% width). Without
-    // it, flex would shrink the panel below its target 220px, but the inner
-    // div is pinned to `w(PANEL_WIDTH)` so the scrollbar would render at
-    // 220px and get clipped by the shrunk outer box — making the scrollbar
-    // invisible.
-    // The Tabs element ID encodes the capability signature so that
-    // switching between backends with different pane counts (SSH = 4 panes
-    // vs Telnet/local = 2 panes) gets a fresh set of gpui-animation
-    // transition IDs. Without this, the track / panel transition state
-    // cached for the old pane count persists and drives the layout to a
-    // wrong position (e.g. track stuck at left(-3) from a 4-pane render
-    // while only 2 panes exist), causing the panel to render clipped /
-    // half-width.
-    // Capability signature: keys both the Tabs element and the content's
-    // follow transition, so switching between backends with different pane
-    // counts starts from a fresh state instead of inheriting the old pane
-    // set's transition / fade pose.
-    let caps_sig = format!(
-        "{}{}{}{}{}",
-        caps.sftp as u8, caps.history as u8, caps.snippets as u8, caps.tunnels as u8, caps.ai as u8
-    );
-    let tabs_id = SharedString::from(format!("panel-tabs-{caps_sig}"));
+    // Signature of the currently mounted pane set: keys both the `Tabs`
+    // element and the content's follow transition so switching between
+    // backends with different pane counts starts from a fresh animation state.
+    let pane_sig = panes
+        .iter()
+        .map(|p| p.id)
+        .collect::<Vec<_>>()
+        .join("-");
+    let pane_ids: Vec<&'static str> = panes.iter().map(|p| p.id).collect();
+    let tabs_id = SharedString::from(format!("panel-tabs-{pane_sig}"));
     let mut tabs = Tabs::new(tabs_id)
         .gap_0()
         .ctrl_style(|s| {
@@ -148,27 +88,15 @@ pub fn render_panel(
                 .py_1()
         })
         .active(active_idx)
-        .when_some(on_change, |tabs, cb| {
-            tabs.on_change(move |idx, w, cx| cb(idx, w, cx))
+        .when_some(on_select, |tabs, cb| {
+            tabs.on_change(move |idx, w, cx| {
+                if let Some(&id) = pane_ids.get(idx) {
+                    cb(id, w, cx);
+                }
+            })
         });
-    // Add panes in the same fixed order as `kinds` above so the positional
-    // index stays consistent.
-    if caps.sftp {
-        tabs = tabs.pane(TabPane::new("", sftp_panel).icon("icons/folder.svg"));
-    }
-    if caps.history {
-        tabs = tabs.pane(TabPane::new("", history_panel).icon("icons/clock.svg"));
-    }
-    if caps.snippets {
-        tabs = tabs.pane(TabPane::new("", snippets_panel).icon("icons/braces.svg"));
-    }
-    if caps.tunnels {
-        tabs = tabs.pane(TabPane::new("", tunnels_panel).icon("icons/waypoints.svg"));
-    }
-    if caps.ai {
-        if let Some(ai_panel) = ai_panel {
-            tabs = tabs.pane(TabPane::new("", ai_panel).icon("icons/sparkles.svg"));
-        }
+    for pane in panes {
+        tabs = tabs.pane(TabPane::new(pane.title, pane.view).icon(pane.icon));
     }
 
     // Always use the same `with_transition` element so the animation
@@ -217,7 +145,7 @@ pub fn render_panel(
                 // the reveal feels weightless and coordinated instead of
                 // popping in behind a moving clip edge.
                 .child(content_follow(
-                    ElementId::Name(format!("panel-content-{caps_sig}").into()),
+                    ElementId::Name(format!("panel-content-{pane_sig}").into()),
                     visible,
                     px(10.0),
                     div().h_full().w_full(),
