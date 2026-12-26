@@ -7,10 +7,11 @@
 //! rows straight from the Store's `connection_history` table. The view's
 //! own state is just the hovered row (driving the hover transition).
 //!
-//! The list is virtualized via [`uniform_list`] — only the visible rows
-//! are built each frame. That requires every row to have the same height,
-//! so the failure message renders inline on the second line (next to the
-//! target) instead of adding a third line.
+//! The list is virtualized via [`v_virtual_list`] — only the visible rows
+//! are built each frame, paired with [`ScrollbarOverlay`] for a consistent
+//! overlay scrollbar and smooth mouse-wheel scrolling. Each row has a fixed
+//! height, so the failure message renders inline on the second line (next to
+//! the target) instead of adding a third line.
 //!
 //! ```text
 //! ┌───────────────────────────────────────────────┐
@@ -28,6 +29,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
 use crabport_core::credential::HostKind;
@@ -37,14 +39,14 @@ use crate::app_state::AppState;
 use crate::color::*;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
 use crate::components::dialog::{AlertController, AlertSeverity, AlertState};
+use crate::components::scroll::ScrollbarOverlay;
 use crate::motion::{EASE_STANDARD, RADIUS_MD, duration_fast};
 use crate::views::collection::{
     HeaderButtonKind, header_action_button, render_page_header, render_page_separator,
 };
 
 /// Fixed height of one list row (incl. the 4 px gap below it). Required
-/// by [`uniform_list`], which measures one row and assumes the rest are
-/// identical.
+/// by [`v_virtual_list`] to compute virtualized row offsets.
 const ROW_HEIGHT: f32 = 60.0;
 
 /// Absolute local time for a unix-seconds timestamp. Uses `chrono` so the
@@ -92,6 +94,8 @@ pub struct HistoryView {
     context_menu: Option<Entity<ContextMenuController>>,
     /// Global alert dialog host (clear-all confirmation).
     alert_controller: Option<Entity<AlertController>>,
+    /// Scroll handle shared by the virtual list and overlay scrollbar.
+    scroll_handle: VirtualListScrollHandle,
 }
 
 impl HistoryView {
@@ -101,6 +105,7 @@ impl HistoryView {
             context_menu_event_id: None,
             context_menu: None,
             alert_controller: None,
+            scroll_handle: VirtualListScrollHandle::new(),
         }
     }
 
@@ -200,6 +205,14 @@ impl Render for HistoryView {
 
         let entity = cx.entity().downgrade();
         let context_menu = self.context_menu.clone();
+        let scroll_handle = self.scroll_handle.clone();
+        let item_sizes = Rc::new(vec![
+            Size {
+                width: px(0.0),
+                height: px(ROW_HEIGHT),
+            };
+            count
+        ]);
 
         div()
             .size_full()
@@ -213,8 +226,8 @@ impl Render for HistoryView {
             ))
             // --- Separator ---
             .child(render_page_separator())
-            // --- Event list (virtualized) or empty state ---
-            .child(div().flex_1().min_h_0().px_6().py_4().when_else(
+            // --- Event list (virtualized + unified scrollbar & smooth scroll) or empty state ---
+            .child(div().relative().flex_1().min_h_0().px_6().py_4().when_else(
                 count == 0,
                 |el| {
                     el.flex().items_center().justify_center().child(
@@ -226,12 +239,13 @@ impl Render for HistoryView {
                 },
                 |el| {
                     // Only the visible rows are constructed each frame; the
-                    // scroll offset persists across renders via the element id.
+                    // scroll offset persists across renders via `scroll_handle`.
                     el.child(
-                        uniform_list(
+                        v_virtual_list(
+                            cx.entity(),
                             "connection-history-list",
-                            count,
-                            move |range, _window, _cx| {
+                            item_sizes,
+                            move |_this, range, _window, _cx| {
                                 range
                                     .map(|i| {
                                         history_row(
@@ -246,8 +260,12 @@ impl Render for HistoryView {
                                     .collect()
                             },
                         )
-                        .size_full(),
+                        .track_scroll(&scroll_handle),
                     )
+                    .child(ScrollbarOverlay::vertical(
+                        "connection-history-scrollbar",
+                        scroll_handle.clone(),
+                    ))
                 },
             ))
     }
@@ -277,7 +295,7 @@ fn history_row(
 
     // Outer wrapper owns the fixed row height + inter-row gap so the inner
     // card can simply fill it.
-    div().h(px(ROW_HEIGHT)).pb_1().child(
+    div().h(px(ROW_HEIGHT)).w_full().pb_1().child(
         div()
             .id(row_id.clone())
             .size_full()
