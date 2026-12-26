@@ -338,20 +338,20 @@ fn tunnel_row(
     let tunnel_favorite = tunnel.favorite;
     let is_highlighted = is_hovered || force_highlight;
 
-    // Kind badge label + accent color + secondary address line.
-    let (kind_letter, kind_label, kind_color) = match tunnel.kind {
+    // Kind Lucide icon + label + accent color + secondary address line.
+    let (kind_icon, kind_label, kind_color) = match tunnel.kind {
         TunnelKind::Local => (
-            "L",
+            "icons/arrow-up-right.svg",
             t!("tunnels.kind_local").to_string(),
             kind_local_color(),
         ),
         TunnelKind::Remote => (
-            "R",
+            "icons/arrow-down-left.svg",
             t!("tunnels.kind_remote").to_string(),
             kind_remote_color(),
         ),
         TunnelKind::Dynamic => (
-            "D",
+            "icons/shuffle.svg",
             t!("tunnels.kind_dynamic").to_string(),
             kind_dynamic_color(),
         ),
@@ -362,11 +362,10 @@ fn tunnel_row(
         format!("{}:{}", tunnel.bind_addr, tunnel.bind_port)
     };
     let address_line = match tunnel.kind {
-        TunnelKind::Local | TunnelKind::Remote => format!(
-            "{}  {} → {}:{}",
-            kind_letter, bind_display, tunnel.target_host, tunnel.target_port
-        ),
-        TunnelKind::Dynamic => format!("{}  {} (SOCKS5)", kind_letter, bind_display),
+        TunnelKind::Local | TunnelKind::Remote => {
+            format!("{} → {}:{}", bind_display, tunnel.target_host, tunnel.target_port)
+        }
+        TunnelKind::Dynamic => format!("{} (SOCKS5)", bind_display),
     };
 
     // Status pill content.
@@ -427,10 +426,12 @@ fn tunnel_row(
                 .bg(rgba((kind_color << 8) | 0x16))
                 .border_1()
                 .border_color(rgba((kind_color << 8) | 0x30))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(kind_color))
-                .child(kind_letter.to_string()),
+                .child(
+                    svg()
+                        .path(kind_icon)
+                        .size(px(14.0))
+                        .text_color(rgb(kind_color)),
+                ),
         )
         .child(
             div()

@@ -288,16 +288,16 @@ impl Render for TunnelsPanel {
                         let is_borrowed = t.borrowed_tab_id.is_some();
                         let row_id = ElementId::Name(format!("tunnel-panel-{i}").into());
 
-                        // Kind badge accent + letter.
-                        let (kind_letter, kind_color) = match t.kind {
+                        // Kind badge Lucide icon + accent color.
+                        let (kind_icon, kind_color) = match t.kind {
                             crabport_core::credential::TunnelKind::Local => {
-                                ("L", kind_local_color())
+                                ("icons/arrow-up-right.svg", kind_local_color())
                             }
                             crabport_core::credential::TunnelKind::Remote => {
-                                ("R", kind_remote_color())
+                                ("icons/arrow-down-left.svg", kind_remote_color())
                             }
                             crabport_core::credential::TunnelKind::Dynamic => {
-                                ("D", kind_dynamic_color())
+                                ("icons/shuffle.svg", kind_dynamic_color())
                             }
                         };
 
@@ -662,10 +662,12 @@ impl Render for TunnelsPanel {
                                                     .bg(rgba((kind_color << 8) | 0x16))
                                                     .border_1()
                                                     .border_color(rgba((kind_color << 8) | 0x34))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(kind_color))
-                                                    .child(kind_letter.to_string()),
+                                                    .child(
+                                                        svg()
+                                                            .path(kind_icon)
+                                                            .size(px(12.0))
+                                                            .text_color(rgb(kind_color)),
+                                                    ),
                                             )
                                             .child(
                                                 div()

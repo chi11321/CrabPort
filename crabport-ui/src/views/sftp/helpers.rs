@@ -66,9 +66,10 @@ pub(super) fn render_panel_ellipsis_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(26.0))
+        .size(px(24.0))
         .flex_shrink_0()
         .rounded(px(4.0))
+        .cursor_pointer()
         .bg(rest_bg)
         .with_transition(btn_id)
         .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
@@ -428,8 +429,7 @@ pub(super) fn trigger_remote_download_from_button(
         return;
     }
     let _ = entity.update(cx, |view, cx| {
-        view.panel_mut(side).selected.clear();
-        cx.notify();
+        view.release_panel_focus(side, None, cx);
     });
     let _ = cwd;
     trigger_batch_download(entries, on_download, cx);

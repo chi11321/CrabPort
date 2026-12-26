@@ -20,8 +20,9 @@ use crate::motion::{EASE_OUT, EASE_STANDARD, RADIUS_SM, duration_fast};
 use crate::views::panel::scaffold;
 use crate::views::sftp::drag::render_drag_chip;
 use crate::views::sftp::pane::{
-    build_entry_rows, cmp_remote_listing, join_remote_path, remote_target_path,
-    render_drag_exit_canvas, render_scrollbar_overlay, render_selection_bar,
+    SFTP_ROW_HEIGHT, apply_selection_click, build_entry_rows, cmp_remote_listing, join_remote_path,
+    remote_target_path, render_drag_exit_canvas, render_scrollbar_overlay, render_selection_bar,
+    render_sftp_mkdir_row, render_sftp_status_footer,
 };
 use crate::views::sftp::upload_picker_options;
 
@@ -81,6 +82,9 @@ pub struct SftpPanel {
     /// changes (e.g. directory navigation) so stale name→path mappings
     /// can't survive a context switch.
     selected: FxHashSet<String>,
+    /// Anchor entry name for Shift+click range selection against the rendered
+    /// listing order.
+    selection_anchor: Option<String>,
     /// Download callback — invoked with `(remote_path, local_path)` for
     /// each entry the user chose to download. Mirrors `on_navigate`'s
     /// signature shape; injected from `content.rs` so this view stays
@@ -137,6 +141,7 @@ impl SftpPanel {
             context_menu_entry: None,
             hovered_entry: None,
             selected: FxHashSet::default(),
+            selection_anchor: None,
             on_download: None,
             on_upload: None,
             on_delete: None,
@@ -186,10 +191,11 @@ impl SftpPanel {
                     .default_value(initial)
                     .placeholder("/path/to/dir")
             });
-            // Listen for Enter key to submit navigation.
-            cx.subscribe(
+            // Listen for Enter key to submit navigation and release focus.
+            cx.subscribe_in(
                 &entity,
-                |this, input, event: &gpui_component::input::InputEvent, cx| {
+                window,
+                |this, input, event: &gpui_component::input::InputEvent, window, cx| {
                     if let gpui_component::input::InputEvent::PressEnter { .. } = event {
                         let path = input.read(cx).value().to_string();
                         if !path.is_empty() {
@@ -198,6 +204,7 @@ impl SftpPanel {
                                 cx.defer(move |cx| cb(path, cx));
                             }
                         }
+                        this.release_focus(Some(window), cx);
                     }
                 },
             )
@@ -302,8 +309,22 @@ impl SftpPanel {
         self.tooltip = Some(tooltip);
         if tab_changed || entries_changed {
             self.selected.clear();
+            self.selection_anchor = None;
             self.renaming_entry = None;
         }
+    }
+
+    /// Clear selection, anchor, and context-menu highlight, and release
+    /// keyboard focus when a `Window` is available. Called after executing
+    /// any operation on an item so focus/selection never lingers.
+    fn release_focus(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.selected.clear();
+        self.selection_anchor = None;
+        self.context_menu_entry = None;
+        if let Some(window) = window {
+            window.blur(cx);
+        }
+        cx.notify();
     }
 
     /// Begin renaming `entry_name`: stash the name, (re)seed the inline
@@ -319,11 +340,12 @@ impl SftpPanel {
                 state
             });
             // Submit on Enter, cancel on Escape.
-            cx.subscribe(
+            cx.subscribe_in(
                 &entity,
-                |this, _input, event: &gpui_component::input::InputEvent, cx| {
+                window,
+                |this, _input, event: &gpui_component::input::InputEvent, window, cx| {
                     if let gpui_component::input::InputEvent::PressEnter { .. } = event {
-                        this.commit_rename(cx);
+                        this.commit_rename(Some(window), cx);
                     }
                 },
             )
@@ -351,7 +373,7 @@ impl SftpPanel {
     /// Commit the rename: read the new name from `rename_input`, join it
     /// onto the current cwd to form the new remote path, invoke `on_rename`,
     /// and close the overlay.
-    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+    fn commit_rename(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let new_name = self.rename_input.as_ref().and_then(|input| {
             let v = input.read(cx).value().to_string();
             if v.is_empty() { None } else { Some(v) }
@@ -363,10 +385,9 @@ impl SftpPanel {
             return;
         };
         // If the name hasn't changed, don't send a rename request — just
-        // close the inline editor.
+        // close the inline editor and release focus.
         if new_name == entry_name {
-            self.selected.clear();
-            cx.notify();
+            self.release_focus(window, cx);
             return;
         }
         let cwd_str = self
@@ -382,15 +403,13 @@ impl SftpPanel {
             let new = new_path.clone();
             cx.defer(move |cx| cb(old, new, cx));
         }
-        // Clear the selection so the renamed row's highlight doesn't linger.
-        self.selected.clear();
-        cx.notify();
+        self.release_focus(window, cx);
     }
 
     /// Abort the rename overlay without invoking the callback.
     fn cancel_rename(&mut self, cx: &mut Context<Self>) {
         self.renaming_entry = None;
-        cx.notify();
+        self.release_focus(None, cx);
     }
 
     // --- "New folder" inline input flow ---
@@ -406,11 +425,12 @@ impl SftpPanel {
                 state.focus(window, cx);
                 state
             });
-            cx.subscribe(
+            cx.subscribe_in(
                 &entity,
-                |this, _input, event: &gpui_component::input::InputEvent, cx| {
+                window,
+                |this, _input, event: &gpui_component::input::InputEvent, window, cx| {
                     if let gpui_component::input::InputEvent::PressEnter { .. } = event {
-                        this.commit_make_folder(cx);
+                        this.commit_make_folder(Some(window), cx);
                     }
                 },
             )
@@ -435,13 +455,16 @@ impl SftpPanel {
 
     /// Commit the mkdir: read the new name from `mkdir_input`, invoke
     /// `on_mkdir` with the joined remote path, and close the inline input.
-    fn commit_make_folder(&mut self, cx: &mut Context<Self>) {
+    fn commit_make_folder(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let name = self.mkdir_input.as_ref().and_then(|input| {
             let v = input.read(cx).value().to_string();
             if v.trim().is_empty() { None } else { Some(v) }
         });
         let Some(name) = name else {
             self.cancel_make_folder(cx);
+            if let Some(window) = window {
+                window.blur(cx);
+            }
             return;
         };
         self.mkdir_pending = None;
@@ -460,13 +483,13 @@ impl SftpPanel {
             let path = remote_path.clone();
             cx.defer(move |cx| cb(path, cx));
         }
-        cx.notify();
+        self.release_focus(window, cx);
     }
 
     /// Abort the mkdir flow without creating anything.
     fn cancel_make_folder(&mut self, cx: &mut Context<Self>) {
         self.mkdir_pending = None;
-        cx.notify();
+        self.release_focus(None, cx);
     }
 }
 
@@ -474,17 +497,9 @@ impl Render for SftpPanel {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         // Sort entries alphabetically (`.`/`..` first), prepend the `..`
         // parent row, and precompute uniform 28px row sizes for the virtual list.
-        let (all_entries, _) =
+        let (all_entries, item_sizes) =
             build_entry_rows(self.entries.iter().cloned().collect(), cmp_remote_listing);
-        const SFTP_ROW_H: f32 = 28.0;
-        let item_sizes = Rc::new(
-            (0..all_entries.len())
-                .map(|_| Size {
-                    width: px(0.0),
-                    height: px(SFTP_ROW_H),
-                })
-                .collect::<Vec<_>>(),
-        );
+        const SFTP_ROW_H: f32 = SFTP_ROW_HEIGHT;
         let entry_count = self
             .entries
             .iter()
@@ -634,7 +649,7 @@ impl Render for SftpPanel {
             // user has triggered "new folder" from the ellipsis menu.
             .when(self.mkdir_pending.is_some(), |el| {
                 el.when_some(self.mkdir_input.clone(), |el, input| {
-                    el.child(render_mkdir_input("sftp-panel-mkdir".into(), input))
+                    el.child(render_sftp_mkdir_row("sftp-panel-mkdir".into(), input))
                 })
             })
             .child(
@@ -804,13 +819,17 @@ impl Render for SftpPanel {
                                                 let on_edit = on_edit.clone();
                                                 let target = target_path.clone();
                                                 let entity = entity.clone();
-                                                move |event, _w, cx| {
+                                                let rendered_entries = all_entries.clone();
+                                                move |event, w, cx| {
                                                     // Double-click on a directory still
                                                     // navigates regardless of modifiers.
                                                     if is_dir && event.click_count == 2 {
                                                         if let Some(ref cb) = on_navigate {
                                                             cb(target.clone(), cx);
                                                         }
+                                                        let _ = entity.update(cx, |view, cx| {
+                                                            view.release_focus(Some(w), cx);
+                                                        });
                                                         return;
                                                     }
                                                     // Double-click on a file opens it in
@@ -819,25 +838,23 @@ impl Render for SftpPanel {
                                                         if let Some(ref cb) = on_edit {
                                                             cb(target.clone(), cx);
                                                         }
+                                                        let _ = entity.update(cx, |view, cx| {
+                                                            view.release_focus(Some(w), cx);
+                                                        });
                                                         return;
                                                     }
                                                     if name == ".." || name == "." {
                                                         return;
                                                     }
                                                     let _ = entity.update(cx, |view, cx| {
-                                                        // `secondary` is cmd on macOS, ctrl
-                                                        // elsewhere — the conventional
-                                                        // "add to selection" modifier.
-                                                        if event.modifiers.secondary(cx) {
-                                                            if view.selected.contains(name.as_str()) {
-                                                                view.selected.remove(name.as_str());
-                                                            } else {
-                                                                view.selected.insert(name.clone());
-                                                            }
-                                                        } else {
-                                                            view.selected.clear();
-                                                            view.selected.insert(name.clone());
-                                                        }
+                                                        apply_selection_click(
+                                                            &mut view.selected,
+                                                            &mut view.selection_anchor,
+                                                            &rendered_entries,
+                                                            &name,
+                                                            event.modifiers.shift,
+                                                            event.modifiers.secondary(cx),
+                                                        );
                                                         cx.notify();
                                                     });
                                                 }
@@ -869,6 +886,9 @@ impl Render for SftpPanel {
                                                                 view.selected.clear();
                                                                 if name != ".." && name != "." {
                                                                     view.selected.insert(name.clone());
+                                                                    view.selection_anchor = Some(name.clone());
+                                                                } else {
+                                                                    view.selection_anchor = None;
                                                                 }
                                                             }
                                                             // Mark this entry as the menu-
@@ -914,44 +934,41 @@ impl Render for SftpPanel {
                                                     if menu_entries.len() == 1 && menu_entries[0].1 {
                                                         let target = menu_entries[0].2.clone();
                                                         let on_navigate = on_navigate.clone();
+                                                        let entity_for_clear = entity.clone();
                                                         items.push(ContextMenuItem::new(
                                                             t!("sftp.enter").to_string(),
-                                                            move |_w, cx| {
+                                                            move |w, cx| {
                                                                 if let Some(ref cb) = on_navigate {
                                                                     cb(target.clone(), cx);
                                                                 }
+                                                                let _ = entity_for_clear.update(cx, |view, cx| {
+                                                                    view.release_focus(Some(w), cx);
+                                                                });
                                                             },
                                                         ));
                                                     }
 
                                                     // "Open in Editor" — only for a single selected
                                                     // file (directories aren't editable this way).
-                                                    // Placed after "Enter" and before "Download" so
-                                                    // the order reads: Enter (dirs) → Open in Editor
-                                                    // (files) → Download → Rename → Delete.
                                                     if menu_entries.len() == 1 && !menu_entries[0].1 && on_edit.is_some() {
                                                         let remote_path = menu_entries[0].2.clone();
                                                         let on_edit = on_edit.clone();
                                                         let entity_for_clear = entity.clone();
                                                         items.push(ContextMenuItem::new(
                                                             t!("sftp.edit").to_string(),
-                                                            move |_w, cx| {
+                                                            move |w, cx| {
                                                                 if let Some(ref cb) = on_edit {
                                                                     cb(remote_path.clone(), cx);
                                                                 }
                                                                 let _ = entity_for_clear.update(cx, |view, cx| {
-                                                                    view.selected.clear();
-                                                                    cx.notify();
+                                                                    view.release_focus(Some(w), cx);
                                                                 });
                                                             },
                                                         ));
                                                     }
 
                                                     // "Download" — available whenever there's at
-                                                    // least one selectable entry. The backend's
-                                                    // `sftp_download` dispatches between file
-                                                    // and directory downloads internally (via
-                                                    // `stat`), so we don't branch on `is_dir`.
+                                                    // least one selectable entry.
                                                     if !menu_entries.is_empty() {
                                                         let count = menu_entries.len();
                                                         let label = if count == 1 {
@@ -962,18 +979,12 @@ impl Render for SftpPanel {
                                                         let to_download = menu_entries.clone();
                                                         let on_download = on_download.clone();
                                                         let entity_for_clear = entity.clone();
-                                                        items.push(ContextMenuItem::new(label, move |_w, cx| {
+                                                        items.push(ContextMenuItem::new(label, move |w, cx| {
                                                             if to_download.is_empty() {
                                                                 return;
                                                             }
-                                                            // Clear the multi-selection once the
-                                                            // download is dispatched — the user
-                                                            // has committed to the batch and
-                                                            // lingering highlights would just
-                                                            // obscure the next interaction.
                                                             let _ = entity_for_clear.update(cx, |view, cx| {
-                                                                view.selected.clear();
-                                                                cx.notify();
+                                                                view.release_focus(Some(w), cx);
                                                             });
                                                             trigger_batch_download(
                                                                 to_download.clone(),
@@ -984,10 +995,7 @@ impl Render for SftpPanel {
                                                     }
 
                                                     // "Rename" — only for a single selected entry
-                                                    // (file or dir) that isn't `..`. Sets
-                                                    // `renaming_entry` so the row's label is
-                                                    // replaced by an inline `StyledInput`
-                                                    // on the next render.
+                                                    // (file or dir) that isn't `..`.
                                                     if menu_entries.len() == 1 && name != ".." && on_rename.is_some() {
                                                         let entry_name = menu_entries[0].0.clone();
                                                         let entity_for_rename = entity.clone();
@@ -1007,32 +1015,41 @@ impl Render for SftpPanel {
                                                     if items.is_empty() {
                                                         let target = target_path.clone();
                                                         let on_navigate = on_navigate.clone();
+                                                        let entity_for_clear = entity.clone();
                                                         items.push(ContextMenuItem::new(
                                                             t!("sftp.enter").to_string(),
-                                                            move |_w, cx| {
+                                                            move |w, cx| {
                                                                 if let Some(ref cb) = on_navigate {
                                                                     cb(target.clone(), cx);
                                                                 }
+                                                                let _ = entity_for_clear.update(cx, |view, cx| {
+                                                                    view.release_focus(Some(w), cx);
+                                                                });
                                                             },
                                                         ));
                                                     }
                                                     // Add a "Delete" item for everything
-                                                    // except the ".." parent-navigation entry.
-                                                    if name != ".." {
+                                                    // except the ".." parent-navigation entry
+                                                    // (supports deleting multi-selections).
+                                                    if !menu_entries.is_empty() && name != ".." {
+                                                        let to_delete = menu_entries.clone();
                                                         items.push(
                                                             ContextMenuItem::new(t!("sftp.delete").to_string(), {
                                                                 let alert_controller = alert_controller.clone();
-                                                                let name = name.clone();
-                                                                let target_path = target_path.clone();
                                                                 let on_delete = on_delete.clone();
                                                                 let entity_for_clear = entity.clone();
                                                                 move |_w, cx| {
                                                                     let Some(ref ac) = alert_controller else {
                                                                         return;
                                                                     };
-                                                                    let target_path = target_path.clone();
+                                                                    let to_delete = to_delete.clone();
                                                                     let on_delete = on_delete.clone();
                                                                     let entity_for_clear = entity_for_clear.clone();
+                                                                    let prompt_target = if to_delete.len() == 1 {
+                                                                        to_delete[0].0.clone()
+                                                                    } else {
+                                                                        format!("{} ({})", to_delete[0].0, to_delete.len())
+                                                                    };
                                                                     ac.update(cx, |c, cx| {
                                                                         c.show(
                                                                             AlertState {
@@ -1043,7 +1060,7 @@ impl Render for SftpPanel {
                                                                                 description: Some(
                                                                                     t!(
                                                                                         "sftp.delete_prompt",
-                                                                                        name = name.as_str()
+                                                                                        name = prompt_target.as_str()
                                                                                     )
                                                                                     .to_string()
                                                                                     .into(),
@@ -1059,29 +1076,22 @@ impl Render for SftpPanel {
                                                                                 .to_string()
                                                                                 .into(),
                                                                                 on_confirm: Some(Rc::new(
-                                                                                    move |_w, cx| {
-                                                                                        // Dispatch the actual delete. The
-                                                                                        // backend stats the path to decide
-                                                                                        // between remove_file / remove_dir.
+                                                                                    move |w, cx| {
                                                                                         if let Some(ref cb) =
                                                                                             on_delete
                                                                                         {
-                                                                                            cb(
-                                                                                                target_path.clone(),
-                                                                                                cx,
-                                                                                            );
+                                                                                            for (_, _, remote_path) in &to_delete {
+                                                                                                cb(
+                                                                                                    remote_path.clone(),
+                                                                                                    cx,
+                                                                                                );
+                                                                                            }
                                                                                         }
-                                                                                        // Clear the selection so the
-                                                                                        // deleted row's highlight doesn't
-                                                                                        // linger — the listing will refresh
-                                                                                        // when the backend re-reads the dir.
                                                                                         let _ = entity_for_clear
                                                                                             .update(
                                                                                                 cx,
                                                                                                 |view, cx| {
-                                                                                                    view.selected
-                                                                                                        .clear();
-                                                                                                    cx.notify();
+                                                                                                    view.release_focus(Some(w), cx);
                                                                                                 },
                                                                                             );
                                                                                     },
@@ -1251,30 +1261,7 @@ impl Render for SftpPanel {
                     })
             )
             // Compact Ghostty-style status footer showing entry & selection count.
-            .child(
-                div()
-                    .h(px(24.0))
-                    .flex_shrink_0()
-                    .px_2p5()
-                    .border_t_1()
-                    .border_color(rgb(border()))
-                    .bg(rgb(bg_tab_bar()))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .font_family(mono_font())
-                    .text_xs()
-                    .text_color(rgb(text_muted()))
-                    .child(format!("{entry_count} items"))
-                    .when(selected_count > 0, |el| {
-                        el.child(
-                            div()
-                                .text_color(rgb(term_blue()))
-                                .child(format!("{selected_count} selected")),
-                        )
-                    }),
-            )
+            .child(render_sftp_status_footer(entry_count, selected_count))
     }
 }
 
@@ -1406,39 +1393,6 @@ fn trigger_batch_download(
 // Ellipsis (overflow) menu button — upload / download / refresh / mkdir
 // ---------------------------------------------------------------------------
 
-/// Render the inline "new folder" input row shown above the file list when
-/// the user has triggered "new folder" from the ellipsis menu. The input
-/// is pre-seeded with "New Folder" by `start_make_folder`; Enter commits,
-/// blur cancels (wired via `cx.on_blur` in `start_make_folder`).
-fn render_mkdir_input(id: SharedString, input: Entity<InputState>) -> impl IntoElement {
-    div()
-        .id(SharedString::from(format!("{id}-row")))
-        .w_full()
-        .h(px(26.0))
-        .flex_shrink_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .px_2()
-        .bg(rgba((surface_hover() << 8) | 0x55))
-        .border_b_1()
-        .border_color(rgb(border()))
-        .child(
-            svg()
-                .path("icons/folder.svg")
-                .size(px(14.0))
-                .flex_shrink_0()
-                .text_color(rgb(text_muted())),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(StyledInput::new(id, input).xsmall()),
-        )
-}
-
 /// Render the ellipsis button shown at the right of the path bar.
 ///
 /// Clicking it opens a [`ContextMenuController`] anchored to the click
@@ -1474,9 +1428,10 @@ fn render_panel_ellipsis_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(26.0))
+        .size(px(24.0))
         .flex_shrink_0()
         .rounded(px(4.0))
+        .cursor_pointer()
         .bg(rest_bg)
         .with_transition(btn_id)
         .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
@@ -1639,8 +1594,7 @@ fn trigger_upload(
         // Clear the multi-selection so the upload doesn't look like it's
         // acting on the highlighted rows.
         let _ = entity.update(cx, |view, cx| {
-            view.selected.clear();
-            cx.notify();
+            view.release_focus(None, cx);
         });
 
         let _ = cx.update(|cx| {
@@ -1689,8 +1643,7 @@ fn trigger_download_from_button(
         return;
     }
     let _ = entity.update(cx, |view, cx| {
-        view.selected.clear();
-        cx.notify();
+        view.release_focus(None, cx);
     });
     let _ = cwd; // cwd is read from the entity above to stay fresh
     trigger_batch_download(entries, on_download, cx);

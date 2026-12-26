@@ -83,6 +83,9 @@ pub(super) struct PanelState {
     pub show_hidden: bool,
     pub hovered: Option<String>,
     pub selected: FxHashSet<String>,
+    /// Anchor entry name for Shift+click range selection against the rendered
+    /// listing order.
+    pub selection_anchor: Option<String>,
     pub context_menu_entry: Option<String>,
     pub drag_over: bool,
     pub scroll: VirtualListScrollHandle,
@@ -121,6 +124,7 @@ impl PanelState {
             show_hidden: false,
             hovered: None,
             selected: FxHashSet::default(),
+            selection_anchor: None,
             context_menu_entry: None,
             drag_over: false,
             scroll: VirtualListScrollHandle::new(),
@@ -142,6 +146,7 @@ impl PanelState {
     /// Clear selection + rename state.
     fn clear_interaction(&mut self) {
         self.selected.clear();
+        self.selection_anchor = None;
         self.renaming = None;
         self.context_menu_entry = None;
         self.hovered = None;
@@ -187,16 +192,10 @@ impl SftpTabView {
         }
     }
 
-    /// Read the local filesystem entries for a given path.
-    /// Returns `FileEntry` tuples, sorted directories-first then
-    /// alphabetically. Does NOT prepend `..` — that's added at render
-    /// time so the entries vec stays a pure mirror of the directory.
-    pub(super) fn read_local_dir(path: &Path) -> Vec<crabport_sftp::FileEntry> {
-        Self::read_local_dir_filtered(path, false)
-    }
-
-    /// Read a local directory, optionally including hidden (dot-prefixed)
-    /// entries. Sorting is the same as [`Self::read_local_dir`].
+    /// Read a local directory, returning `FileEntry` values sorted
+    /// directories-first then alphabetically. Does NOT prepend `..` — that's
+    /// added at render time so the entries vec stays a pure mirror of the
+    /// directory.
     pub(super) fn read_local_dir_filtered(
         path: &Path,
         _show_hidden: bool,
@@ -253,6 +252,7 @@ impl SftpTabView {
             panel.local_entries =
                 Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
             panel.selected.clear();
+            panel.selection_anchor = None;
             panel.renaming = None;
             // NOTE: do NOT touch `last_synced_path` here. Leaving it at the
             // previous cwd lets `sync_path_input` (called next render from
@@ -433,9 +433,10 @@ impl SftpTabView {
                 .default_value(initial_local)
                 .placeholder("/path/to/dir")
         });
-        cx.subscribe(
+        cx.subscribe_in(
             &entity,
-            move |this, input, event: &gpui_component::input::InputEvent, cx| {
+            window,
+            move |this, input, event: &gpui_component::input::InputEvent, window, cx| {
                 if let gpui_component::input::InputEvent::PressEnter { .. } = event {
                     let path = input.read(cx).value().to_string();
                     if !path.is_empty() {
@@ -447,6 +448,7 @@ impl SftpTabView {
                             this.local_navigate(side, PathBuf::from(path), cx);
                         }
                     }
+                    this.release_panel_focus(side, Some(window), cx);
                 }
             },
         )
@@ -508,6 +510,7 @@ impl SftpTabView {
 
         if remote_entries_changed {
             panel.selected.clear();
+            panel.selection_anchor = None;
             panel.renaming = None;
         }
     }
@@ -575,14 +578,15 @@ impl SftpTabView {
                 state.focus(window, cx);
                 state
             });
-            cx.subscribe(
+            cx.subscribe_in(
                 &entity,
-                move |this, _input, event: &gpui_component::input::InputEvent, cx| {
+                window,
+                move |this, _input, event: &gpui_component::input::InputEvent, window, cx| {
                     if let gpui_component::input::InputEvent::PressEnter { .. } = event {
                         if remote {
-                            this.commit_remote_rename(side, cx);
+                            this.commit_remote_rename(side, Some(window), cx);
                         } else {
-                            this.commit_local_rename(side, cx);
+                            this.commit_local_rename(side, Some(window), cx);
                         }
                     }
                 },
@@ -607,6 +611,25 @@ impl SftpTabView {
         cx.notify();
     }
 
+    /// Clear selection, anchor, and context-menu highlight on `side`, and
+    /// release keyboard focus when a `Window` is available. Called after
+    /// completing any item operation so focus/selection doesn't linger.
+    pub(super) fn release_panel_focus(
+        &mut self,
+        side: PanelSide,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = self.panel_mut(side);
+        panel.selected.clear();
+        panel.selection_anchor = None;
+        panel.context_menu_entry = None;
+        if let Some(window) = window {
+            window.blur(cx);
+        }
+        cx.notify();
+    }
+
     /// Read the pending rename input's value, or `None` if it's empty
     /// or the input doesn't exist.
     fn rename_input_value(&self, side: PanelSide, cx: &App) -> Option<String> {
@@ -616,7 +639,12 @@ impl SftpTabView {
         })
     }
 
-    pub(super) fn commit_remote_rename(&mut self, side: PanelSide, cx: &mut Context<Self>) {
+    pub(super) fn commit_remote_rename(
+        &mut self,
+        side: PanelSide,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(new_name) = self.rename_input_value(side, cx) else {
             return;
         };
@@ -633,8 +661,7 @@ impl SftpTabView {
         let new_path = join_remote_path(&cwd_str, &new_name);
         let cb = panel.on_rename.clone();
         if new_name == entry_name {
-            panel.selected.clear();
-            cx.notify();
+            self.release_panel_focus(side, window, cx);
             return;
         }
         if let Some(ref cb) = cb {
@@ -643,12 +670,15 @@ impl SftpTabView {
             let new = new_path.clone();
             cx.defer(move |cx| cb(old, new, cx));
         }
-        let panel = self.panel_mut(side);
-        panel.selected.clear();
-        cx.notify();
+        self.release_panel_focus(side, window, cx);
     }
 
-    pub(super) fn commit_local_rename(&mut self, side: PanelSide, cx: &mut Context<Self>) {
+    pub(super) fn commit_local_rename(
+        &mut self,
+        side: PanelSide,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(new_name) = self.rename_input_value(side, cx) else {
             return;
         };
@@ -657,8 +687,7 @@ impl SftpTabView {
             return;
         };
         if new_name == entry_name {
-            panel.selected.clear();
-            cx.notify();
+            self.release_panel_focus(side, window, cx);
             return;
         }
         let old_path = panel.local_cwd.join(&entry_name);
@@ -667,16 +696,15 @@ impl SftpTabView {
             tracing::warn!("local rename failed: {e}");
         }
         let panel = self.panel_mut(side);
-        panel.local_entries = Self::read_local_dir(&panel.local_cwd);
-        panel.selected.clear();
-        cx.notify();
+        panel.local_entries = Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
+        self.release_panel_focus(side, window, cx);
     }
 
     /// Abort an in-progress rename (local or remote) without invoking
     /// any callback.
     pub(super) fn cancel_rename(&mut self, side: PanelSide, cx: &mut Context<Self>) {
         self.panel_mut(side).renaming = None;
-        cx.notify();
+        self.release_panel_focus(side, None, cx);
     }
 
     // --- Host switching ---
@@ -1242,11 +1270,12 @@ impl SftpTabView {
                 state.focus(window, cx);
                 state
             });
-            cx.subscribe(
+            cx.subscribe_in(
                 &entity,
-                move |this, _input, event: &gpui_component::input::InputEvent, cx| {
+                window,
+                move |this, _input, event: &gpui_component::input::InputEvent, window, cx| {
                     if let gpui_component::input::InputEvent::PressEnter { .. } = event {
-                        this.commit_make_folder(side, cx);
+                        this.commit_make_folder(side, Some(window), cx);
                     }
                 },
             )
@@ -1273,7 +1302,12 @@ impl SftpTabView {
     /// Commit the mkdir: read the new name from `mkdir_input`, create the
     /// folder (local `std::fs::create_dir` or remote `sftp_mkdir`), and
     /// close the inline input.
-    pub(super) fn commit_make_folder(&mut self, side: PanelSide, cx: &mut Context<Self>) {
+    pub(super) fn commit_make_folder(
+        &mut self,
+        side: PanelSide,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let name = self.panel(side).mkdir_input.as_ref().and_then(|input| {
             let v = input.read(cx).value().to_string();
             if v.trim().is_empty() { None } else { Some(v) }
@@ -1281,6 +1315,9 @@ impl SftpTabView {
         let Some(name) = name else {
             // Empty name → cancel.
             self.cancel_make_folder(side, cx);
+            if let Some(window) = window {
+                window.blur(cx);
+            }
             return;
         };
         let panel = self.panel_mut(side);
@@ -1289,25 +1326,25 @@ impl SftpTabView {
         if is_remote {
             let remote_cwd = panel.remote_cwd.clone();
             let term = panel.host.terminal().cloned();
-            let Some(cwd) = remote_cwd else { return };
-            let Some(term) = term else { return };
-            let remote_path = join_remote_path(cwd.as_str(), &name);
-            term.read_with(cx, |view, _cx| {
-                view.sftp_mkdir(&remote_path);
-            });
+            if let (Some(cwd), Some(term)) = (remote_cwd, term) {
+                let remote_path = join_remote_path(cwd.as_str(), &name);
+                term.read_with(cx, |view, _cx| {
+                    view.sftp_mkdir(&remote_path);
+                });
+            }
         } else {
             let path = panel.local_cwd.join(&name);
             let _ = std::fs::create_dir(&path);
             panel.local_entries =
                 Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
         }
-        cx.notify();
+        self.release_panel_focus(side, window, cx);
     }
 
     /// Abort the mkdir flow without creating anything.
     pub(super) fn cancel_make_folder(&mut self, side: PanelSide, cx: &mut Context<Self>) {
         self.panel_mut(side).mkdir_pending = None;
-        cx.notify();
+        self.release_panel_focus(side, None, cx);
     }
 
     /// Refresh the panel's listing — local re-reads its cwd, remote
@@ -1329,6 +1366,7 @@ impl SftpTabView {
         } else {
             panel.local_entries = Self::read_local_dir_filtered(&local_cwd, show_hidden);
             panel.selected.clear();
+            panel.selection_anchor = None;
             cx.notify();
         }
     }

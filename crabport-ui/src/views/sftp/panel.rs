@@ -10,7 +10,6 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::input::InputState;
 use gpui_component::v_virtual_list;
 use rust_i18n::t;
 
@@ -21,38 +20,41 @@ use crate::components::dialog::{AlertSeverity, AlertState};
 use crate::components::drop_zone_overlay::DropZoneOverlay;
 use crate::components::host_selector::PanelSide;
 use crate::components::input::StyledInput;
+use crate::components::list_row::mono_font;
+use crate::motion::{EASE_STANDARD, RADIUS_LG, RADIUS_SM, duration_fast};
+use crate::views::panel::scaffold;
+use gpui_animation::animation::TransitionExt;
 
 use super::drag::LocalFileDragValue;
 use super::drag::SftpDragValue;
 use super::helpers::render_panel_ellipsis_button;
 use super::helpers::{
-    trigger_batch_download, trigger_remote_to_remote_transfer, trigger_upload_from_local,
+    trigger_batch_download, trigger_remote_to_remote_transfer, trigger_upload,
+    trigger_upload_from_local,
 };
 use super::pane::{
-    build_entry_rows, cmp_dirs_first, cmp_remote_listing, file_row_visuals, join_remote_path,
-    open_host_selector_handler, other_side, panel_drag_over_tracker, remote_target_path,
-    render_drag_exit_canvas, render_scrollbar_overlay, tab_id_prefix,
+    SFTP_ROW_HEIGHT, apply_selection_click, build_entry_rows, cmp_dirs_first, cmp_remote_listing,
+    file_row_visuals, join_remote_path, open_host_selector_handler, other_side,
+    panel_drag_over_tracker, remote_target_path, render_drag_exit_canvas, render_scrollbar_overlay,
+    render_sftp_mkdir_row, render_sftp_status_footer, tab_id_prefix,
 };
 use super::view::{PanelHost, SftpTabView};
 
-/// Render the column header row above the file list. Sticky at the top
-/// of the scroll area.
-///
-/// The layout MUST match the file row layout exactly: icon (14px) + gap
-/// (6px) + name (flex_1) + size (80px) + permissions (90px) + modified
-/// (120px). Both use `px_2()` and `gap_1p5()` so the columns align.
+/// Render the column header row above the file list, aligned with the 28px
+/// padded file rows below (`px_1p5` list + `px_2` row = 14px horizontal inset)
+/// and styled to match the right-hand SFTP panel's Ghostty-style bar chrome.
 fn render_column_header(id_prefix: &str) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("{id_prefix}-header")))
         .w_full()
-        .h(px(26.0))
+        .h(px(24.0))
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap_1p5()
-        .px_2()
-        .bg(rgb(bg_base()))
+        .gap_2()
+        .px(px(14.0))
+        .bg(rgb(bg_tab_bar()))
         .border_b_1()
         .border_color(rgb(border()))
         // Icon spacer — matches the 14px icon in each row.
@@ -66,68 +68,95 @@ fn render_column_header(id_prefix: &str) -> impl IntoElement {
                 .text_color(rgb(text_muted()))
                 .child(t!("sftp_tab.col_name").to_string()),
         )
-        // Size column (80px, right-aligned).
+        // Metadata column headers — matches `render_metadata_columns` widths + gap_2.
         .child(
             div()
-                .w(px(80.0))
-                .text_right()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .font_family(mono_font())
                 .text_xs()
                 .text_color(rgb(text_muted()))
-                .child(t!("sftp_tab.col_size").to_string()),
-        )
-        // Permissions column (90px).
-        .child(
-            div()
-                .w(px(90.0))
-                .text_xs()
-                .text_color(rgb(text_muted()))
-                .child(t!("sftp_tab.col_permissions").to_string()),
-        )
-        // Modified column (120px).
-        .child(
-            div()
-                .w(px(120.0))
-                .text_xs()
-                .text_color(rgb(text_muted()))
-                .child(t!("sftp_tab.col_modified").to_string()),
+                .child(
+                    div()
+                        .w(px(76.0))
+                        .text_right()
+                        .child(t!("sftp_tab.col_size").to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(86.0))
+                        .child(t!("sftp_tab.col_permissions").to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(116.0))
+                        .child(t!("sftp_tab.col_modified").to_string()),
+                ),
         )
 }
 
-/// Render the inline "new folder" input row shown above the file list when
-/// the user has triggered "new folder" from the ellipsis menu. The input
-/// is pre-seeded with a unique default name by `start_make_folder`; Enter
-/// commits, Escape / blur cancels (the latter is wired in `start_make_folder`
-/// via `cx.on_blur`).
-///
-/// Layout matches a single file row (icon + name) so it reads as a pending
-/// new entry rather than a foreign floating dialog.
-fn render_mkdir_input(id: SharedString, input: Entity<InputState>) -> impl IntoElement {
+/// Host selector pill button on the SFTP tab's top toolbar (click to switch
+/// between Local and remote SSH hosts). Matches the panel's compact 24px
+/// control height, crisp hairline border, and hover easing.
+fn render_host_selector_pill(
+    id_prefix: &str,
+    icon_path: &'static str,
+    icon_color: u32,
+    label: String,
+    entity: &WeakEntity<SftpTabView>,
+    side: PanelSide,
+) -> impl IntoElement {
+    let chip_id = ElementId::Name(format!("{id_prefix}-host").into());
+    let rest_bg = rgb(surface_hover());
+    let hover_bg = rgb(surface_active());
     div()
-        .id(SharedString::from(format!("{id}-row")))
-        .w_full()
-        .h(px(26.0))
-        .flex_shrink_0()
+        .id(chip_id.clone())
         .flex()
         .flex_row()
         .items_center()
         .gap_1p5()
         .px_2()
-        .bg(rgba((surface_hover() << 8) | 0x55))
-        .border_b_1()
+        .h(px(24.0))
+        .max_w(px(160.0))
+        .min_w_0()
+        .flex_shrink_0()
+        .rounded(RADIUS_SM)
+        .bg(rest_bg)
+        .border_1()
         .border_color(rgb(border()))
-        // Icon spacer — matches the 14px folder icon in each row.
+        .cursor_pointer()
+        .with_transition(chip_id)
+        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+            if *hovered {
+                el.bg(hover_bg)
+            } else {
+                el.bg(rest_bg)
+            }
+        })
+        .on_click(open_host_selector_handler(entity, side))
         .child(
             svg()
-                .path("icons/folder.svg")
-                .size(px(14.0))
+                .path(icon_path)
+                .size(px(12.0))
                 .flex_shrink_0()
-                .text_color(rgb(text_muted())),
+                .text_color(rgb(icon_color)),
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .child(StyledInput::new(id, input).xsmall()),
+                .text_xs()
+                .text_color(rgb(text_primary()))
+                .truncate()
+                .child(label),
+        )
+        .child(
+            svg()
+                .path("icons/chevron-down.svg")
+                .size(px(11.0))
+                .flex_shrink_0()
+                .text_color(rgb(text_muted())),
         )
 }
 
@@ -182,14 +211,25 @@ impl SftpTabView {
             .bg(rgb(bg_base()))
             .gap_3()
             .child(
-                svg()
-                    .path("icons/server.svg")
+                div()
                     .size(px(48.0))
-                    .text_color(rgb(text_muted())),
+                    .rounded(RADIUS_LG)
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path("icons/server.svg")
+                            .size(px(22.0))
+                            .text_color(rgb(text_muted())),
+                    ),
             )
             .child(
                 div()
-                    .text_sm()
+                    .text_xs()
                     .text_color(rgb(text_muted()))
                     .child(t!("sftp_tab.disconnected_hint").to_string()),
             )
@@ -243,8 +283,59 @@ impl SftpTabView {
         let rename_input = panel.rename_input.clone();
         let mkdir_pending = panel.mkdir_pending.is_some();
         let mkdir_input = panel.mkdir_input.clone();
+        let entry_count = panel
+            .local_entries
+            .iter()
+            .filter(|e| e.name != "." && e.name != "..")
+            .count();
+        let selected_count = panel.selected.len();
+        let parent_dir = local_cwd.parent().map(|p| p.to_path_buf());
+        let can_go_up = parent_dir.is_some();
 
         let id_prefix = tab_id_prefix(side);
+
+        let up_btn = {
+            let entity_up = entity.clone();
+            let parent_dir = parent_dir.clone();
+            let btn = scaffold::panel_icon_button(
+                format!("{id_prefix}-up-btn"),
+                24.0,
+                true,
+                "icons/arrow-left.svg",
+                "sftp.enter",
+                tooltip_ctrl.clone(),
+                move |_e, w, cx| {
+                    if let Some(ref parent) = parent_dir {
+                        let _ = entity_up.update(cx, |view, cx| {
+                            view.local_navigate(side, parent.clone(), cx);
+                            view.release_panel_focus(side, Some(w), cx);
+                        });
+                    }
+                },
+            );
+            if can_go_up {
+                btn.into_any_element()
+            } else {
+                div().opacity(0.35).child(btn).into_any_element()
+            }
+        };
+
+        let refresh_btn = {
+            let entity_refresh = entity.clone();
+            scaffold::panel_icon_button(
+                format!("{id_prefix}-refresh-btn"),
+                24.0,
+                true,
+                "icons/refresh-cw.svg",
+                "sftp.refresh",
+                tooltip_ctrl.clone(),
+                move |_e, _w, cx| {
+                    let _ = entity_refresh.update(cx, |view, cx| {
+                        view.refresh_listing(side, cx);
+                    });
+                },
+            )
+        };
 
         div()
             .h_full()
@@ -254,62 +345,27 @@ impl SftpTabView {
             .flex()
             .flex_col()
             .bg(rgb(bg_base()))
-            .pt_1()
-            .px_1()
             .relative()
-            // Host selector + path bar
+            // Top toolbar — matches the right-hand SFTP panel (`px_2 py_2 border_b_1`).
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .mb_1()
-                    // Host label button (always "Local" for local panel)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-host")))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .h(px(26.0))
-                            .max_w(px(160.0))
-                            .min_w_0()
-                            .rounded(px(4.0))
-                            .bg(rgb(surface_hover()))
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_e, w, cx| {
-                                    let _ = entity.update(cx, |view, cx| {
-                                        view.host_selector_open_for = Some(side);
-                                        let hosts = view.hosts.clone();
-                                        if let Some(ref overlay) = view.host_selector {
-                                            overlay.update(cx, |o, cx| {
-                                                o.set_hosts(hosts);
-                                                o.open(w, cx);
-                                            });
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .child(
-                                svg()
-                                    .path("icons/folder.svg")
-                                    .size(px(12.0))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(text_muted())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(text_primary()))
-                                    .truncate()
-                                    .child(t!("sftp_tab.local").to_string()),
-                            ),
-                    )
+                    .px_2()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(border()))
+                    .child(render_host_selector_pill(
+                        id_prefix,
+                        "icons/hard-drive.svg",
+                        term_blue(),
+                        t!("sftp_tab.local").to_string(),
+                        entity,
+                        side,
+                    ))
+                    .child(up_btn)
                     .child(
                         div().flex_1().min_w_0().when_some(path_input.clone(), |el, input| {
                             el.child(
@@ -322,11 +378,12 @@ impl SftpTabView {
                                     svg()
                                         .path("icons/folder.svg")
                                         .size(px(12.0))
-                                        .text_color(rgb(text_muted())),
+                                        .text_color(rgb(term_blue())),
                                 ),
                             )
                         }),
                     )
+                    .child(refresh_btn)
                     // Ellipsis overflow menu: refresh / new folder /
                     // toggle hidden / close panel.
                     .child(render_panel_ellipsis_button(
@@ -351,7 +408,7 @@ impl SftpTabView {
             // Press Enter to commit, click away / Esc to cancel.
             .when(mkdir_pending, |el| {
                 el.when_some(mkdir_input.clone(), |el, input| {
-                    el.child(render_mkdir_input(
+                    el.child(render_sftp_mkdir_row(
                         SharedString::from(format!("{id_prefix}-mkdir")),
                         input,
                     ))
@@ -362,18 +419,23 @@ impl SftpTabView {
                     .relative()
                     .flex_1()
                     .h_full()
+                    .px_1p5()
+                    .py_1()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
                     // Drop zone for remote→local drag (download) or
                     // remote→remote drag (download to temp then upload).
-                    .on_drop::<SftpDragValue>(move |drag, _w, cx| {
+                    .on_drop::<SftpDragValue>(move |drag, w, cx| {
                         let entity = entity_for_drop.clone();
                         let on_download = other_on_download.clone();
                         let local_cwd = local_cwd.clone();
+                        let source_side = drag.source_side;
                         let _ = entity.update(cx, |view, cx| {
-                            let panel = view.panel_mut(side);
-                            panel.drag_over = false;
+                            view.panel_mut(side).drag_over = false;
+                            if source_side != side {
+                                view.release_panel_focus(source_side, Some(w), cx);
+                            }
                             cx.notify();
                         });
                         // Same-panel drop: no-op.
@@ -408,11 +470,6 @@ impl SftpTabView {
                                         let entry = &all_entries[i];
                                         let name = entry.name.clone();
                                         let is_dir = entry.is_dir;
-                                        let icon_path = if is_dir {
-                                            "icons/folder.svg"
-                                        } else {
-                                            "icons/file.svg"
-                                        };
                                         let entry_size = entry.size;
                                         let entry_permissions = entry.permissions.clone();
                                         let entry_modified = entry.modified;
@@ -461,14 +518,15 @@ impl SftpTabView {
 
                                         let row = div()
                                             .id(row_id.clone())
-                                            .h(px(26.0))
+                                            .h(px(SFTP_ROW_HEIGHT))
                                             .w_full()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap_1p5()
+                                            .gap_2()
                                             .px_2()
-                                            .rounded(px(4.0))
+                                            .rounded(RADIUS_SM)
+                                            .cursor_pointer()
                                             .when(draggable, |el| {
                                                 el.on_drag(
                                                     LocalFileDragValue {
@@ -487,10 +545,12 @@ impl SftpTabView {
                                                 let is_dir = is_dir;
                                                 let target = target_path.clone();
                                                 let entity = entity.clone();
-                                                move |event, _w, cx| {
+                                                let rendered_entries = all_entries.clone();
+                                                move |event, w, cx| {
                                                     if is_dir && event.click_count == 2 {
                                                         let _ = entity.update(cx, |view, cx| {
                                                             view.local_navigate(side, target.clone(), cx);
+                                                            view.release_panel_focus(side, Some(w), cx);
                                                         });
                                                         return;
                                                     }
@@ -499,16 +559,14 @@ impl SftpTabView {
                                                     }
                                                     let _ = entity.update(cx, |view, cx| {
                                                         let panel = view.panel_mut(side);
-                                                        if event.modifiers.secondary(cx) {
-                                                            if panel.selected.contains(name.as_str()) {
-                                                                panel.selected.remove(name.as_str());
-                                                            } else {
-                                                                panel.selected.insert(name.clone());
-                                                            }
-                                                        } else {
-                                                            panel.selected.clear();
-                                                            panel.selected.insert(name.clone());
-                                                        }
+                                                        apply_selection_click(
+                                                            &mut panel.selected,
+                                                            &mut panel.selection_anchor,
+                                                            &rendered_entries,
+                                                            &name,
+                                                            event.modifiers.shift,
+                                                            event.modifiers.secondary(cx),
+                                                        );
                                                         cx.notify();
                                                     });
                                                 }
@@ -529,6 +587,9 @@ impl SftpTabView {
                                                                 panel.selected.clear();
                                                                 if name != ".." {
                                                                     panel.selected.insert(name.clone());
+                                                                    panel.selection_anchor = Some(name.clone());
+                                                                } else {
+                                                                    panel.selection_anchor = None;
                                                                 }
                                                             }
                                                             panel.context_menu_entry = Some(name.clone());
@@ -562,10 +623,9 @@ impl SftpTabView {
                                                         } else {
                                                             t!("sftp.upload_n", count = count).to_string()
                                                         };
-                                                        items.push(ContextMenuItem::new(label, move |_w, cx| {
+                                                        items.push(ContextMenuItem::new(label, move |w, cx| {
                                                             let _ = entity_for_clear.update(cx, |view, cx| {
-                                                                view.panel_mut(side).selected.clear();
-                                                                cx.notify();
+                                                                view.release_panel_focus(side, Some(w), cx);
                                                             });
                                                             let on_upload = on_upload.clone();
                                                             let on_upload_batch = on_upload_batch.clone();
@@ -616,19 +676,24 @@ impl SftpTabView {
                                                                 let Some(ref ac) = alert_controller else { return };
                                                                 let to_delete = to_delete.clone();
                                                                 let entity_for_clear = entity_for_delete.clone();
+                                                                let prompt_target = if to_delete.len() == 1 {
+                                                                    to_delete[0].0.clone()
+                                                                } else {
+                                                                    format!("{} ({})", to_delete[0].0, to_delete.len())
+                                                                };
                                                                 ac.update(cx, |c, cx| {
                                                                     c.show(
                                                                         AlertState {
                                                                             severity: AlertSeverity::Danger,
                                                                             title: t!("sftp.delete_title").to_string().into(),
                                                                             description: Some(
-                                                                                t!("sftp.delete_prompt", name = to_delete[0].0.as_str())
+                                                                                t!("sftp.delete_prompt", name = prompt_target.as_str())
                                                                                     .to_string()
                                                                                     .into(),
                                                                             ),
                                                                             confirm_label: t!("sftp.delete_confirm").to_string().into(),
                                                                             cancel_label: t!("terminal.host_key_cancel").to_string().into(),
-                                                                            on_confirm: Some(Rc::new(move |_w, cx| {
+                                                                            on_confirm: Some(Rc::new(move |w, cx| {
                                                                                 for (_, _, p) in &to_delete {
                                                                                     let path = std::path::PathBuf::from(p);
                                                                                     if path.is_dir() {
@@ -640,9 +705,8 @@ impl SftpTabView {
                                                                                 let _ = entity_for_clear.update(cx, |view, cx| {
                                                                                     let panel = view.panel_mut(side);
                                                                                     panel.local_entries =
-                                                                                        SftpTabView::read_local_dir(&panel.local_cwd);
-                                                                                    panel.selected.clear();
-                                                                                    cx.notify();
+                                                                                        SftpTabView::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
+                                                                                    view.release_panel_focus(side, Some(w), cx);
                                                                                 });
                                                                             })),
                                                                             ..AlertState::default()
@@ -659,9 +723,10 @@ impl SftpTabView {
                                                         let entity_for_enter = entity.clone();
                                                         items.push(ContextMenuItem::new(
                                                             t!("sftp.enter").to_string(),
-                                                            move |_w, cx| {
+                                                            move |w, cx| {
                                                                 let _ = entity_for_enter.update(cx, |view, cx| {
                                                                     view.local_navigate(side, target.clone(), cx);
+                                                                    view.release_panel_focus(side, Some(w), cx);
                                                                 });
                                                             },
                                                         ));
@@ -685,13 +750,13 @@ impl SftpTabView {
                                             id_prefix,
                                             i,
                                             name,
+                                            is_dir,
                                             entity,
                                             side,
                                             is_highlighted,
                                             is_selected,
                                             is_renaming,
                                             row_rename_input,
-                                            icon_path,
                                             entry_size,
                                             entry_permissions,
                                             entry_modified,
@@ -722,6 +787,8 @@ impl SftpTabView {
                         })
                     }),
             )
+            // Ghostty-style status footer matching the right-hand SFTP panel.
+            .child(render_sftp_status_footer(entry_count, selected_count))
     }
 
     // -----------------------------------------------------------------------
@@ -768,6 +835,13 @@ impl SftpTabView {
         let rename_input = panel.rename_input.clone();
         let mkdir_pending = panel.mkdir_pending.is_some();
         let mkdir_input = panel.mkdir_input.clone();
+        let entry_count = panel
+            .remote_entries
+            .iter()
+            .filter(|e| e.name != "." && e.name != "..")
+            .count();
+        let selected_count = panel.selected.len();
+        let on_navigate = panel.on_navigate.clone();
         let context_menu = self.context_menu.clone();
         let alert_controller = self.alert_controller.clone();
 
@@ -786,6 +860,75 @@ impl SftpTabView {
         let terminal_entity = panel.host.terminal().cloned();
 
         let id_prefix = tab_id_prefix(side);
+        let cwd_str = cwd.as_deref().map(String::as_str).unwrap_or("/");
+        let can_go_up = cwd_str != "/" && !cwd_str.is_empty();
+
+        let up_btn = on_navigate.clone().map(|cb| {
+            let parent = remote_target_path(cwd_str, "..");
+            let entity_up = entity.clone();
+            let btn = scaffold::panel_icon_button(
+                format!("{id_prefix}-up-btn"),
+                24.0,
+                true,
+                "icons/arrow-left.svg",
+                "sftp.enter",
+                tooltip_ctrl.clone(),
+                move |_e, w, cx| {
+                    if can_go_up {
+                        cb(parent.clone(), cx);
+                        let _ = entity_up.update(cx, |view, cx| {
+                            view.release_panel_focus(side, Some(w), cx);
+                        });
+                    }
+                },
+            );
+            if can_go_up {
+                btn.into_any_element()
+            } else {
+                div().opacity(0.35).child(btn).into_any_element()
+            }
+        });
+
+        let refresh_btn = {
+            let entity_refresh = entity.clone();
+            scaffold::panel_icon_button(
+                format!("{id_prefix}-refresh-btn"),
+                24.0,
+                true,
+                "icons/refresh-cw.svg",
+                "sftp.refresh",
+                tooltip_ctrl.clone(),
+                move |_e, _w, cx| {
+                    let _ = entity_refresh.update(cx, |view, cx| {
+                        view.refresh_listing(side, cx);
+                    });
+                },
+            )
+        };
+
+        let upload_btn = on_upload.clone().map(|cb| {
+            let entity_upload = entity.clone();
+            let on_upload_batch = on_upload_batch.clone();
+            let cwd = cwd.clone();
+            scaffold::panel_icon_button(
+                format!("{id_prefix}-upload-btn"),
+                24.0,
+                true,
+                "icons/upload.svg",
+                "sftp.upload",
+                tooltip_ctrl.clone(),
+                move |_e, _w, cx| {
+                    trigger_upload(
+                        entity_upload.clone(),
+                        side,
+                        Some(&cb),
+                        on_upload_batch.as_ref(),
+                        cwd.as_ref(),
+                        cx,
+                    );
+                },
+            )
+        });
 
         div()
             .h_full()
@@ -795,61 +938,27 @@ impl SftpTabView {
             .flex()
             .flex_col()
             .bg(rgb(bg_base()))
-            .pt_1()
-            .px_1()
             .relative()
-            // Host selector + path bar
+            // Top toolbar — matches the right-hand SFTP panel (`px_2 py_2 border_b_1`).
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .mb_1()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-host")))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .h(px(26.0))
-                            .max_w(px(160.0))
-                            .min_w_0()
-                            .rounded(px(4.0))
-                            .bg(rgb(surface_hover()))
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_e, w, cx| {
-                                    let _ = entity.update(cx, |view, cx| {
-                                        view.host_selector_open_for = Some(side);
-                                        let hosts = view.hosts.clone();
-                                        if let Some(ref overlay) = view.host_selector {
-                                            overlay.update(cx, |o, cx| {
-                                                o.set_hosts(hosts);
-                                                o.open(w, cx);
-                                            });
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .child(
-                                svg()
-                                    .path("icons/server.svg")
-                                    .size(px(12.0))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(text_muted())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(text_primary()))
-                                    .truncate()
-                                    .child(host_label),
-                            ),
-                    )
+                    .px_2()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(border()))
+                    .child(render_host_selector_pill(
+                        id_prefix,
+                        "icons/server.svg",
+                        term_green(),
+                        host_label,
+                        entity,
+                        side,
+                    ))
+                    .when_some(up_btn, |el, b| el.child(b))
                     .child(
                         div().flex_1().min_w_0().when_some(path_input.clone(), |el, input| {
                             el.child(
@@ -862,11 +971,13 @@ impl SftpTabView {
                                     svg()
                                         .path("icons/folder.svg")
                                         .size(px(12.0))
-                                        .text_color(rgb(text_muted())),
+                                        .text_color(rgb(term_blue())),
                                 ),
                             )
                         }),
                     )
+                    .child(refresh_btn)
+                    .when_some(upload_btn, |el, b| el.child(b))
                     // Ellipsis overflow menu: download / upload / refresh /
                     // new folder / toggle hidden / close panel.
                     .child(render_panel_ellipsis_button(
@@ -891,7 +1002,7 @@ impl SftpTabView {
             // Press Enter to commit, click away / Esc to cancel.
             .when(mkdir_pending, |el| {
                 el.when_some(mkdir_input.clone(), |el, input| {
-                    el.child(render_mkdir_input(
+                    el.child(render_sftp_mkdir_row(
                         SharedString::from(format!("{id_prefix}-mkdir")),
                         input,
                     ))
@@ -902,17 +1013,22 @@ impl SftpTabView {
                     .relative()
                     .flex_1()
                     .h_full()
+                    .px_1p5()
+                    .py_1()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
                     // Drop zone for local→remote drag (upload) + external files.
-                    .on_drop::<LocalFileDragValue>(move |drag, _w, cx| {
+                    .on_drop::<LocalFileDragValue>(move |drag, w, cx| {
                         let on_upload = on_upload.clone();
                         let cwd = cwd_for_drop_1.clone();
                         let entity = entity_for_drop_1.clone();
+                        let source_side = drag.source_side;
                         let _ = entity.update(cx, |view, cx| {
-                            let panel = view.panel_mut(side);
-                            panel.drag_over = false;
+                            view.panel_mut(side).drag_over = false;
+                            if source_side != side {
+                                view.release_panel_focus(source_side, Some(w), cx);
+                            }
                             cx.notify();
                         });
                         // Same-panel drop: no-op.
@@ -979,15 +1095,18 @@ impl SftpTabView {
                     ))
                     // Drop zone for remote→remote drag: download from
                     // source remote to temp, then upload to this remote.
-                    .on_drop::<SftpDragValue>(move |drag, _w, cx| {
+                    .on_drop::<SftpDragValue>(move |drag, w, cx| {
                         let entity = entity_for_r2r_drop.clone();
                         let on_upload = on_upload_for_r2r.clone();
                         let on_upload_batch = on_upload_batch_for_r2r.clone();
                         let cwd = cwd_for_r2r_drop.clone();
                         let other_on_download = other_on_download_for_r2r.clone();
+                        let source_side = drag.source_side;
                         let _ = entity.update(cx, |view, cx| {
-                            let panel = view.panel_mut(side);
-                            panel.drag_over = false;
+                            view.panel_mut(side).drag_over = false;
+                            if source_side != side {
+                                view.release_panel_focus(source_side, Some(w), cx);
+                            }
                             cx.notify();
                         });
                         // Same-panel drop: no-op.
@@ -1034,11 +1153,6 @@ impl SftpTabView {
                                         let entry = &all_entries[i];
                                         let name = entry.name.clone();
                                         let is_dir = entry.is_dir;
-                                        let icon_path = if is_dir {
-                                            "icons/folder.svg"
-                                        } else {
-                                            "icons/file.svg"
-                                        };
                                         let entry_size = entry.size;
                                         let entry_permissions = entry.permissions.clone();
                                         let entry_modified = entry.modified;
@@ -1090,14 +1204,15 @@ impl SftpTabView {
 
                                         let row = div()
                                             .id(row_id.clone())
-                                            .h(px(26.0))
+                                            .h(px(SFTP_ROW_HEIGHT))
                                             .w_full()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap_1p5()
+                                            .gap_2()
                                             .px_2()
-                                            .rounded(px(4.0))
+                                            .rounded(RADIUS_SM)
+                                            .cursor_pointer()
                                             .when(draggable, |el| {
                                                 el.on_drag(
                                                     SftpDragValue {
@@ -1118,17 +1233,24 @@ impl SftpTabView {
                                                 let on_edit = on_edit.clone();
                                                 let target = target_path.clone();
                                                 let entity = entity.clone();
-                                                move |event, _w, cx| {
+                                                let rendered_entries = all_entries.clone();
+                                                move |event, w, cx| {
                                                     if is_dir && event.click_count == 2 {
                                                         if let Some(ref cb) = on_navigate {
                                                             cb(target.clone(), cx);
                                                         }
+                                                        let _ = entity.update(cx, |view, cx| {
+                                                            view.release_panel_focus(side, Some(w), cx);
+                                                        });
                                                         return;
                                                     }
                                                     if !is_dir && event.click_count == 2 && name != ".." && name != "." {
                                                         if let Some(ref cb) = on_edit {
                                                             cb(target.clone(), cx);
                                                         }
+                                                        let _ = entity.update(cx, |view, cx| {
+                                                            view.release_panel_focus(side, Some(w), cx);
+                                                        });
                                                         return;
                                                     }
                                                     if name == ".." || name == "." {
@@ -1136,16 +1258,14 @@ impl SftpTabView {
                                                     }
                                                     let _ = entity.update(cx, |view, cx| {
                                                         let panel = view.panel_mut(side);
-                                                        if event.modifiers.secondary(cx) {
-                                                            if panel.selected.contains(name.as_str()) {
-                                                                panel.selected.remove(name.as_str());
-                                                            } else {
-                                                                panel.selected.insert(name.clone());
-                                                            }
-                                                        } else {
-                                                            panel.selected.clear();
-                                                            panel.selected.insert(name.clone());
-                                                        }
+                                                        apply_selection_click(
+                                                            &mut panel.selected,
+                                                            &mut panel.selection_anchor,
+                                                            &rendered_entries,
+                                                            &name,
+                                                            event.modifiers.shift,
+                                                            event.modifiers.secondary(cx),
+                                                        );
                                                         cx.notify();
                                                     });
                                                 }
@@ -1172,6 +1292,9 @@ impl SftpTabView {
                                                                 panel.selected.clear();
                                                                 if name != ".." && name != "." {
                                                                     panel.selected.insert(name.clone());
+                                                                    panel.selection_anchor = Some(name.clone());
+                                                                } else {
+                                                                    panel.selection_anchor = None;
                                                                 }
                                                             }
                                                             panel.context_menu_entry = Some(name.clone());
@@ -1202,12 +1325,16 @@ impl SftpTabView {
                                                     if menu_entries.len() == 1 && menu_entries[0].1 {
                                                         let target = menu_entries[0].2.clone();
                                                         let on_navigate = on_navigate.clone();
+                                                        let entity_for_clear = entity.clone();
                                                         items.push(ContextMenuItem::new(
                                                             t!("sftp.enter").to_string(),
-                                                            move |_w, cx| {
+                                                            move |w, cx| {
                                                                 if let Some(ref cb) = on_navigate {
                                                                     cb(target.clone(), cx);
                                                                 }
+                                                                let _ = entity_for_clear.update(cx, |view, cx| {
+                                                                    view.release_panel_focus(side, Some(w), cx);
+                                                                });
                                                             },
                                                         ));
                                                     }
@@ -1219,13 +1346,12 @@ impl SftpTabView {
                                                         let entity_for_clear = entity.clone();
                                                         items.push(ContextMenuItem::new(
                                                             t!("sftp.edit").to_string(),
-                                                            move |_w, cx| {
+                                                            move |w, cx| {
                                                                 if let Some(ref cb) = on_edit {
                                                                     cb(remote_path.clone(), cx);
                                                                 }
                                                                 let _ = entity_for_clear.update(cx, |view, cx| {
-                                                                    view.panel_mut(side).selected.clear();
-                                                                    cx.notify();
+                                                                    view.release_panel_focus(side, Some(w), cx);
                                                                 });
                                                             },
                                                         ));
@@ -1249,10 +1375,9 @@ impl SftpTabView {
                                                             let other_on_upload_batch = other_on_upload_batch.clone();
                                                             let other_remote_cwd = other_remote_cwd.clone();
                                                             let this_on_download = on_download.clone();
-                                                            items.push(ContextMenuItem::new(label, move |_w, cx| {
+                                                            items.push(ContextMenuItem::new(label, move |w, cx| {
                                                                 let _ = entity_for_clear.update(cx, |view, cx| {
-                                                                    view.panel_mut(side).selected.clear();
-                                                                    cx.notify();
+                                                                    view.release_panel_focus(side, Some(w), cx);
                                                                 });
                                                                 // Remote→remote: download to
                                                                 // temp, then upload.
@@ -1267,13 +1392,12 @@ impl SftpTabView {
                                                             }));
                                                         } else {
                                                             // Remote→local download
-                                                            items.push(ContextMenuItem::new(label, move |_w, cx| {
+                                                            items.push(ContextMenuItem::new(label, move |w, cx| {
                                                                 if to_download.is_empty() {
                                                                     return;
                                                                 }
                                                                 let _ = entity_for_clear.update(cx, |view, cx| {
-                                                                    view.panel_mut(side).selected.clear();
-                                                                    cx.notify();
+                                                                    view.release_panel_focus(side, Some(w), cx);
                                                                 });
                                                                 trigger_batch_download(
                                                                     to_download.clone(),
@@ -1291,9 +1415,13 @@ impl SftpTabView {
                                                         let on_upload = on_upload_for_ctx.clone();
                                                         let on_upload_batch = on_upload_batch_for_ctx.clone();
                                                         let remote_cwd = remote_cwd_for_ctx.clone();
+                                                        let entity_for_clear = entity.clone();
                                                         items.push(ContextMenuItem::new(
                                                             t!("sftp.upload").to_string(),
-                                                            move |_w, cx| {
+                                                            move |w, cx| {
+                                                                let _ = entity_for_clear.update(cx, |view, cx| {
+                                                                    view.release_panel_focus(side, Some(w), cx);
+                                                                });
                                                                 trigger_upload_from_local(
                                                                     local_entries.clone(),
                                                                     local_cwd.clone(),
@@ -1324,47 +1452,56 @@ impl SftpTabView {
                                                     if items.is_empty() {
                                                         let target = target_path.clone();
                                                         let on_navigate = on_navigate.clone();
+                                                        let entity_for_clear = entity.clone();
                                                         items.push(ContextMenuItem::new(
                                                             t!("sftp.enter").to_string(),
-                                                            move |_w, cx| {
+                                                            move |w, cx| {
                                                                 if let Some(ref cb) = on_navigate {
                                                                     cb(target.clone(), cx);
                                                                 }
+                                                                let _ = entity_for_clear.update(cx, |view, cx| {
+                                                                    view.release_panel_focus(side, Some(w), cx);
+                                                                });
                                                             },
                                                         ));
                                                     }
 
-                                                    // Delete.
-                                                    if name != ".." {
+                                                    // Delete (supports multi-selection).
+                                                    if !menu_entries.is_empty() && name != ".." {
+                                                        let to_delete = menu_entries.clone();
                                                         items.push(
                                                             ContextMenuItem::new(t!("sftp.delete").to_string(), {
                                                                 let alert_controller = alert_controller.clone();
-                                                                let name = name.clone();
-                                                                let target_path = target_path.clone();
                                                                 let on_delete = on_delete.clone();
                                                                 let entity_for_clear = entity.clone();
                                                                 move |_w, cx| {
                                                                     let Some(ref ac) = alert_controller else { return };
-                                                                    let target_path = target_path.clone();
+                                                                    let to_delete = to_delete.clone();
                                                                     let on_delete = on_delete.clone();
                                                                     let entity_for_clear = entity_for_clear.clone();
+                                                                    let prompt_target = if to_delete.len() == 1 {
+                                                                        to_delete[0].0.clone()
+                                                                    } else {
+                                                                        format!("{} ({})", to_delete[0].0, to_delete.len())
+                                                                    };
                                                                     ac.update(cx, |c, cx| {
                                                                         c.show(
                                                                             AlertState {
                                                                                 severity: AlertSeverity::Danger,
                                                                                 title: t!("sftp.delete_title").to_string().into(),
                                                                                 description: Some(
-                                                                                    t!("sftp.delete_prompt", name = name.as_str()).to_string().into(),
+                                                                                    t!("sftp.delete_prompt", name = prompt_target.as_str()).to_string().into(),
                                                                                 ),
                                                                                 confirm_label: t!("sftp.delete_confirm").to_string().into(),
                                                                                 cancel_label: t!("terminal.host_key_cancel").to_string().into(),
-                                                                                on_confirm: Some(Rc::new(move |_w, cx| {
+                                                                                on_confirm: Some(Rc::new(move |w, cx| {
                                                                                     if let Some(ref cb) = on_delete {
-                                                                                        cb(target_path.clone(), cx);
+                                                                                        for (_, _, remote_path) in &to_delete {
+                                                                                            cb(remote_path.clone(), cx);
+                                                                                        }
                                                                                     }
                                                                                     let _ = entity_for_clear.update(cx, |view, cx| {
-                                                                                        view.panel_mut(side).selected.clear();
-                                                                                        cx.notify();
+                                                                                        view.release_panel_focus(side, Some(w), cx);
                                                                                     });
                                                                                 })),
                                                                                 ..AlertState::default()
@@ -1395,13 +1532,13 @@ impl SftpTabView {
                                             id_prefix,
                                             i,
                                             name,
+                                            is_dir,
                                             entity,
                                             side,
                                             is_highlighted,
                                             is_selected,
                                             is_renaming,
                                             row_rename_input,
-                                            icon_path,
                                             entry_size,
                                             entry_permissions,
                                             entry_modified,
@@ -1479,10 +1616,12 @@ impl SftpTabView {
                                 // out"), making the overlay invisible.
                                 100_000 + connect_count * 2 + side as u64,
                                 spinner_rot,
-                                on_reconnect,
-                            ),
-                        )
-                    })
-            )
+                                        on_reconnect,
+                                    ),
+                                )
+                            })
+                    )
+                    // Ghostty-style status footer matching the right-hand SFTP panel.
+                    .child(render_sftp_status_footer(entry_count, selected_count))
     }
 }
