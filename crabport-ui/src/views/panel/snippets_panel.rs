@@ -136,9 +136,14 @@ impl Render for SnippetsPanel {
             scaffold::prepare_list_items(&self.snippets, &filtered_indices, ROW_HEIGHT);
         let hovered_row = self.list.hovered_row;
         let footer_text = if filtered_count == total_count {
-            format!("{total_count} snippets")
+            t!("panel.footer_snippets", count = total_count).to_string()
         } else {
-            format!("{filtered_count} / {total_count} snippets")
+            t!(
+                "panel.footer_snippets_filtered",
+                filtered = filtered_count,
+                total = total_count
+            )
+            .to_string()
         };
 
         let list = v_virtual_list(

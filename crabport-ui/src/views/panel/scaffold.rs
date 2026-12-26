@@ -435,8 +435,9 @@ struct PanelIconButton {
     size: f32,
     flex_shrink0: bool,
     icon_path: &'static str,
+    rest_color: u32,
     hover_color: u32,
-    tooltip_key: &'static str,
+    tooltip_key: Option<&'static str>,
     tooltip: Option<Entity<TooltipController>>,
     on_click: Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
 }
@@ -453,7 +454,7 @@ impl RenderOnce for PanelIconButton {
             .sample(window, cx)
             .progress;
 
-        let rest_hsla: Hsla = rgb(text_muted() & 0x00FF_FFFF).into();
+        let rest_hsla: Hsla = rgb(self.rest_color & 0x00FF_FFFF).into();
         let hover_hsla: Hsla = rgb(self.hover_color & 0x00FF_FFFF).into();
         let icon_color = lerp_hsla(rest_hsla, hover_hsla, hover_t);
         let bg_color = Hsla {
@@ -476,13 +477,16 @@ impl RenderOnce for PanelIconButton {
             .rounded(px(4.0))
             .cursor_pointer()
             .bg(bg_color)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_hover(move |hovered, w, cx| {
                 hover_state.update(cx, |v, _| *v = *hovered);
                 cx.notify(view_id);
-                if let Some(ref tc) = tooltip {
+                if let (Some(tc), Some(key)) = (tooltip.as_ref(), tooltip_key) {
                     if *hovered {
                         tc.update(cx, |t, cx| {
-                            t.show(t!(tooltip_key).to_string(), w.mouse_position(), cx);
+                            t.show(t!(key).to_string(), w.mouse_position(), cx);
                         });
                     } else {
                         tc.update(cx, |t, cx| {
@@ -492,6 +496,7 @@ impl RenderOnce for PanelIconButton {
                 }
             })
             .on_click(move |e, w, cx| {
+                cx.stop_propagation();
                 if let Some(ref tc) = tooltip_for_click {
                     tc.update(cx, |t, cx| t.dismiss(cx));
                 }
@@ -539,11 +544,41 @@ pub fn panel_icon_button_tinted(
     tooltip: Option<Entity<TooltipController>>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    panel_icon_button_colors(
+        id,
+        size,
+        flex_shrink0,
+        icon_path,
+        text_muted(),
+        hover_color,
+        Some(tooltip_key),
+        tooltip,
+        on_click,
+    )
+}
+
+/// Full-control variant of [`panel_icon_button`] allowing a custom resting
+/// icon color (e.g. green for a running tunnel stop icon, yellow for a
+/// favorited star) and optional tooltip while keeping the exact same hover
+/// color easing and translucent pill style across every panel.
+#[allow(clippy::too_many_arguments)]
+pub fn panel_icon_button_colors(
+    id: String,
+    size: f32,
+    flex_shrink0: bool,
+    icon_path: &'static str,
+    rest_color: u32,
+    hover_color: u32,
+    tooltip_key: Option<&'static str>,
+    tooltip: Option<Entity<TooltipController>>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     PanelIconButton {
         id: ElementId::Name(id.into()),
         size,
         flex_shrink0,
         icon_path,
+        rest_color,
         hover_color,
         tooltip_key,
         tooltip,

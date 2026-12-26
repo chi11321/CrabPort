@@ -138,9 +138,14 @@ impl Render for HistoryCommandPanel {
             scaffold::prepare_list_items(&self.history, &filtered_indices, ROW_HEIGHT);
         let hovered_row = self.list.hovered_row;
         let footer_text = if filtered_count == total_count {
-            format!("{total_count} cmds")
+            t!("panel.footer_cmds", count = total_count).to_string()
         } else {
-            format!("{filtered_count} / {total_count} cmds")
+            t!(
+                "panel.footer_cmds_filtered",
+                filtered = filtered_count,
+                total = total_count
+            )
+            .to_string()
         };
 
         // Clone for the search-bar refresh button (the list closure below

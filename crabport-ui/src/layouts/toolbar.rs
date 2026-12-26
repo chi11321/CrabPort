@@ -221,23 +221,64 @@ pub fn render_toolbar(props: ToolbarProps) -> impl IntoElement {
         .border_b_1()
         .border_color(rgb(border()))
         .when(show_toolbar, |el| {
+            let bar_bg = bg_tab_bar();
             el.child(
                 div()
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .h(px(TOOLBAR_HEIGHT))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px_3()
-                    .gap_4()
+                    .overflow_hidden()
                     .font_family(mono_font())
                     .text_color(rgb(text_muted()))
-                    .children(visible)
-                    // Flexible spacer pushes the trailing cluster to the
-                    // far right edge of the toolbar.
-                    .child(div().flex_1())
-                    .children(trailing)
+                    // Base layer: left-aligned metric & progress slots.
+                    .child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .px_3()
+                            .gap_4()
+                            .overflow_hidden()
+                            .children(visible),
+                    )
+                    // Top overlay layer: right-aligned trailing action buttons.
+                    // Pinned to the right edge above the base layer so when
+                    // horizontal space is tight, the action buttons stay fully
+                    // visible and cleanly cover the overflowing left content
+                    // instead of getting pushed off-screen.
+                    .when(has_trailing, |el| {
+                        let fade_mask = linear_gradient(
+                            90.0,
+                            linear_color_stop(rgba((bar_bg << 8) | 0x00), 0.0),
+                            linear_color_stop(rgb(bar_bg), 1.0),
+                        );
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(div().w(px(16.0)).h_full().bg(fade_mask))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .pl_1()
+                                        .pr_3()
+                                        .bg(rgb(bar_bg))
+                                        .occlude()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_3()
+                                        .children(trailing),
+                                ),
+                        )
+                    })
                     // Right-click anywhere on the toolbar opens the
                     // slot-visibility context menu. This replaces the
                     // earlier gear button — same menu, but discoverable

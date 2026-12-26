@@ -35,7 +35,7 @@ use crate::app::CrabportApp;
 use crate::color::*;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
 use crate::components::list_row::mono_font;
-use crate::motion::{EASE_STANDARD, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_fast};
+use crate::motion::{RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_fast};
 use crate::views::tunnels::TunnelView;
 
 /// Color accents for the kind badge (mirrors the Tunnels page). Read live
@@ -229,12 +229,22 @@ impl Render for TunnelsPanel {
             scaffold::prepare_list_items(&self.tunnels, &filtered_indices, ROW_HEIGHT);
         let footer_text = {
             let count_part = if filtered_count == total_count {
-                format!("{total_count} tunnels")
+                t!("panel.footer_tunnels", count = total_count).to_string()
             } else {
-                format!("{filtered_count} / {total_count} tunnels")
+                t!(
+                    "panel.footer_tunnels_filtered",
+                    filtered = filtered_count,
+                    total = total_count
+                )
+                .to_string()
             };
             if running_count > 0 {
-                format!("{running_count} active · {count_part}")
+                t!(
+                    "panel.footer_tunnels_active",
+                    active = running_count,
+                    count = count_part
+                )
+                .to_string()
             } else {
                 count_part
             }
@@ -345,65 +355,21 @@ impl Render for TunnelsPanel {
                         let app_for_star = app.clone();
                         let app_for_menu = app.clone();
 
-                        // One-click Start / Stop button: always visible when
-                        // running (green stop icon), smoothly fades in on card
-                        // hover when stopped (play icon).
+                        // One-click Start / Stop button using the shared
+                        // `PanelIconButton` style (smooth icon + translucent
+                        // tinted pill hover easing, matching History & Snippets
+                        // panels) with spring reveal on card hover.
                         let toggle_visible = is_running || is_highlighted;
-                        let toggle_id = ElementId::Name(format!("tunnel-panel-toggle-{i}").into());
-                        let toggle_rest_bg = if is_running {
-                            rgba((status_running_color() << 8) | 0x22)
-                        } else {
-                            rgba((btn_bg_hover() << 8) | 0x00)
-                        };
-                        let toggle_hover_bg = if is_running {
-                            rgba((term_red() << 8) | 0x2B)
-                        } else {
-                            rgba((btn_bg_hover() << 8) | 0xFF)
-                        };
+                        let toggle_wrap_id =
+                            ElementId::Name(format!("tunnel-panel-toggle-wrap-{i}").into());
                         let on_start_btn = on_start_for_row.clone();
                         let on_stop_btn = on_stop_for_row.clone();
                         let toggle_btn = div()
-                            .id(toggle_id.clone())
+                            .id(toggle_wrap_id.clone())
                             .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size_5()
-                            .rounded(RADIUS_SM)
-                            .bg(toggle_rest_bg)
                             .opacity(if toggle_visible { 1.0 } else { 0.0 })
                             .top(if toggle_visible { px(0.0) } else { px(3.0) })
-                            .when(toggle_visible, |el| {
-                                el.cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(move |_, _w, cx| {
-                                        cx.stop_propagation();
-                                        if is_running {
-                                            if let Some(ref cb) = on_stop_btn {
-                                                cb(tunnel_id, cx);
-                                            }
-                                        } else if let Some(ref cb) = on_start_btn {
-                                            cb(tunnel_id, cx);
-                                        }
-                                    })
-                            })
-                            .child(
-                                svg()
-                                    .path(if is_running {
-                                        "icons/square.svg"
-                                    } else {
-                                        "icons/play.svg"
-                                    })
-                                    .size(px(11.0))
-                                    .text_color(rgb(if is_running {
-                                        status_running_color()
-                                    } else {
-                                        text_primary()
-                                    })),
-                            )
-                            .with_transition(toggle_id)
+                            .with_transition(toggle_wrap_id)
                             .transition_when_else(
                                 toggle_visible,
                                 duration_fast(),
@@ -411,62 +377,52 @@ impl Render for TunnelsPanel {
                                 |el| el.opacity(1.0).translate_y(px(0.0)),
                                 |el| el.opacity(0.0).translate_y(px(3.0)),
                             )
-                            .transition_on_hover(
-                                duration_fast(),
-                                EASE_STANDARD,
-                                move |hovered, el| {
-                                    if *hovered && toggle_visible {
-                                        el.bg(toggle_hover_bg)
-                                    } else {
-                                        el.bg(toggle_rest_bg)
+                            .child(scaffold::panel_icon_button_colors(
+                                format!("tunnel-panel-toggle-{i}"),
+                                22.0,
+                                true,
+                                if is_running {
+                                    "icons/square.svg"
+                                } else {
+                                    "icons/play.svg"
+                                },
+                                if is_running {
+                                    status_running_color()
+                                } else {
+                                    text_muted()
+                                },
+                                if is_running {
+                                    term_red()
+                                } else {
+                                    term_green()
+                                },
+                                None,
+                                None,
+                                move |_, _w, cx| {
+                                    if !toggle_visible {
+                                        return;
+                                    }
+                                    if is_running {
+                                        if let Some(ref cb) = on_stop_btn {
+                                            cb(tunnel_id, cx);
+                                        }
+                                    } else if let Some(ref cb) = on_start_btn {
+                                        cb(tunnel_id, cx);
                                     }
                                 },
-                            );
+                            ));
 
-                        // Favorite star button with spring fade-in.
-                        let star_id = ElementId::Name(format!("tunnel-panel-star-{i}").into());
+                        // Favorite star button using the same unified panel
+                        // icon button style + spring reveal.
+                        let star_wrap_id =
+                            ElementId::Name(format!("tunnel-panel-star-wrap-{i}").into());
                         let star_visible = is_highlighted || favorite_for_star;
-                        let star_rest_bg = rgba((btn_bg_hover() << 8) | 0x00);
-                        let star_hover_bg = rgba((btn_bg_hover() << 8) | 0xFF);
                         let star_btn = div()
-                            .id(star_id.clone())
+                            .id(star_wrap_id.clone())
                             .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size_5()
-                            .rounded(RADIUS_SM)
-                            .bg(star_rest_bg)
                             .opacity(if star_visible { 1.0 } else { 0.0 })
                             .top(if star_visible { px(0.0) } else { px(3.0) })
-                            .when(star_visible, |el| {
-                                el.cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click({
-                                        let app = app_for_star.clone();
-                                        move |_e, _w, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(app) = app.clone() {
-                                                app.update(cx, |app, cx| {
-                                                    app.toggle_tunnel_favorite(tunnel_id, cx);
-                                                });
-                                            }
-                                        }
-                                    })
-                            })
-                            .child(
-                                svg()
-                                    .path("icons/star.svg")
-                                    .size(px(12.0))
-                                    .text_color(rgb(if favorite_for_star {
-                                        term_yellow()
-                                    } else {
-                                        text_muted()
-                                    })),
-                            )
-                            .with_transition(star_id)
+                            .with_transition(star_wrap_id)
                             .transition_when_else(
                                 star_visible,
                                 duration_fast(),
@@ -474,17 +430,33 @@ impl Render for TunnelsPanel {
                                 |el| el.opacity(1.0).translate_y(px(0.0)),
                                 |el| el.opacity(0.0).translate_y(px(3.0)),
                             )
-                            .transition_on_hover(
-                                duration_fast(),
-                                EASE_STANDARD,
-                                move |hovered, el| {
-                                    if *hovered && star_visible {
-                                        el.bg(star_hover_bg)
-                                    } else {
-                                        el.bg(star_rest_bg)
+                            .child(scaffold::panel_icon_button_colors(
+                                format!("tunnel-panel-star-{i}"),
+                                22.0,
+                                true,
+                                "icons/star.svg",
+                                if favorite_for_star {
+                                    term_yellow()
+                                } else {
+                                    text_muted()
+                                },
+                                term_yellow(),
+                                None,
+                                None,
+                                {
+                                    let app = app_for_star.clone();
+                                    move |_e, _w, cx| {
+                                        if !star_visible {
+                                            return;
+                                        }
+                                        if let Some(app) = app.clone() {
+                                            app.update(cx, |app, cx| {
+                                                app.toggle_tunnel_favorite(tunnel_id, cx);
+                                            });
+                                        }
                                     }
                                 },
-                            );
+                            ));
 
                         let mode_tag = is_running.then(|| {
                             if is_borrowed {

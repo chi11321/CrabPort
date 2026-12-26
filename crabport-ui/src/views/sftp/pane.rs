@@ -14,6 +14,7 @@ use gpui_animation::animation::TransitionExt;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::InputState;
 use gpui_component::scroll::Scrollbar;
+use rust_i18n::t;
 use rustc_hash::FxHashSet;
 
 use crate::color::*;
@@ -502,12 +503,12 @@ pub(crate) fn render_sftp_status_footer(entry_count: usize, selected_count: usiz
         .font_family(mono_font())
         .text_xs()
         .text_color(rgb(text_muted()))
-        .child(format!("{entry_count} items"))
+        .child(t!("sftp.footer_items", count = entry_count).to_string())
         .when(selected_count > 0, |el| {
             el.child(
                 div()
                     .text_color(rgb(term_blue()))
-                    .child(format!("{selected_count} selected")),
+                    .child(t!("sftp.footer_selected", count = selected_count).to_string()),
             )
         })
 }
