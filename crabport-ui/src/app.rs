@@ -372,6 +372,7 @@ impl CrabportApp {
         let disk_popover = cx.new(|_cx| {
             crate::views::terminal::disk_popover::DiskPopover::new(app_weak.clone())
         });
+        let split_resizes = cx.new(|_cx| crate::app::context::SplitResizeStore::default());
 
         // Read persisted hosts through the shared global store.
         let store = AppState::store(cx);
@@ -408,6 +409,7 @@ impl CrabportApp {
                 snippets_view,
                 tunnels_view,
                 history_view,
+                split_resizes,
             };
             return Self {
                 sidebar_item: parked.sidebar_item,
@@ -481,6 +483,7 @@ impl CrabportApp {
             snippets_view,
             tunnels_view,
             history_view,
+            split_resizes,
         };
 
         Self {

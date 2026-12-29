@@ -325,6 +325,33 @@ impl SplitTree {
         let ratio = ratio.clamp(0.05, 0.95);
         set_ratio_for_child(&mut self.root, pane_id, ratio);
     }
+
+    /// Update the divider ratio on the interior [`SplitNode::Split`] located at
+    /// binary tree path `split_path` (`1` = root, `path << 1` = child `a`,
+    /// `(path << 1) | 1` = child `b`). Returns `true` if a split existed there.
+    pub fn set_ratio_at_path(&mut self, split_path: u64, ratio: f32) -> bool {
+        if split_path == 0 {
+            return false;
+        }
+        let ratio = ratio.clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+        let depth = 63 - split_path.leading_zeros();
+        let mut cursor = &mut self.root;
+        for shift in (0..depth).rev() {
+            let go_right = ((split_path >> shift) & 1) != 0;
+            match cursor {
+                SplitNode::Split { a, b, .. } => {
+                    cursor = if go_right { b.as_mut() } else { a.as_mut() };
+                }
+                SplitNode::Pane(_) => return false,
+            }
+        }
+        if let SplitNode::Split { ratio: r, .. } = cursor {
+            *r = ratio;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Replace the `target` Pane node inside `tree` with a `Split` placing
@@ -483,5 +510,29 @@ mod tests {
         assert_eq!(collapsed.pane_ids(), vec![10]);
         assert!(!collapsed.sync_input);
         assert_eq!(collapsed.active_pane, 10);
+    }
+
+    #[test]
+    fn set_ratio_at_path_updates_nested_split_nodes_precisely() {
+        let mut tree = SplitTree::single(1);
+        tree.split_target(1, SplitDir::Vertical, 2); // root (path = 1): Split(1, 2)
+        tree.split_target(2, SplitDir::Horizontal, 3); // path = 3 (0b11): Split(2, 3)
+
+        assert!(tree.set_ratio_at_path(1, 0.72));
+        assert!(tree.set_ratio_at_path(3, 0.30));
+        assert!(!tree.set_ratio_at_path(2, 0.40)); // leaf pane 1 -> false
+
+        match &tree.root {
+            SplitNode::Split { ratio, b, .. } => {
+                assert!((*ratio - 0.72).abs() < 1e-4);
+                match b.as_ref() {
+                    SplitNode::Split { ratio: inner, .. } => {
+                        assert!((*inner - 0.30).abs() < 1e-4);
+                    }
+                    _ => panic!("expected inner split at path 3"),
+                }
+            }
+            _ => panic!("expected root split"),
+        }
     }
 }

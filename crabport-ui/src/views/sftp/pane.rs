@@ -735,47 +735,16 @@ impl RenderOnce for SftpPathHighlight {
 // Row visuals
 // ---------------------------------------------------------------------------
 
-#[derive(IntoElement)]
-struct AnimatedSelectionBar {
-    id: ElementId,
-    selected: bool,
-}
-
-impl RenderOnce for AnimatedSelectionBar {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let sample = Presence::new(self.id, self.selected, duration_moderate(), SPRING_TACTILE)
-            .sample(window, cx);
-        if !sample.is_mounted() {
-            // Keep `.absolute().size_0()` even when unmounted so the element
-            // stays out of the parent row's `flex_row().gap_2()` flow and never
-            // shifts the row's icon/label horizontally on select or deselect.
-            return div().absolute().size_0().into_any_element();
-        }
-        let p = sample.progress;
-        // Expand vertically from the center (`10px -> 3px` top/bottom inset)
-        // so selecting a file pops the blue accent pill crisply into place.
-        let inset = 10.0 - 7.0 * p;
-        div()
-            .absolute()
-            .top(px(inset))
-            .bottom(px(inset))
-            .left(px(1.0))
-            .w(px(3.0))
-            .rounded_full()
-            .bg(rgb(term_blue()))
-            .opacity(p)
-            .into_any_element()
-    }
-}
-
 /// Animated blue accent pill on the left edge of a selected row. Expands
 /// smoothly from the vertical center on select and retracts cleanly on
-/// deselect without allocating an `AnimatedWrapper`.
+/// deselect via the shared [`crate::components::active_pill::ActivePill`].
 pub(crate) fn render_selection_bar(bar_id: String, is_selected: bool) -> impl IntoElement {
-    AnimatedSelectionBar {
-        id: ElementId::Name(SharedString::from(bar_id)),
-        selected: is_selected,
-    }
+    crate::components::active_pill::ActivePill::inset(
+        ElementId::Name(SharedString::from(bar_id)),
+        is_selected,
+        10.0,
+        3.0,
+    )
 }
 
 /// Attach the shared visual tail to an SFTP tab file row, matching the
