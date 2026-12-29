@@ -39,11 +39,12 @@ gpui = { version = "0.3", default-features = false }
 gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
 gpui-component = "1.1"
 
-[build-dependencies]
 # Embed `app-icon.ico` into the .exe so Windows shows our icon in the
 # taskbar / explorer / alt-tab switcher instead of the default Rust logo.
-# On non-Windows targets `build.rs` is a no-op and embed-resource is unused,
-# but it's cheap to keep in the build-dep list.
+# Scoped to Windows hosts: `build.rs` only calls it under
+# `cfg(target_os = "windows")`, so declaring it unconditionally trips the
+# `cargo::unused_dependencies` lint on macOS / Linux.
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
 
 [profile.release]
