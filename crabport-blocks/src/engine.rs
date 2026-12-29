@@ -1,4 +1,4 @@
-//! Headless Warp block engine (`WarpEngine`) — manages command blocks,
+//! Headless Blocks block engine (`BlockEngine`) — manages command blocks,
 //! live grid capture, OSC 133 + heuristic completion detection, prompt CWD
 //! extraction, and history cycling.
 
@@ -13,12 +13,12 @@ use alacritty_terminal::{
 };
 use crabport_terminal::terminal::TerminalSession;
 
-use crate::bridge::PendingExternalWarpBlock;
+use crate::bridge::PendingExternalBlock;
 use crate::prompt::{extract_cwd_from_prompt, line_matches_echoed_command, row_looks_like_prompt};
-use crate::types::{WarpBlock, WarpBlockStatus, WarpLine, WarpSpan};
+use crate::types::{CommandBlock, BlockStatus, BlockLine, BlockSpan};
 
 /// Maximum retained command blocks per terminal pane.
-pub const MAX_WARP_BLOCKS: usize = 100;
+pub const MAX_BLOCKS: usize = 100;
 /// Maximum lines captured per block (guards against runaway `cat` floods).
 pub const MAX_LINES_PER_BLOCK: usize = 2000;
 /// Idle settle window before heuristic prompt detection marks a block complete.
@@ -26,28 +26,28 @@ const PROMPT_SETTLE_IDLE: Duration = Duration::from_millis(140);
 /// Minimum elapsed time before silent commands (e.g. `cd`, `mkdir`) can settle.
 const SILENT_CMD_SETTLE_MIN: Duration = Duration::from_millis(180);
 
-/// Configurable runtime preferences passed from `crabport-core`'s `WarpConfig`
-/// into [`WarpEngine`] (keeps `crabport-warp` free of config-file coupling).
+/// Configurable runtime preferences passed from `crabport-core`'s `BlocksConfig`
+/// into [`BlockEngine`] (keeps `crabport-blocks` free of config-file coupling).
 #[derive(Clone, Copy, Debug)]
-pub struct WarpEnginePrefs {
+pub struct BlockEnginePrefs {
     pub max_blocks: usize,
     pub auto_collapse_previous: bool,
     pub auto_collapse_line_threshold: usize,
 }
 
-impl Default for WarpEnginePrefs {
+impl Default for BlockEnginePrefs {
     fn default() -> Self {
         Self {
-            max_blocks: MAX_WARP_BLOCKS,
+            max_blocks: MAX_BLOCKS,
             auto_collapse_previous: false,
             auto_collapse_line_threshold: 0,
         }
     }
 }
 
-/// Pure-Rust per-pane Warp engine state (zero GPUI dependency).
-pub struct WarpEngine {
-    pub blocks: Vec<WarpBlock>,
+/// Pure-Rust per-pane Blocks engine state (zero GPUI dependency).
+pub struct BlockEngine {
+    pub blocks: Vec<CommandBlock>,
     next_block_id: u64,
     pub selected_block: Option<u64>,
     history_cursor: Option<usize>,
@@ -61,13 +61,13 @@ pub struct WarpEngine {
     last_prompt_scan_rev: u64,
 }
 
-impl Default for WarpEngine {
+impl Default for BlockEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl WarpEngine {
+impl BlockEngine {
     pub fn new() -> Self {
         Self {
             blocks: Vec::new(),
@@ -85,7 +85,7 @@ impl WarpEngine {
     pub fn has_running_block(&self) -> bool {
         self.blocks
             .last()
-            .is_some_and(|b| b.status == WarpBlockStatus::Running)
+            .is_some_and(|b| b.status == BlockStatus::Running)
     }
 
     /// Commands executed in this session (oldest → newest), used to rank
@@ -94,7 +94,7 @@ impl WarpEngine {
         self.blocks.iter().map(|b| b.command.clone()).collect()
     }
 
-    /// Submit a command from the Warp composer (or a block's Re-run button).
+    /// Submit a command from the Blocks composer (or a block's Re-run button).
     /// Returns the exact bytes written to the PTY so the caller can broadcast
     /// them to sibling panes when Sync Input is enabled.
     pub fn submit_command(
@@ -103,24 +103,24 @@ impl WarpEngine {
         cwd_hint: Option<&str>,
         session: &Arc<TerminalSession>,
     ) -> Option<Vec<u8>> {
-        self.submit_command_with_prefs(raw_cmd, cwd_hint, session, WarpEnginePrefs::default())
+        self.submit_command_with_prefs(raw_cmd, cwd_hint, session, BlockEnginePrefs::default())
     }
 
-    /// Submit a command honoring user Warp preferences (`max_blocks`,
+    /// Submit a command honoring user Blocks preferences (`max_blocks`,
     /// `auto_collapse_previous`).
     pub fn submit_command_with_prefs(
         &mut self,
         raw_cmd: &str,
         cwd_hint: Option<&str>,
         session: &Arc<TerminalSession>,
-        prefs: WarpEnginePrefs,
+        prefs: BlockEnginePrefs,
     ) -> Option<Vec<u8>> {
         let cmd = raw_cmd.trim();
         if cmd.is_empty() {
             return None;
         }
 
-        // Handle `clear` / `cls` cleanly by wiping prior Warp blocks while still
+        // Handle `clear` / `cls` cleanly by wiping prior Blocks blocks while still
         // forwarding the command to the real PTY.
         let lower = cmd.to_ascii_lowercase();
         let is_clear = lower == "clear" || lower == "cls" || lower == "clear-host";
@@ -128,8 +128,8 @@ impl WarpEngine {
         // Finalize any still-running prior block before launching a new one.
         let now = Instant::now();
         if let Some(prev) = self.blocks.last_mut() {
-            if prev.status == WarpBlockStatus::Running {
-                prev.status = WarpBlockStatus::Done;
+            if prev.status == BlockStatus::Running {
+                prev.status = BlockStatus::Done;
                 prev.finished_at = Some(now);
             }
             if prefs.auto_collapse_previous && !is_clear {
@@ -156,13 +156,13 @@ impl WarpEngine {
         if !is_clear {
             let id = self.next_block_id;
             self.next_block_id = self.next_block_id.wrapping_add(1);
-            self.blocks.push(WarpBlock {
+            self.blocks.push(CommandBlock {
                 id,
                 command: cmd.to_string(),
                 cwd,
                 started_at: now,
                 finished_at: None,
-                status: WarpBlockStatus::Running,
+                status: BlockStatus::Running,
                 lines: Vec::new(),
                 collapsed: false,
                 start_abs_line,
@@ -187,7 +187,7 @@ impl WarpEngine {
         self.history_draft.clear();
 
         // Record in CrabPort's persistent command history right away so
-        // Up/Down and the History panel see Warp commands immediately.
+        // Up/Down and the History panel see Blocks commands immediately.
         session.record_history_command(cmd);
 
         let normalized = cmd.replace("\r\n", "\n");
@@ -205,15 +205,15 @@ impl WarpEngine {
         Some(bytes)
     }
 
-    /// Clear all rendered Warp blocks without killing the shell session.
+    /// Clear all rendered Blocks blocks without killing the shell session.
     pub fn clear_blocks(&mut self) {
         self.blocks.clear();
         self.selected_block = None;
     }
 
     /// Adopt commands queued out-of-band (e.g. from AI `terminal_run`) as live
-    /// Warp Command Blocks so AI actions appear natively in the block feed.
-    pub fn adopt_external_blocks(&mut self, pending: Vec<PendingExternalWarpBlock>) -> bool {
+    /// Blocks Command Blocks so AI actions appear natively in the block feed.
+    pub fn adopt_external_blocks(&mut self, pending: Vec<PendingExternalBlock>) -> bool {
         if pending.is_empty() {
             return false;
         }
@@ -230,9 +230,9 @@ impl WarpEngine {
                 continue;
             }
             if let Some(prev) = self.blocks.last_mut()
-                && prev.status == WarpBlockStatus::Running
+                && prev.status == BlockStatus::Running
             {
-                prev.status = WarpBlockStatus::Done;
+                prev.status = BlockStatus::Done;
                 prev.finished_at = Some(now);
             }
             let id = self.next_block_id;
@@ -242,13 +242,13 @@ impl WarpEngine {
             } else {
                 ext.cwd
             };
-            self.blocks.push(WarpBlock {
+            self.blocks.push(CommandBlock {
                 id,
                 command: cmd.to_string(),
                 cwd,
                 started_at: ext.started_at,
                 finished_at: None,
-                status: WarpBlockStatus::Running,
+                status: BlockStatus::Running,
                 lines: Vec::new(),
                 collapsed: false,
                 start_abs_line: ext.start_abs_line,
@@ -260,8 +260,8 @@ impl WarpEngine {
                 saw_output: false,
                 saw_alt_screen: false,
             });
-            if self.blocks.len() > MAX_WARP_BLOCKS {
-                let overflow = self.blocks.len() - MAX_WARP_BLOCKS;
+            if self.blocks.len() > MAX_BLOCKS {
+                let overflow = self.blocks.len() - MAX_BLOCKS;
                 self.blocks.drain(0..overflow);
             }
             self.selected_block = Some(id);
@@ -327,7 +327,7 @@ impl WarpEngine {
         &mut self,
         session: &Arc<TerminalSession>,
         default_bg: u32,
-        prefs: WarpEnginePrefs,
+        prefs: BlockEnginePrefs,
         resolve_color: impl Fn(&Color) -> u32,
     ) -> bool {
         let now = Instant::now();
@@ -353,7 +353,7 @@ impl WarpEngine {
         let Some(block) = self.blocks.last_mut() else {
             return false;
         };
-        if block.status != WarpBlockStatus::Running {
+        if block.status != BlockStatus::Running {
             return false;
         }
 
@@ -420,7 +420,7 @@ impl WarpEngine {
             {
                 captured.pop();
             } else if prompt_on_prev {
-                while captured.last().is_some_and(WarpLine::is_blank) {
+                while captured.last().is_some_and(BlockLine::is_blank) {
                     captured.pop();
                 }
                 if let Some(last) = captured.last()
@@ -430,7 +430,7 @@ impl WarpEngine {
                 }
             }
         }
-        while captured.last().is_some_and(WarpLine::is_blank) {
+        while captured.last().is_some_and(BlockLine::is_blank) {
             captured.pop();
         }
 
@@ -471,9 +471,9 @@ impl WarpEngine {
         if finished {
             block.finished_at = Some(now);
             block.status = match session.osc_last_exit_code() {
-                Some(0) => WarpBlockStatus::Success,
-                Some(code) => WarpBlockStatus::Failed(code),
-                None => WarpBlockStatus::Done,
+                Some(0) => BlockStatus::Success,
+                Some(code) => BlockStatus::Failed(code),
+                None => BlockStatus::Done,
             };
             if prefs.auto_collapse_line_threshold > 0
                 && block.lines.len() >= prefs.auto_collapse_line_threshold
@@ -565,7 +565,7 @@ fn snapshot_styled_block_lines(
     start_abs_line: i64,
     default_bg: u32,
     resolve_color: &impl Fn(&Color) -> u32,
-) -> (Vec<WarpLine>, String, Option<String>, i64) {
+) -> (Vec<BlockLine>, String, Option<String>, i64) {
     session.with_term(|term| {
         let grid = term.grid();
         let history_size = grid.history_size() as i64;
@@ -587,7 +587,7 @@ fn snapshot_styled_block_lines(
                 continue;
             }
             let row = &grid[Line(grid_row)];
-            let mut spans: Vec<WarpSpan> = Vec::new();
+            let mut spans: Vec<BlockSpan> = Vec::new();
             let mut row_plain = String::new();
 
             for col in 0..cols {
@@ -643,7 +643,7 @@ fn snapshot_styled_block_lines(
                             row_plain.push(zc);
                         }
                     }
-                    spans.push(WarpSpan {
+                    spans.push(BlockSpan {
                         text,
                         fg,
                         bg,
@@ -674,7 +674,7 @@ fn snapshot_styled_block_lines(
                 prev_plain = Some(row_plain.trim_end().to_string());
             }
 
-            lines.push(WarpLine { spans });
+            lines.push(BlockLine { spans });
         }
 
         (lines, cursor_plain, prev_plain, current_abs)
@@ -687,7 +687,7 @@ mod tests {
 
     #[test]
     fn history_navigation_cycles_and_restores_draft() {
-        let mut engine = WarpEngine::new();
+        let mut engine = BlockEngine::new();
         let history = vec![
             "cargo test".to_string(),
             "git status".to_string(),
@@ -725,18 +725,18 @@ mod tests {
         let session = Arc::new(TerminalSession::new(backend, 80, 24));
         session.feed_escape(b"root@server:~# ");
 
-        let mut engine = WarpEngine::new();
+        let mut engine = BlockEngine::new();
         engine.submit_command_with_prefs(
             "pwd",
             Some("~"),
             &session,
-            WarpEnginePrefs::default(),
+            BlockEnginePrefs::default(),
         );
 
         // Simulate remote SSH echoing `pwd`, outputting `/root`, and returning prompt.
         session.feed_escape(b"pwd\r\n/root\r\nroot@server:~# ");
 
-        let _ = engine.sync_from_session(&session, 0x000000, WarpEnginePrefs::default(), |_| {
+        let _ = engine.sync_from_session(&session, 0x000000, BlockEnginePrefs::default(), |_| {
             0xFFFFFF
         });
 
@@ -750,12 +750,12 @@ mod tests {
         let session = Arc::new(TerminalSession::new(backend, 40, 24));
         session.feed_escape(b"PS C:\\Users\\dev> ");
 
-        let mut engine = WarpEngine::new();
+        let mut engine = BlockEngine::new();
         engine.submit_command_with_prefs(
             "echo hi",
             None,
             &session,
-            WarpEnginePrefs::default(),
+            BlockEnginePrefs::default(),
         );
 
         // Simulate output `hi` followed by a 2-line wrapped PowerShell prompt.
@@ -763,7 +763,7 @@ mod tests {
             b"echo hi\r\nhi\r\nPS C:\\Users\\dev\\very\\long\\project\\dir\\sub> ",
         );
 
-        let _ = engine.sync_from_session(&session, 0x000000, WarpEnginePrefs::default(), |_| {
+        let _ = engine.sync_from_session(&session, 0x000000, BlockEnginePrefs::default(), |_| {
             0xFFFFFF
         });
 

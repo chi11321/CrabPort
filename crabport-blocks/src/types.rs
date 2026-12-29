@@ -1,21 +1,21 @@
-//! Core Warp Mode data types shared between the engine, AI bridge, and UI.
+//! Core Blocks mode data types shared between the engine, AI bridge, and UI.
 
 use std::time::{Duration, Instant};
 
 /// Message broadcast to sibling panes in the same tab when Sync Input is on
-/// and Warp Mode is active (command submission & interrupts reuse
-/// `write_synced_bytes` so even mixed classic/Warp panes stay in sync).
+/// and Blocks mode is active (command submission & interrupts reuse
+/// `write_synced_bytes` so even mixed classic/Blocks panes stay in sync).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WarpSyncMsg {
-    /// Mirror live composer text across sibling Warp input bars.
+pub enum BlockSyncMsg {
+    /// Mirror live composer text across sibling Blocks input bars.
     Draft(String),
     /// Mirror `Clear Blocks` (`Ctrl+L` / trash button) across sibling panes.
     Clear,
 }
 
-/// Lifecycle state of a single Warp command block.
+/// Lifecycle state of a single command block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WarpBlockStatus {
+pub enum BlockStatus {
     Running,
     Success,
     Failed(i32),
@@ -24,7 +24,7 @@ pub enum WarpBlockStatus {
 
 /// A contiguous run of terminal cells sharing identical ANSI styling.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WarpSpan {
+pub struct BlockSpan {
     pub text: String,
     pub fg: u32,
     pub bg: Option<u32>,
@@ -35,11 +35,11 @@ pub struct WarpSpan {
 
 /// One ANSI-styled output line captured from the terminal grid.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WarpLine {
-    pub spans: Vec<WarpSpan>,
+pub struct BlockLine {
+    pub spans: Vec<BlockSpan>,
 }
 
-impl WarpLine {
+impl BlockLine {
     pub fn plain_text(&self) -> String {
         let mut s = String::new();
         for span in &self.spans {
@@ -55,14 +55,14 @@ impl WarpLine {
 
 /// One executed command + its live or completed ANSI-colored output.
 #[derive(Clone, Debug)]
-pub struct WarpBlock {
+pub struct CommandBlock {
     pub id: u64,
     pub command: String,
     pub cwd: String,
     pub started_at: Instant,
     pub finished_at: Option<Instant>,
-    pub status: WarpBlockStatus,
-    pub lines: Vec<WarpLine>,
+    pub status: BlockStatus,
+    pub lines: Vec<BlockLine>,
     pub collapsed: bool,
     pub(crate) start_abs_line: i64,
     pub(crate) start_osc_seq: u64,
@@ -74,11 +74,11 @@ pub struct WarpBlock {
     pub(crate) saw_alt_screen: bool,
 }
 
-impl WarpBlock {
+impl CommandBlock {
     pub fn plain_output(&self) -> String {
         self.lines
             .iter()
-            .map(WarpLine::plain_text)
+            .map(BlockLine::plain_text)
             .collect::<Vec<_>>()
             .join("\n")
     }

@@ -1,4 +1,4 @@
-//! Installed-command discovery for filtering Warp command completions to
+//! Installed-command discovery for filtering Blocks command completions to
 //! executables and shell built-ins that actually exist on the current machine
 //! (local host `PATH` or remote SSH host `$PATH`).
 
@@ -189,14 +189,14 @@ pub fn local_available_commands() -> Arc<AvailableCommands> {
     scanned
 }
 
-/// Pre-scan local `PATH` on a background thread so the first Warp keystroke has
+/// Pre-scan local `PATH` on a background thread so the first Blocks keystroke has
 /// zero filesystem latency.
 pub fn warm_local_available_commands() {
     if local_store().read().is_some() {
         return;
     }
     std::thread::Builder::new()
-        .name("warp-path-scan".to_string())
+        .name("blocks-path-scan".to_string())
         .spawn(|| {
             let _ = local_available_commands();
         })

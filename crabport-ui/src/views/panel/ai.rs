@@ -325,12 +325,12 @@ impl AgentSession for UiAgentSession {
         self.active.handles.session.dump_text(lines)
     }
 
-    fn dump_warp_blocks(&self, lines: usize) -> Option<String> {
-        let warp_on = config::with(|cfg| cfg.appearance.terminal.warp_mode);
-        if !warp_on || self.active.handles.session.alt_screen_active() {
+    fn dump_command_blocks(&self, lines: usize) -> Option<String> {
+        let blocks_on = config::with(|cfg| cfg.appearance.terminal.block_mode);
+        if !blocks_on || self.active.handles.session.alt_screen_active() {
             return None;
         }
-        self.active.handles.warp_bridge.format_blocks_for_ai(lines)
+        self.active.handles.blocks_bridge.format_blocks_for_ai(lines)
     }
 
     fn try_dump_text(&self, lines: usize) -> Option<String> {
@@ -342,8 +342,8 @@ impl AgentSession for UiAgentSession {
     }
 
     fn write_raw(&self, data: &[u8]) {
-        let warp_on = config::with(|cfg| cfg.appearance.terminal.warp_mode);
-        if warp_on
+        let blocks_on = config::with(|cfg| cfg.appearance.terminal.block_mode);
+        if blocks_on
             && !self.active.handles.session.alt_screen_active()
             && (data.ends_with(b"\r") || data.ends_with(b"\n"))
             && let Ok(text) = std::str::from_utf8(data)
@@ -351,7 +351,7 @@ impl AgentSession for UiAgentSession {
             let cmd = text.trim_end_matches(['\r', '\n']);
             if !cmd.trim().is_empty() {
                 let session = &self.active.handles.session;
-                self.active.handles.warp_bridge.queue_external_command(
+                self.active.handles.blocks_bridge.queue_external_command(
                     cmd.to_string(),
                     self.active.handles.cwd.clone().unwrap_or_default(),
                     session.monotonic_cursor_line(),

@@ -1,30 +1,30 @@
-//! Thread-safe bridge between a pane's [`crate::engine::WarpEngine`] and
+//! Thread-safe bridge between a pane's [`crate::engine::BlockEngine`] and
 //! `crabport-agent` so AI `terminal_read` receives structured command blocks
-//! and AI `terminal_run` materializes live Warp blocks on screen.
+//! and AI `terminal_run` materializes live command blocks on screen.
 
 use std::time::Instant;
 
-use crate::types::{WarpBlock, WarpBlockStatus};
+use crate::types::{BlockStatus, CommandBlock};
 
-/// Compact, cx-free summary of one Warp block shared with the AI agent so
+/// Compact, cx-free summary of one command block shared with the AI agent so
 /// `terminal_read` receives structured command/status/output blocks instead of
 /// raw scrollback noise.
 #[derive(Clone, Debug)]
-pub struct WarpBlockAiSummary {
+pub struct BlockAiSummary {
     pub id: u64,
     pub command: String,
     pub cwd: String,
-    pub status: WarpBlockStatus,
+    pub status: BlockStatus,
     pub duration: String,
     pub output: String,
     pub selected: bool,
 }
 
 /// Command injected into the PTY out-of-band (e.g. by the AI agent's
-/// `terminal_run` tool) that should materialize as a live Warp Command Block
+/// `terminal_run` tool) that should materialize as a live command block
 /// on the next frame.
 #[derive(Clone, Debug)]
-pub struct PendingExternalWarpBlock {
+pub struct PendingExternalBlock {
     pub command: String,
     pub cwd: String,
     pub start_abs_line: i64,
@@ -34,28 +34,28 @@ pub struct PendingExternalWarpBlock {
 }
 
 #[derive(Default)]
-struct WarpAiBridgeInner {
-    blocks: Vec<WarpBlockAiSummary>,
-    pending_external: Vec<PendingExternalWarpBlock>,
+struct BlockAiBridgeInner {
+    blocks: Vec<BlockAiSummary>,
+    pending_external: Vec<PendingExternalBlock>,
 }
 
-/// Cx-free shared bridge between a pane's [`crate::engine::WarpEngine`] and
+/// Cx-free shared bridge between a pane's [`crate::engine::BlockEngine`] and
 /// the AI agent's terminal handles.
 #[derive(Default)]
-pub struct WarpAiBridge {
-    inner: parking_lot::Mutex<WarpAiBridgeInner>,
+pub struct BlockAiBridge {
+    inner: parking_lot::Mutex<BlockAiBridgeInner>,
 }
 
-impl WarpAiBridge {
+impl BlockAiBridge {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Refresh the AI-readable snapshot of the pane's current Warp blocks.
-    pub fn sync_snapshot(&self, blocks: &[WarpBlock], selected_block: Option<u64>) {
-        let summaries: Vec<WarpBlockAiSummary> = blocks
+    /// Refresh the AI-readable snapshot of the pane's current command blocks.
+    pub fn sync_snapshot(&self, blocks: &[CommandBlock], selected_block: Option<u64>) {
+        let summaries: Vec<BlockAiSummary> = blocks
             .iter()
-            .map(|b| WarpBlockAiSummary {
+            .map(|b| BlockAiSummary {
                 id: b.id,
                 command: b.command.clone(),
                 cwd: b.cwd.clone(),
@@ -69,7 +69,7 @@ impl WarpAiBridge {
     }
 
     /// Queue a command executed via `terminal_run` so the pane adopts it as a
-    /// live Warp Command Block on the next frame.
+    /// live command block on the next frame.
     pub fn queue_external_command(
         &self,
         command: String,
@@ -81,7 +81,7 @@ impl WarpAiBridge {
         self.inner
             .lock()
             .pending_external
-            .push(PendingExternalWarpBlock {
+            .push(PendingExternalBlock {
                 command,
                 cwd,
                 start_abs_line,
@@ -92,13 +92,13 @@ impl WarpAiBridge {
     }
 
     /// Drain any externally queued commands for adoption into the engine.
-    pub fn take_external_commands(&self) -> Vec<PendingExternalWarpBlock> {
+    pub fn take_external_commands(&self) -> Vec<PendingExternalBlock> {
         std::mem::take(&mut self.inner.lock().pending_external)
     }
 
-    /// Format recent Warp blocks into a structured, low-noise transcript for
+    /// Format recent command blocks into a structured, low-noise transcript for
     /// the AI agent's `terminal_read` tool, capped to approximately `max_lines`.
-    /// Returns `None` when no Warp blocks exist yet so the caller falls back
+    /// Returns `None` when no blocks exist yet so the caller falls back
     /// to raw `session.dump_text`.
     pub fn format_blocks_for_ai(&self, max_lines: usize) -> Option<String> {
         let guard = self.inner.lock();
@@ -111,10 +111,10 @@ impl WarpAiBridge {
 
         for b in guard.blocks.iter().rev() {
             let status_str = match b.status {
-                WarpBlockStatus::Running => "running".to_string(),
-                WarpBlockStatus::Success => "exit 0".to_string(),
-                WarpBlockStatus::Failed(code) => format!("exit {code}"),
-                WarpBlockStatus::Done => "done".to_string(),
+                BlockStatus::Running => "running".to_string(),
+                BlockStatus::Success => "exit 0".to_string(),
+                BlockStatus::Failed(code) => format!("exit {code}"),
+                BlockStatus::Done => "done".to_string(),
             };
             let mut meta = vec![format!("Block #{}", b.id)];
             if b.selected {
@@ -163,24 +163,24 @@ impl WarpAiBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::WarpEngine;
-    use crate::types::{WarpLine, WarpSpan};
+    use crate::engine::BlockEngine;
+    use crate::types::{BlockLine, BlockSpan};
 
     #[test]
     fn bridge_formats_structured_blocks_and_adopts_external() {
-        let bridge = WarpAiBridge::new();
+        let bridge = BlockAiBridge::new();
         assert_eq!(bridge.format_blocks_for_ai(50), None);
 
         bridge.queue_external_command("uname -a".to_string(), "/root".to_string(), 10, 2, 7);
         let pending = bridge.take_external_commands();
         assert_eq!(pending.len(), 1);
 
-        let mut engine = WarpEngine::new();
+        let mut engine = BlockEngine::new();
         assert!(engine.adopt_external_blocks(pending));
         assert_eq!(engine.blocks.len(), 1);
-        engine.blocks[0].status = WarpBlockStatus::Success;
-        engine.blocks[0].lines = vec![WarpLine {
-            spans: vec![WarpSpan {
+        engine.blocks[0].status = BlockStatus::Success;
+        engine.blocks[0].lines = vec![BlockLine {
+            spans: vec![BlockSpan {
                 text: "Linux host 6.8.0".to_string(),
                 fg: 0xffffff,
                 bg: None,

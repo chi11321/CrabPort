@@ -913,7 +913,7 @@ pub struct TerminalSession {
     /// text extraction is 400 heap-allocated lines per poll.
     grid_rev: Arc<AtomicU64>,
     /// Lock-free mirror of `TermMode::ALT_SCREEN`, updated on every PTY chunk
-    /// so UI key contexts and Warp Mode auto-passthrough never stall on `term`.
+    /// so UI key contexts and Blocks mode auto-passthrough never stall on `term`.
     alt_screen: Arc<AtomicBool>,
     /// Lock-free mirror of `TermMode::BRACKETED_PASTE`, updated on every PTY
     /// chunk so Paste wraps clipboard text cleanly for Vim/Neovim.
@@ -1307,13 +1307,13 @@ impl TerminalSession {
         (v != i32::MIN).then_some(v)
     }
 
-    /// Clear the cached OSC 133 exit code before launching a new Warp block.
+    /// Clear the cached OSC 133 exit code before launching a new command block.
     pub fn clear_osc_exit_code(&self) {
         self.osc_last_exit_code.store(i32::MIN, Ordering::Release);
     }
 
     /// Monotonic cursor row (`history_size + cursor.line`) for tracking command
-    /// block boundaries in Warp Mode.
+    /// block boundaries in Blocks mode.
     pub fn monotonic_cursor_line(&self) -> i64 {
         self.with_term(|term| {
             let grid = term.grid();
@@ -1321,7 +1321,7 @@ impl TerminalSession {
         })
     }
 
-    /// Explicitly record a command in history (used by Warp Mode's input
+    /// Explicitly record a command in history (used by Blocks mode's input
     /// composer so submitted commands enter history immediately with exact text).
     pub fn record_history_command(&self, raw_cmd: &str) {
         let cmd = raw_cmd.trim();
@@ -1348,7 +1348,7 @@ impl TerminalSession {
         }
     }
 
-    /// Scan PTY output for FinalTerm / iTerm2 / Warp `OSC 133` shell
+    /// Scan PTY output for FinalTerm / iTerm2 / shell-integration `OSC 133`
     /// integration markers (`\x1b]133;A\x07`, `\x1b]133;D;<code>\x07`, or ST
     /// `\x1b\\`-terminated equivalents).
     pub(crate) fn scan_osc_133(

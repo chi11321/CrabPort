@@ -1340,6 +1340,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabport-blocks"
+version = "0.1.6"
+dependencies = [
+ "alacritty_terminal",
+ "crabport-terminal",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "crabport-core"
 version = "0.1.6"
 dependencies = [
@@ -1476,13 +1488,13 @@ dependencies = [
  "chrono",
  "crabport-agent",
  "crabport-ai",
+ "crabport-blocks",
  "crabport-core",
  "crabport-serial",
  "crabport-sftp",
  "crabport-ssh",
  "crabport-telnet",
  "crabport-terminal",
- "crabport-warp",
  "dirs",
  "flate2",
  "fs2",
@@ -1506,18 +1518,6 @@ dependencies = [
  "tracing",
  "ureq",
  "windows 0.61.3",
-]
-
-[[package]]
-name = "crabport-warp"
-version = "0.1.6"
-dependencies = [
- "alacritty_terminal",
- "crabport-terminal",
- "parking_lot",
- "serde",
- "serde_json",
- "toml 0.8.23",
 ]
 
 [[package]]

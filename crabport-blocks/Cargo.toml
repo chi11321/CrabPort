@@ -1,5 +1,5 @@
 [package]
-name = "crabport-warp"
+name = "crabport-blocks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,8 +1,8 @@
-//! GPUI presentation layer for Warp-style command-block mode.
+//! GPUI presentation layer for Blocks-style command-block mode.
 //!
 //! All headless state, prompt/CWD parsing, command completion, and AI bridge
-//! logic live in the standalone [`crabport_warp`] crate; this module wraps
-//! [`WarpEngine`] + [`CompletionEngine`] with GPUI input, scroll, selectable
+//! logic live in the standalone [`crabport_blocks`] crate; this module wraps
+//! [`BlockEngine`] + [`CompletionEngine`] with GPUI input, scroll, selectable
 //! ANSI output, tooltips, and declarative animations.
 
 use std::collections::HashMap;
@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crabport_terminal::terminal::TerminalSession;
-pub use crabport_warp::{
+pub use crabport_blocks::{
     AvailableCommands, CompletionContext, CompletionEngine, CompletionItem, CompletionKind,
-    PendingExternalWarpBlock, RemoteEntryHint, WarpAiBridge, WarpBlock, WarpBlockAiSummary,
-    WarpBlockStatus, WarpEngine, WarpEnginePrefs, WarpLine, WarpSpan, WarpSyncMsg,
+    PendingExternalBlock, RemoteEntryHint, BlockAiBridge, CommandBlock, BlockAiSummary,
+    BlockStatus, BlockEngine, BlockEnginePrefs, BlockLine, BlockSpan, BlockSyncMsg,
     build_remote_commands_probe, build_remote_ls_command, local_available_commands,
     parse_ls_1ap_output, parse_remote_commands_output, preserve_indent_spaces,
 };
@@ -43,12 +43,12 @@ use crate::views::terminal::fonts::{font_family, palette};
 
 /// Maximum lines rendered inside one expanded block card in the UI.
 const MAX_RENDERED_LINES_PER_BLOCK: usize = 300;
-const WARP_TOP_PAD_SINGLE: f32 = 12.0;
-const WARP_TOP_PAD_MULTI: f32 = 34.0;
+const BLOCKS_TOP_PAD_SINGLE: f32 = 12.0;
+const BLOCKS_TOP_PAD_MULTI: f32 = 34.0;
 
-/// Active mouse text selection inside a single Warp command block's output.
+/// Active mouse text selection inside a single Blocks command block's output.
 #[derive(Clone, Debug)]
-pub struct WarpOutputSelection {
+pub struct BlockOutputSelection {
     pub block_id: u64,
     pub anchor: usize,
     pub head: usize,
@@ -56,7 +56,7 @@ pub struct WarpOutputSelection {
     pub text: SharedString,
 }
 
-impl WarpOutputSelection {
+impl BlockOutputSelection {
     pub fn range(&self) -> Range<usize> {
         let len = self.text.len();
         let a = self.anchor.min(len);
@@ -81,9 +81,9 @@ impl WarpOutputSelection {
     }
 }
 
-/// Mouse selection lifecycle event emitted by [`WarpSelectableOutput`].
+/// Mouse selection lifecycle event emitted by [`BlockSelectableOutput`].
 #[derive(Clone, Debug)]
-pub enum WarpOutputSelEvent {
+pub enum BlockOutputSelEvent {
     Begin {
         block_id: u64,
         anchor: usize,
@@ -100,14 +100,14 @@ pub enum WarpOutputSelEvent {
     },
 }
 
-/// Per-pane Warp Mode controller state stored inside [`super::TerminalView`].
-pub struct WarpState {
-    pub engine: WarpEngine,
+/// Per-pane Blocks Mode controller state stored inside [`super::TerminalView`].
+pub struct BlocksState {
+    pub engine: BlockEngine,
     pub completion: CompletionEngine,
     pub input_state: Option<Entity<TextareaState>>,
     pub scroll_handle: ScrollHandle,
-    /// Active mouse text selection within a single Warp block's output area.
-    pub output_selection: Option<WarpOutputSelection>,
+    /// Active mouse text selection within a single Blocks block's output area.
+    pub output_selection: Option<BlockOutputSelection>,
     /// When set, the very next `InputEvent::Change` refreshes inline ghost text
     /// without re-opening the completion popup (used right after accepting a
     /// completed command or restoring a history entry).
@@ -122,12 +122,12 @@ pub struct WarpState {
     /// glide intact and automatically follows `gpui_animation::set_time_scale`.
     top_pad: MotionScalar,
     /// Settled-on-init focus progress (`0.0` rest → `1.0` focused) for the
-    /// composer border so entering/exiting Warp Mode never replays a spurious
+    /// composer border so entering/exiting Blocks Mode never replays a spurious
     /// border fade-in.
     composer_focus_anim: Option<MotionScalar>,
     /// Per-block settled-on-init selection progress (`0.0` rest → `1.0`
     /// selected) so block card borders ease only when selection actually
-    /// changes, never flickering during Warp Mode transitions.
+    /// changes, never flickering during Blocks Mode transitions.
     block_select_anims: HashMap<u64, MotionScalar>,
     /// Cached snapshot of the most recent non-empty completion list so the
     /// popup keeps its rows intact while smoothly collapsing out on close.
@@ -140,16 +140,16 @@ pub struct WarpState {
     comp_menu_was_open: bool,
 }
 
-impl Default for WarpState {
+impl Default for BlocksState {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl WarpState {
+impl BlocksState {
     pub fn new() -> Self {
         Self {
-            engine: WarpEngine::new(),
+            engine: BlockEngine::new(),
             completion: CompletionEngine::new(),
             input_state: None,
             scroll_handle: ScrollHandle::new(),
@@ -157,7 +157,7 @@ impl WarpState {
             suppress_auto_open_once: false,
             remote_available_commands: None,
             remote_commands_probe_started: false,
-            top_pad: MotionScalar::new([WARP_TOP_PAD_SINGLE]),
+            top_pad: MotionScalar::new([BLOCKS_TOP_PAD_SINGLE]),
             composer_focus_anim: None,
             block_select_anims: HashMap::new(),
             last_popup_items: Vec::new(),
@@ -167,7 +167,7 @@ impl WarpState {
         }
     }
 
-    pub fn blocks(&self) -> &[WarpBlock] {
+    pub fn blocks(&self) -> &[CommandBlock] {
         &self.engine.blocks
     }
 
@@ -196,19 +196,19 @@ impl WarpState {
     pub fn selected_output_text(&self) -> Option<String> {
         self.output_selection
             .as_ref()
-            .and_then(WarpOutputSelection::selected_text)
+            .and_then(BlockOutputSelection::selected_text)
     }
 
     pub fn clear_output_selection(&mut self) {
         self.output_selection = None;
     }
 
-    /// Apply a mouse selection update from [`WarpSelectableOutput`].
+    /// Apply a mouse selection update from [`BlockSelectableOutput`].
     /// Returns `true` if a plain click ended with an empty selection (so the
     /// caller can return keyboard focus to the composer input).
-    pub fn apply_output_selection(&mut self, ev: WarpOutputSelEvent) -> bool {
+    pub fn apply_output_selection(&mut self, ev: BlockOutputSelEvent) -> bool {
         match ev {
-            WarpOutputSelEvent::Begin {
+            BlockOutputSelEvent::Begin {
                 block_id,
                 anchor,
                 head,
@@ -216,7 +216,7 @@ impl WarpState {
                 text,
             } => {
                 self.engine.selected_block = Some(block_id);
-                self.output_selection = Some(WarpOutputSelection {
+                self.output_selection = Some(BlockOutputSelection {
                     block_id,
                     anchor,
                     head,
@@ -225,7 +225,7 @@ impl WarpState {
                 });
                 false
             }
-            WarpOutputSelEvent::Drag { block_id, head } => {
+            BlockOutputSelEvent::Drag { block_id, head } => {
                 if let Some(sel) = &mut self.output_selection
                     && sel.block_id == block_id
                     && sel.dragging
@@ -234,7 +234,7 @@ impl WarpState {
                 }
                 false
             }
-            WarpOutputSelEvent::End { block_id } => {
+            BlockOutputSelEvent::End { block_id } => {
                 if let Some(sel) = &mut self.output_selection
                     && sel.block_id == block_id
                 {
@@ -253,9 +253,9 @@ impl WarpState {
     /// multi-pane split layouts.
     pub fn set_multi_pane_clearance(&mut self, multi_pane: bool, animate: bool) {
         let target = if multi_pane {
-            WARP_TOP_PAD_MULTI
+            BLOCKS_TOP_PAD_MULTI
         } else {
-            WARP_TOP_PAD_SINGLE
+            BLOCKS_TOP_PAD_SINGLE
         };
         if (self.top_pad.target()[0] - target).abs() < 0.01 {
             return;
@@ -280,9 +280,9 @@ impl WarpState {
     }
 
     /// Sample smoothly eased composer focus progress (`0.0..=1.0`). Initializes
-    /// already settled at `focused` on first render (and snaps while the Warp
+    /// already settled at `focused` on first render (and snaps while the Blocks
     /// enter/exit transition is in flight) so border colors never flicker or
-    /// replay when toggling Warp Mode.
+    /// replay when toggling Blocks Mode.
     pub fn sample_composer_focus(
         &mut self,
         focused: bool,
@@ -309,7 +309,7 @@ impl WarpState {
 
     /// Sample smoothly eased block selection progress (`0.0..=1.0`) for
     /// `block_id`, initialized already settled so newly mounted blocks never
-    /// flash their border on Warp Mode enter.
+    /// flash their border on Blocks Mode enter.
     pub fn sample_block_select(
         &mut self,
         block_id: u64,
@@ -379,7 +379,7 @@ impl WarpState {
         raw_cmd: &str,
         cwd_hint: Option<&str>,
         session: &Arc<TerminalSession>,
-        prefs: WarpEnginePrefs,
+        prefs: BlockEnginePrefs,
     ) -> Option<Vec<u8>> {
         self.completion.reset();
         self.output_selection = None;
@@ -400,7 +400,7 @@ impl WarpState {
         self.engine.clear_blocks();
     }
 
-    pub fn adopt_external_blocks(&mut self, pending: Vec<PendingExternalWarpBlock>) -> bool {
+    pub fn adopt_external_blocks(&mut self, pending: Vec<PendingExternalBlock>) -> bool {
         self.engine.adopt_external_blocks(pending)
     }
 
@@ -458,7 +458,7 @@ impl WarpState {
     pub fn sync_from_session(
         &mut self,
         session: &Arc<TerminalSession>,
-        prefs: WarpEnginePrefs,
+        prefs: BlockEnginePrefs,
     ) -> bool {
         let pal = palette();
         let default_bg = term_bg();
@@ -476,16 +476,16 @@ impl WarpState {
 }
 
 // ---------------------------------------------------------------------------
-// Warp Mode UI rendering
+// Blocks Mode UI rendering
 // ---------------------------------------------------------------------------
 
-pub struct WarpRenderCallbacks {
+pub struct BlocksRenderCallbacks {
     pub on_copy_command: Rc<dyn Fn(String, &mut App)>,
     pub on_copy_output: Rc<dyn Fn(String, &mut App)>,
     pub on_rerun: Rc<dyn Fn(String, &mut App)>,
     pub on_toggle_collapse: Rc<dyn Fn(u64, &mut App)>,
     pub on_select_block: Rc<dyn Fn(u64, &mut App)>,
-    pub on_output_selection: Rc<dyn Fn(WarpOutputSelEvent, &mut Window, &mut App)>,
+    pub on_output_selection: Rc<dyn Fn(BlockOutputSelEvent, &mut Window, &mut App)>,
     pub on_copy_selection: Rc<dyn Fn(&mut App) -> bool>,
     pub on_interrupt: Rc<dyn Fn(&mut App)>,
     pub on_clear: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -502,17 +502,17 @@ pub struct WarpRenderCallbacks {
     pub on_copy_selected_block: Rc<dyn Fn(&mut App)>,
 }
 
-/// Focus the Warp composer's `InputState` via its own `.focus(window, cx)`
+/// Focus the Blocks composer's `InputState` via its own `.focus(window, cx)`
 /// method so `gpui-component` immediately starts its cursor blink timer (and
 /// defers a follow-up focus pass on first creation so newly opened tabs still
 /// blink once mounted).
-pub fn focus_warp_input(
-    warp: &mut WarpState,
+pub fn focus_blocks_input(
+    blocks: &mut BlocksState,
     window: &mut Window,
     cx: &mut Context<super::TerminalView>,
 ) -> FocusHandle {
-    let was_new = warp.input_state.is_none();
-    let input_state = ensure_warp_input_state(warp, window, cx);
+    let was_new = blocks.input_state.is_none();
+    let input_state = ensure_blocks_input_state(blocks, window, cx);
     input_state.update(cx, |s, cx| {
         s.focus(window, cx);
     });
@@ -528,49 +528,49 @@ pub fn focus_warp_input(
     fh
 }
 
-/// Ensure the Warp composer's `TextareaState` is initialized and subscribed.
-pub fn ensure_warp_input_state(
-    warp: &mut WarpState,
+/// Ensure the Blocks composer's `TextareaState` is initialized and subscribed.
+pub fn ensure_blocks_input_state(
+    blocks: &mut BlocksState,
     window: &mut Window,
     cx: &mut Context<super::TerminalView>,
 ) -> Entity<TextareaState> {
-    if let Some(existing) = &warp.input_state {
+    if let Some(existing) = &blocks.input_state {
         return existing.clone();
     }
     let state = cx.new(|cx| {
         TextareaState::new(window, cx)
             .auto_grow(1, 6)
             .submit_on_enter(true)
-            .placeholder(t!("terminal.warp_placeholder").to_string())
+            .placeholder(t!("terminal.blocks_placeholder").to_string())
     });
     cx.subscribe_in(&state, window, |this, _state, event, window, cx| match event {
         // Plain Enter submits the command; Shift+Enter inserts a newline.
         InputEvent::PressEnter { shift, .. } => {
             if !*shift {
-                this.submit_warp_input(window, cx);
+                this.submit_blocks_input(window, cx);
             }
         }
         InputEvent::Change => {
-            this.on_warp_draft_changed(window, cx);
+            this.on_blocks_draft_changed(window, cx);
         }
         InputEvent::Focus | InputEvent::Blur => {
             if matches!(event, InputEvent::Blur) {
-                this.warp.completion.dismiss();
+                this.blocks.completion.dismiss();
             }
             cx.notify();
         }
     })
     .detach();
-    warp.input_state = Some(state.clone());
+    blocks.input_state = Some(state.clone());
     state
 }
 
-/// Render the full Warp-style block feed + pinned bottom composer bar +
+/// Render the full Blocks-style block feed + pinned bottom composer bar +
 /// floating command-completion menu.
 #[allow(clippy::too_many_arguments)]
-pub fn render_warp_view(
+pub fn render_blocks_view(
     pane_id: u64,
-    warp: &mut WarpState,
+    blocks: &mut BlocksState,
     input_state: &Entity<TextareaState>,
     input_focused: bool,
     multi_pane: bool,
@@ -583,22 +583,22 @@ pub fn render_warp_view(
     host_label: &str,
     font_size: Pixels,
     tooltip: Option<Entity<TooltipController>>,
-    callbacks: WarpRenderCallbacks,
+    callbacks: BlocksRenderCallbacks,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let mono_family = font_family();
-    let has_running = warp.has_running_block();
-    let block_count = warp.engine.blocks.len();
+    let has_running = blocks.has_running_block();
+    let block_count = blocks.engine.blocks.len();
     // Inactive split panes now receive a clean translucent dimming veil from
-    // `PaneFocusGlow`, so every Warp pane uses the unified `term_bg()` canvas.
+    // `PaneFocusGlow`, so every Blocks pane uses the unified `term_bg()` canvas.
     let canvas_bg = rgb(term_bg());
     let list_px = if multi_pane { px(8.0) } else { px(12.0) };
     let list_gap = if multi_pane { px(8.0) } else { px(10.0) };
 
     let animate_borders = transition_p >= 0.999;
 
-    let blocks_body: AnyElement = if warp.engine.blocks.is_empty() {
+    let blocks_body: AnyElement = if blocks.engine.blocks.is_empty() {
         div()
             .flex_1()
             .min_w_0()
@@ -617,12 +617,12 @@ pub fn render_warp_view(
                     .text_size(px(11.0))
                     .text_color(rgba((text_muted() << 8) | if pane_active { 0x80 } else { 0x4C }))
                     .truncate()
-                    .child(t!("terminal.warp_empty_hint").to_string()),
+                    .child(t!("terminal.blocks_empty_hint").to_string()),
             )
             .into_any_element()
     } else {
         // Reserve top clearance (12px single-tab ↔ 34px multi-pane, smoothly
-        // eased) so the first Warp block's action bar never sits underneath
+        // eased) so the first Blocks block's action bar never sits underneath
         // `PaneFloatingPill` (`top: 8px, height: 26px`).
         let mut list = div()
             .w_full()
@@ -635,23 +635,23 @@ pub fn render_warp_view(
             .pb_2p5()
             .pt(top_pad);
 
-        let selected_id = warp.engine.selected_block;
-        let block_select_ps: Vec<f32> = warp
+        let selected_id = blocks.engine.selected_block;
+        let block_select_ps: Vec<f32> = blocks
             .engine
             .blocks
             .iter()
             .map(|b| (b.id, pane_active && selected_id == Some(b.id)))
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|(id, sel)| warp.sample_block_select(id, sel, animate_borders, window))
+            .map(|(id, sel)| blocks.sample_block_select(id, sel, animate_borders, window))
             .collect();
 
-        for (block, select_p) in warp.engine.blocks.iter().zip(block_select_ps) {
-            let block_sel = warp
+        for (block, select_p) in blocks.engine.blocks.iter().zip(block_select_ps) {
+            let block_sel = blocks
                 .output_selection
                 .as_ref()
                 .filter(|s| s.block_id == block.id);
-            list = list.child(render_warp_block(
+            list = list.child(render_command_block(
                 pane_id,
                 block,
                 select_p,
@@ -667,8 +667,8 @@ pub fn render_warp_view(
             ));
         }
 
-        ScrollView::new(ElementId::Name(format!("warp-scroll-{pane_id}").into()))
-            .handle(warp.scroll_handle.clone())
+        ScrollView::new(ElementId::Name(format!("blocks-scroll-{pane_id}").into()))
+            .handle(blocks.scroll_handle.clone())
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -684,14 +684,14 @@ pub fn render_warp_view(
     //   `Dropdown`'s `duration_slower()` + `SPRING_POPOVER`.
     let comp_visible = completion_enabled
         && input_focused
-        && warp.completion.open
-        && !warp.completion.items.is_empty();
+        && blocks.completion.open
+        && !blocks.completion.items.is_empty();
     if comp_visible {
-        warp.last_popup_items = warp.completion.items.clone();
-        warp.last_popup_selected = warp.completion.selected;
+        blocks.last_popup_items = blocks.completion.items.clone();
+        blocks.last_popup_selected = blocks.completion.selected;
     }
     let comp_presence = Presence::new(
-        ElementId::Name(format!("warp-comp-presence-{pane_id}").into()),
+        ElementId::Name(format!("blocks-comp-presence-{pane_id}").into()),
         comp_visible,
         duration_popover(),
         EASE_FLUID,
@@ -700,9 +700,9 @@ pub fn render_warp_view(
 
     const COMP_ROW_H: f32 = 26.0;
     let display_count = if comp_visible {
-        warp.completion.items.len()
+        blocks.completion.items.len()
     } else {
-        warp.last_popup_items.len()
+        blocks.last_popup_items.len()
     };
     let natural_menu_h = if display_count > 0 {
         let n = display_count as f32;
@@ -710,15 +710,15 @@ pub fn render_warp_view(
     } else {
         0.0
     };
-    let cur_menu_h = warp.sample_comp_menu_height(comp_visible, natural_menu_h, window);
+    let cur_menu_h = blocks.sample_comp_menu_height(comp_visible, natural_menu_h, window);
     let show_comp_popup = comp_presence.is_mounted() && display_count > 0;
-    if !show_comp_popup && !comp_visible && !warp.last_popup_items.is_empty() {
-        warp.last_popup_items.clear();
+    if !show_comp_popup && !comp_visible && !blocks.last_popup_items.is_empty() {
+        blocks.last_popup_items.clear();
     }
     let display_items = if comp_visible {
-        &warp.completion.items
+        &blocks.completion.items
     } else {
-        &warp.last_popup_items
+        &blocks.last_popup_items
     };
 
     let comp_popup: Option<AnyElement> = if show_comp_popup {
@@ -732,9 +732,9 @@ pub fn render_warp_view(
             .p_1();
 
         let raw_sel = if comp_visible {
-            warp.completion.selected
+            blocks.completion.selected
         } else {
-            warp.last_popup_selected
+            blocks.last_popup_selected
         };
         let selected_idx = raw_sel.min(display_items.len().saturating_sub(1));
         for (idx, item) in display_items.iter().enumerate() {
@@ -742,19 +742,19 @@ pub fn render_warp_view(
             let on_pick = callbacks.on_pick_completion.clone();
             let (badge_text, badge_color) = match item.kind {
                 CompletionKind::History => {
-                    (t!("terminal.warp_comp_history").to_string(), term_yellow())
+                    (t!("terminal.blocks_comp_history").to_string(), term_yellow())
                 }
                 CompletionKind::Command => {
-                    (t!("terminal.warp_comp_cmd").to_string(), input_border_focused())
+                    (t!("terminal.blocks_comp_cmd").to_string(), input_border_focused())
                 }
                 CompletionKind::Subcommand => {
-                    (t!("terminal.warp_comp_sub").to_string(), term_cyan())
+                    (t!("terminal.blocks_comp_sub").to_string(), term_cyan())
                 }
                 CompletionKind::Directory => {
-                    (t!("terminal.warp_comp_dir").to_string(), term_green())
+                    (t!("terminal.blocks_comp_dir").to_string(), term_green())
                 }
                 CompletionKind::File => {
-                    (t!("terminal.warp_comp_file").to_string(), text_muted())
+                    (t!("terminal.blocks_comp_file").to_string(), text_muted())
                 }
             };
             let row_bg = if is_sel {
@@ -766,7 +766,7 @@ pub fn render_warp_view(
 
             popup_rows = popup_rows.child(
                 div()
-                    .id(ElementId::Name(format!("warp-comp-row-{pane_id}-{idx}").into()))
+                    .id(ElementId::Name(format!("blocks-comp-row-{pane_id}-{idx}").into()))
                     .w_full()
                     .min_w_0()
                     .h(px(COMP_ROW_H))
@@ -870,7 +870,7 @@ pub fn render_warp_view(
         None
     };
 
-    // Pinned bottom Warp-style composer panel
+    // Pinned bottom Blocks-style composer panel
     let on_interrupt = callbacks.on_interrupt.clone();
     let on_clear = callbacks.on_clear.clone();
     let on_submit = callbacks.on_submit.clone();
@@ -891,10 +891,10 @@ pub fn render_warp_view(
     let on_clear_key = callbacks.on_clear.clone();
     let input_for_keys = input_state.clone();
     let comp_open_for_keys =
-        completion_enabled && warp.completion.open && !warp.completion.items.is_empty();
-    let comp_user_navigated = comp_open_for_keys && warp.completion.user_navigated;
-    let has_comp_candidates = completion_enabled && !warp.completion.items.is_empty();
-    let has_output_sel = warp.has_output_selection();
+        completion_enabled && blocks.completion.open && !blocks.completion.items.is_empty();
+    let comp_user_navigated = comp_open_for_keys && blocks.completion.user_navigated;
+    let has_comp_candidates = completion_enabled && !blocks.completion.items.is_empty();
+    let has_output_sel = blocks.has_output_selection();
     let is_multiline_draft = input_state.read(cx).value().contains('\n');
 
     let focus_accent = if sync_input {
@@ -913,30 +913,30 @@ pub fn render_warp_view(
     } else {
         rgba((input_bg() << 8) | 0xC8)
     };
-    let composer_id = ElementId::Name(format!("warp-composer-box-{pane_id}").into());
+    let composer_id = ElementId::Name(format!("blocks-composer-box-{pane_id}").into());
     let composer_pad_x = if multi_pane { px(8.0) } else { px(12.0) };
     let composer_pad_b = if multi_pane { px(8.0) } else { px(10.0) };
     let composer_inner_px = if multi_pane { px(10.0) } else { px(12.0) };
     let composer_focused_visual = pane_active && input_focused;
     let composer_focus_p =
-        warp.sample_composer_focus(composer_focused_visual, animate_borders, window);
+        blocks.sample_composer_focus(composer_focused_visual, animate_borders, window);
     let composer_border_color =
         lerp_hsla(composer_rest_border, composer_focus_border, composer_focus_p);
 
     let stop_rest_bg = rgba((term_red() << 8) | 0x24);
     let stop_hover_bg = rgba((term_red() << 8) | 0x3D);
-    let stop_id = ElementId::Name(format!("warp-stop-btn-{pane_id}").into());
+    let stop_id = ElementId::Name(format!("blocks-stop-btn-{pane_id}").into());
     let stop_tooltip = tooltip.clone();
     let stop_tooltip_click = tooltip.clone();
-    let stop_label = t!("terminal.warp_stop").to_string();
+    let stop_label = t!("terminal.blocks_stop").to_string();
     let stop_label_hover = stop_label.clone();
 
     let run_rest_bg = rgba((input_border_focused() << 8) | 0x24);
     let run_hover_bg = rgba((input_border_focused() << 8) | 0x44);
-    let run_id = ElementId::Name(format!("warp-run-btn-{pane_id}").into());
+    let run_id = ElementId::Name(format!("blocks-run-btn-{pane_id}").into());
     let run_tooltip = tooltip.clone();
     let run_tooltip_click = tooltip.clone();
-    let run_label = t!("terminal.warp_run").to_string();
+    let run_label = t!("terminal.blocks_run").to_string();
 
     let composer = div()
         .w_full()
@@ -1058,7 +1058,7 @@ pub fn render_warp_view(
                                 .child(
                                     Reveal::new(
                                         ElementId::Name(
-                                            format!("warp-stop-reveal-{pane_id}").into(),
+                                            format!("blocks-stop-reveal-{pane_id}").into(),
                                         ),
                                         has_running,
                                     )
@@ -1132,7 +1132,7 @@ pub fn render_warp_view(
                                 .child(
                                     Reveal::new(
                                         ElementId::Name(
-                                            format!("warp-clear-reveal-{pane_id}").into(),
+                                            format!("blocks-clear-reveal-{pane_id}").into(),
                                         ),
                                         block_count > 0,
                                     )
@@ -1140,13 +1140,13 @@ pub fn render_warp_view(
                                     .slide_x(px(6.0))
                                     .enter(duration_fast(), EASE_FLUID)
                                     .exit(duration_fast(), EASE_STANDARD)
-                                    .child(warp_action_icon(
+                                    .child(block_action_icon(
                                         ElementId::Name(
-                                            format!("warp-clear-btn-{pane_id}").into(),
+                                            format!("blocks-clear-btn-{pane_id}").into(),
                                         ),
                                         "icons/trash.svg",
                                         term_red(),
-                                        t!("terminal.warp_clear").to_string(),
+                                        t!("terminal.blocks_clear").to_string(),
                                         tooltip.clone(),
                                         move |w, cx| on_clear(w, cx),
                                     )),
@@ -1212,7 +1212,7 @@ pub fn render_warp_view(
                             }
                         })
                         // Key-down fallback for Tab (when unbound), Ctrl+C /
-                        // Ctrl+L, and Warp block shortcuts (Alt+↑/↓/Enter/R/C).
+                        // Ctrl+L, and Blocks block shortcuts (Alt+↑/↓/Enter/R/C).
                         .capture_key_down(move |event: &KeyDownEvent, window, cx| {
                             let m = &event.keystroke.modifiers;
                             if !m.control && !m.alt && !m.platform && !m.shift
@@ -1406,29 +1406,29 @@ pub fn render_warp_view(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_warp_block(
+fn render_command_block(
     pane_id: u64,
-    block: &WarpBlock,
+    block: &CommandBlock,
     select_p: f32,
     multi_pane: bool,
     pane_active: bool,
-    block_sel: Option<&WarpOutputSelection>,
+    block_sel: Option<&BlockOutputSelection>,
     mono_family: &str,
     font_size: Pixels,
     tooltip: Option<Entity<TooltipController>>,
-    callbacks: &WarpRenderCallbacks,
+    callbacks: &BlocksRenderCallbacks,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
     let block_id = block.id;
     let accent = match block.status {
-        WarpBlockStatus::Running => input_border_focused(),
-        WarpBlockStatus::Success => term_green(),
-        WarpBlockStatus::Failed(_) => term_red(),
-        WarpBlockStatus::Done => border(),
+        BlockStatus::Running => input_border_focused(),
+        BlockStatus::Success => term_green(),
+        BlockStatus::Failed(_) => term_red(),
+        BlockStatus::Done => border(),
     };
     let stripe_color = match block.status {
-        WarpBlockStatus::Done => rgba((border() << 8) | if pane_active { 0x66 } else { 0x38 }),
+        BlockStatus::Done => rgba((border() << 8) | if pane_active { 0x66 } else { 0x38 }),
         _ => rgba((accent << 8) | if pane_active { 0xD8 } else { 0x70 }),
     };
     let rest_border: Hsla = if pane_active {
@@ -1452,7 +1452,7 @@ fn render_warp_block(
     // Smooth expand/collapse presence (drives both output morph and subtle
     // leading chevron rotation 0° → 90°).
     let expand_sample = Presence::new(
-        ElementId::Name(format!("warp-expand-{pane_id}-{block_id}").into()),
+        ElementId::Name(format!("blocks-expand-{pane_id}-{block_id}").into()),
         !block.collapsed,
         duration_moderate(),
         EASE_FLUID,
@@ -1461,7 +1461,7 @@ fn render_warp_block(
     let expand_p = expand_sample.progress;
 
     let status_chip: Option<AnyElement> = match block.status {
-        WarpBlockStatus::Running => Some(
+        BlockStatus::Running => Some(
             div()
                 .px_1p5()
                 .py_0p5()
@@ -1469,10 +1469,10 @@ fn render_warp_block(
                 .bg(rgba((input_border_focused() << 8) | 0x20))
                 .text_size(px(10.0))
                 .text_color(rgb(input_border_focused()))
-                .child(t!("terminal.warp_running").to_string())
+                .child(t!("terminal.blocks_running").to_string())
                 .into_any_element(),
         ),
-        WarpBlockStatus::Success => Some(
+        BlockStatus::Success => Some(
             div()
                 .px_1p5()
                 .py_0p5()
@@ -1483,7 +1483,7 @@ fn render_warp_block(
                 .child("✓ 0")
                 .into_any_element(),
         ),
-        WarpBlockStatus::Failed(code) => Some(
+        BlockStatus::Failed(code) => Some(
             div()
                 .px_1p5()
                 .py_0p5()
@@ -1494,7 +1494,7 @@ fn render_warp_block(
                 .child(format!("✗ {code}"))
                 .into_any_element(),
         ),
-        WarpBlockStatus::Done => None,
+        BlockStatus::Done => None,
     };
 
     let cmd_for_copy = block.command.clone();
@@ -1538,17 +1538,17 @@ fn render_warp_block(
             .text_color(rgb(text_muted()))
             .opacity(opacity)
             .truncate()
-            .child(t!("terminal.warp_lines_hidden", count = total_lines).to_string())
+            .child(t!("terminal.blocks_lines_hidden", count = total_lines).to_string())
     };
 
     let output_area: AnyElement = if !expand_sample.is_mounted() {
         collapsed_summary(1.0).into_any_element()
     } else {
         let inner_output: AnyElement = if block.lines.is_empty() {
-            let label = if block.status == WarpBlockStatus::Running {
+            let label = if block.status == BlockStatus::Running {
                 "…".to_string()
             } else {
-                t!("terminal.warp_no_output").to_string()
+                t!("terminal.blocks_no_output").to_string()
             };
             div()
                 .w_full()
@@ -1565,14 +1565,14 @@ fn render_warp_block(
             let selection_bg: Hsla = rgba((input_border_focused() << 8) | 0x55).into();
             let sel_range = block_sel
                 .filter(|s| !s.is_empty())
-                .map(WarpOutputSelection::range);
+                .map(BlockOutputSelection::range);
             let is_dragging = block_sel.is_some_and(|s| s.dragging);
 
             let (full_text, highlights) =
                 build_selectable_ansi_text(visible_lines, sel_range, selection_bg);
             let styled = StyledText::new(full_text.clone()).with_highlights(highlights);
 
-            let selectable = WarpSelectableOutput {
+            let selectable = BlockSelectableOutput {
                 block_id,
                 text: full_text,
                 styled,
@@ -1603,7 +1603,7 @@ fn render_warp_block(
                         .text_color(rgb(text_muted()))
                         .truncate()
                         .child(
-                            t!("terminal.warp_truncated", count = truncated_count).to_string(),
+                            t!("terminal.blocks_truncated", count = truncated_count).to_string(),
                         ),
                 );
             }
@@ -1654,8 +1654,8 @@ fn render_warp_block(
         }
     };
 
-    let block_elem_id = ElementId::Name(format!("warp-block-{pane_id}-{block_id}").into());
-    let header_elem_id = ElementId::Name(format!("warp-header-{pane_id}-{block_id}").into());
+    let block_elem_id = ElementId::Name(format!("blocks-block-{pane_id}-{block_id}").into());
+    let header_elem_id = ElementId::Name(format!("blocks-header-{pane_id}-{block_id}").into());
 
     div()
         .id(block_elem_id)
@@ -1782,33 +1782,33 @@ fn render_warp_block(
                                         .child(block.duration_label()),
                                 )
                                 .when_some(status_chip, |el, chip| el.child(chip))
-                                .child(warp_action_icon(
+                                .child(block_action_icon(
                                     ElementId::Name(
-                                        format!("warp-copy-cmd-{pane_id}-{block_id}").into(),
+                                        format!("blocks-copy-cmd-{pane_id}-{block_id}").into(),
                                     ),
                                     "icons/copy.svg",
                                     input_border_focused(),
-                                    t!("terminal.warp_copy_cmd").to_string(),
+                                    t!("terminal.blocks_copy_cmd").to_string(),
                                     tooltip.clone(),
                                     move |_w, cx| on_copy_cmd(cmd_for_copy.clone(), cx),
                                 ))
-                                .child(warp_action_icon(
+                                .child(block_action_icon(
                                     ElementId::Name(
-                                        format!("warp-copy-out-{pane_id}-{block_id}").into(),
+                                        format!("blocks-copy-out-{pane_id}-{block_id}").into(),
                                     ),
                                     "icons/clipboard-copy.svg",
                                     term_cyan(),
-                                    t!("terminal.warp_copy_output").to_string(),
+                                    t!("terminal.blocks_copy_output").to_string(),
                                     tooltip.clone(),
                                     move |_w, cx| on_copy_out(out_for_copy.clone(), cx),
                                 ))
-                                .child(warp_action_icon(
+                                .child(block_action_icon(
                                     ElementId::Name(
-                                        format!("warp-rerun-{pane_id}-{block_id}").into(),
+                                        format!("blocks-rerun-{pane_id}-{block_id}").into(),
                                     ),
                                     "icons/play.svg",
                                     term_green(),
-                                    t!("terminal.warp_rerun").to_string(),
+                                    t!("terminal.blocks_rerun").to_string(),
                                     tooltip,
                                     move |_w, cx| on_rerun(cmd_for_rerun.clone(), cx),
                                 )),
@@ -1823,9 +1823,9 @@ fn render_warp_block(
 // ---------------------------------------------------------------------------
 
 /// Build one multi-line `SharedString` + sorted non-overlapping `HighlightStyle`
-/// runs from ANSI `WarpLine`s, overlaying `selection_bg` onto `sel_range`.
+/// runs from ANSI `BlockLine`s, overlaying `selection_bg` onto `sel_range`.
 fn build_selectable_ansi_text(
-    lines: &[WarpLine],
+    lines: &[BlockLine],
     sel_range: Option<Range<usize>>,
     selection_bg: Hsla,
 ) -> (SharedString, Vec<(Range<usize>, HighlightStyle)>) {
@@ -1973,15 +1973,15 @@ fn line_bounds_at(text: &str, idx: usize) -> (usize, usize) {
 
 /// Custom GPUI element wrapping [`StyledText`] with native mouse drag,
 /// double-click word, and triple-click line selection + I-beam cursor.
-struct WarpSelectableOutput {
+struct BlockSelectableOutput {
     block_id: u64,
     text: SharedString,
     styled: StyledText,
     dragging: bool,
-    on_selection: Rc<dyn Fn(WarpOutputSelEvent, &mut Window, &mut App)>,
+    on_selection: Rc<dyn Fn(BlockOutputSelEvent, &mut Window, &mut App)>,
 }
 
-impl Element for WarpSelectableOutput {
+impl Element for BlockSelectableOutput {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
 
@@ -2066,7 +2066,7 @@ impl Element for WarpSelectableOutput {
             };
             cx.stop_propagation();
             cb_down(
-                WarpOutputSelEvent::Begin {
+                BlockOutputSelEvent::Begin {
                     block_id,
                     anchor,
                     head,
@@ -2091,7 +2091,7 @@ impl Element for WarpSelectableOutput {
                     .index_for_position(event.position)
                     .unwrap_or_else(|i| i)
                     .min(text_len);
-                cb_move(WarpOutputSelEvent::Drag { block_id, head: idx }, window, cx);
+                cb_move(BlockOutputSelEvent::Drag { block_id, head: idx }, window, cx);
             });
 
             let cb_up = self.on_selection.clone();
@@ -2099,7 +2099,7 @@ impl Element for WarpSelectableOutput {
                 if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                     return;
                 }
-                cb_up(WarpOutputSelEvent::End { block_id }, window, cx);
+                cb_up(BlockOutputSelEvent::End { block_id }, window, cx);
             });
         }
     }
@@ -2110,7 +2110,7 @@ impl Element for WarpSelectableOutput {
 // ---------------------------------------------------------------------------
 
 #[derive(IntoElement)]
-struct WarpActionButton {
+struct BlocksActionButton {
     id: ElementId,
     icon: &'static str,
     hover_color: u32,
@@ -2119,14 +2119,14 @@ struct WarpActionButton {
     on_click: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
-impl RenderOnce for WarpActionButton {
+impl RenderOnce for BlocksActionButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let hover_key = ElementId::NamedChild(self.id.clone().into(), "__warp_btn_hover".into());
+        let hover_key = ElementId::NamedChild(self.id.clone().into(), "__blocks_btn_hover".into());
         let hover_state = window.use_keyed_state(hover_key, cx, |_, _| false);
         let is_hovered = *hover_state.read(cx);
         let view_id = window.current_view();
 
-        let color_key = ElementId::NamedChild(self.id.clone().into(), "__warp_btn_col".into());
+        let color_key = ElementId::NamedChild(self.id.clone().into(), "__blocks_btn_col".into());
         let hover_t = Presence::new(color_key, is_hovered, duration_base(), EASE_STANDARD)
             .sample(window, cx)
             .progress;
@@ -2180,7 +2180,7 @@ impl RenderOnce for WarpActionButton {
     }
 }
 
-fn warp_action_icon(
+fn block_action_icon(
     id: ElementId,
     icon: &'static str,
     hover_color: u32,
@@ -2188,7 +2188,7 @@ fn warp_action_icon(
     tooltip: Option<Entity<TooltipController>>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    WarpActionButton {
+    BlocksActionButton {
         id,
         icon,
         hover_color,

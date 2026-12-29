@@ -1,6 +1,6 @@
-//! Background loader and cache manager for Warp's declarative TOML completion
-//! specs (`{data_dir}/crabport/warp/completions/*.toml`) and the community
-//! `tldr-pages` command catalog (`{data_dir}/crabport/warp/tldr-index.json`).
+//! Background loader and cache manager for Blocks's declarative TOML completion
+//! specs (`{data_dir}/crabport/blocks/completions/*.toml`) and the community
+//! `tldr-pages` command catalog (`{data_dir}/crabport/blocks/tldr-index.json`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,53 +28,53 @@ pub fn last_error() -> Option<String> {
 }
 
 /// Load local cached `tldr-index.json` + user `completions/*.toml` immediately,
-/// and if `config.warp.auto_download_catalog` is enabled and the cache is
+/// and if `config.blocks.auto_download_catalog` is enabled and the cache is
 /// missing or older than 7 days, trigger a silent background download.
 pub fn init_on_startup() {
     if INITIALIZED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let Ok(warp_dir) = crabport_core::config::warp_data_dir() else {
+    let Ok(blocks_dir) = crabport_core::config::blocks_data_dir() else {
         return;
     };
-    crabport_warp::warm_local_available_commands();
-    let stats = crabport_warp::reload_global_catalog(Some(&warp_dir));
+    crabport_blocks::warm_local_available_commands();
+    let stats = crabport_blocks::reload_global_catalog(Some(&blocks_dir));
     tracing::info!(
         total = stats.total_commands,
         builtin = stats.builtin_commands,
         community = stats.community_commands,
         user_files = stats.user_spec_files,
-        "warp completion catalog loaded"
+        "blocks completion catalog loaded"
     );
 
-    let auto_dl = crabport_core::config::with(|cfg| cfg.warp.auto_download_catalog);
-    if auto_dl && cache_needs_refresh(&warp_dir.join("tldr-index.json")) {
-        spawn_download(warp_dir, None);
+    let auto_dl = crabport_core::config::with(|cfg| cfg.blocks.auto_download_catalog);
+    if auto_dl && cache_needs_refresh(&blocks_dir.join("tldr-index.json")) {
+        spawn_download(blocks_dir, None);
     }
 }
 
 /// Force a fresh reload of user `completions/*.toml` + cached `tldr-index.json`
 /// without network traffic.
-pub fn reload_local_specs() -> crabport_warp::CatalogStats {
-    let warp_dir = crabport_core::config::warp_data_dir().ok();
-    crabport_warp::reload_global_catalog(warp_dir.as_deref())
+pub fn reload_local_specs() -> crabport_blocks::CatalogStats {
+    let blocks_dir = crabport_core::config::blocks_data_dir().ok();
+    crabport_blocks::reload_global_catalog(blocks_dir.as_deref())
 }
 
 /// Trigger a background download of the latest `tldr-pages` command index,
 /// calling `on_done` on a background thread when finished (pass `cx.refresh_windows`
 /// via `AsyncApp` from UI callers).
-pub fn refresh_catalog_background(on_done: impl FnOnce(Result<crabport_warp::CatalogStats, String>) + Send + 'static) {
-    let Ok(warp_dir) = crabport_core::config::warp_data_dir() else {
+pub fn refresh_catalog_background(on_done: impl FnOnce(Result<crabport_blocks::CatalogStats, String>) + Send + 'static) {
+    let Ok(blocks_dir) = crabport_core::config::blocks_data_dir() else {
         on_done(Err("cannot determine data dir".to_string()));
         return;
     };
-    spawn_download(warp_dir, Some(Box::new(on_done)));
+    spawn_download(blocks_dir, Some(Box::new(on_done)));
 }
 
-/// Ensure `{data_dir}/crabport/warp/completions/` exists (seeding a tiny sample
+/// Ensure `{data_dir}/crabport/blocks/completions/` exists (seeding a tiny sample
 /// file if empty) and open it in the OS file manager.
 pub fn open_custom_specs_dir() -> Result<PathBuf, String> {
-    let dir = crabport_core::config::warp_completions_dir().map_err(|e| e.to_string())?;
+    let dir = crabport_core::config::blocks_completions_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
     let sample = dir.join("example.toml.disabled");
@@ -85,7 +85,7 @@ pub fn open_custom_specs_dir() -> Result<PathBuf, String> {
     {
         let _ = fs::write(
             &sample,
-            "# Rename to `custom.toml` to enable your own Warp command completions.\n\
+            "# Rename to `custom.toml` to enable your own Blocks command completions.\n\
              # `complete_path` accepts: \"none\" | \"all\" | \"dirs\" | \"files\"\n\n\
              [[command]]\n\
              name = \"deploy\"\n\
@@ -116,28 +116,28 @@ fn cache_needs_refresh(path: &Path) -> bool {
         .map_or(true, |age| age >= CACHE_TTL)
 }
 
-type DoneCallback = Box<dyn FnOnce(Result<crabport_warp::CatalogStats, String>) + Send>;
+type DoneCallback = Box<dyn FnOnce(Result<crabport_blocks::CatalogStats, String>) + Send>;
 
-fn spawn_download(warp_dir: PathBuf, on_done: Option<DoneCallback>) {
+fn spawn_download(blocks_dir: PathBuf, on_done: Option<DoneCallback>) {
     if DOWNLOADING.swap(true, Ordering::AcqRel) {
         return;
     }
     *LAST_ERROR.lock() = None;
 
     std::thread::Builder::new()
-        .name("warp-catalog-fetch".to_string())
+        .name("blocks-catalog-fetch".to_string())
         .spawn(move || {
-            let result = fetch_and_cache(&warp_dir);
+            let result = fetch_and_cache(&blocks_dir);
             match &result {
                 Ok(stats) => {
                     tracing::info!(
                         total = stats.total_commands,
                         community = stats.community_commands,
-                        "warp community command catalog updated"
+                        "blocks community command catalog updated"
                     );
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "warp community command catalog download failed");
+                    tracing::warn!(error = %err, "blocks community command catalog download failed");
                     *LAST_ERROR.lock() = Some(err.clone());
                 }
             }
@@ -149,7 +149,7 @@ fn spawn_download(warp_dir: PathBuf, on_done: Option<DoneCallback>) {
         .ok();
 }
 
-fn fetch_and_cache(warp_dir: &Path) -> Result<crabport_warp::CatalogStats, String> {
+fn fetch_and_cache(blocks_dir: &Path) -> Result<crabport_blocks::CatalogStats, String> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(FETCH_TIMEOUT))
         .build()
@@ -158,10 +158,10 @@ fn fetch_and_cache(warp_dir: &Path) -> Result<crabport_warp::CatalogStats, Strin
     let mut last_err = String::from("no catalog URLs configured");
     let mut downloaded: Option<String> = None;
 
-    for &url in crabport_warp::TLDR_INDEX_URLS {
+    for &url in crabport_blocks::TLDR_INDEX_URLS {
         match agent
             .get(url)
-            .header("User-Agent", "CrabPort-Warp-Catalog/1.0")
+            .header("User-Agent", "CrabPort-Blocks-Catalog/1.0")
             .call()
         {
             Ok(mut resp) => match resp
@@ -182,13 +182,13 @@ fn fetch_and_cache(warp_dir: &Path) -> Result<crabport_warp::CatalogStats, Strin
     }
 
     let body = downloaded.ok_or(last_err)?;
-    fs::create_dir_all(warp_dir).map_err(|e| format!("create warp cache dir: {e}"))?;
-    let target = warp_dir.join("tldr-index.json");
-    let tmp = warp_dir.join("tldr-index.json.tmp");
+    fs::create_dir_all(blocks_dir).map_err(|e| format!("create blocks cache dir: {e}"))?;
+    let target = blocks_dir.join("tldr-index.json");
+    let tmp = blocks_dir.join("tldr-index.json.tmp");
     fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write temp cache: {e}"))?;
     fs::rename(&tmp, &target).map_err(|e| format!("commit cache file: {e}"))?;
 
-    Ok(crabport_warp::reload_global_catalog(Some(warp_dir)))
+    Ok(crabport_blocks::reload_global_catalog(Some(blocks_dir)))
 }
 
 fn open_path_in_os(dir: &Path) -> Result<(), String> {

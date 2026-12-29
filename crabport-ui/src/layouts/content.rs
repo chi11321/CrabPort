@@ -1048,22 +1048,22 @@ pub fn render_content(
                             ))
                             .child(div().w_px().h(px(14.0)).mx_0p5().bg(rgb(border())))
                             .child({
-                                let warp_active = crabport_core::config::with(|cfg| {
-                                    cfg.appearance.terminal.warp_mode
+                                let blocks_active = crabport_core::config::with(|cfg| {
+                                    cfg.appearance.terminal.block_mode
                                 });
-                                let handle_warp = handle.clone();
+                                let handle_blocks = handle.clone();
                                 render_toolbar_action_button(
-                                    "term-warp-mode",
+                                    "term-block-mode",
                                     "icons/wand-sparkles.svg",
-                                    t!("terminal.warp_mode").to_string(),
-                                    warp_active,
+                                    t!("terminal.block_mode").to_string(),
+                                    blocks_active,
                                     ctx.tooltip.clone(),
                                     move |_w, cx| {
                                         let _ = crabport_core::config::update(|cfg| {
-                                            cfg.appearance.terminal.warp_mode =
-                                                !cfg.appearance.terminal.warp_mode;
+                                            cfg.appearance.terminal.block_mode =
+                                                !cfg.appearance.terminal.block_mode;
                                         });
-                                        handle_warp.update(cx, |_, cx| cx.notify());
+                                        handle_blocks.update(cx, |_, cx| cx.notify());
                                         cx.refresh_windows();
                                     },
                                 )
@@ -2438,7 +2438,7 @@ impl RenderOnce for SplitPaneFrame {
                 }
             });
 
-        let pane_warp_ui = crabport_core::config::with(|cfg| cfg.appearance.terminal.warp_mode)
+        let pane_blocks_ui = crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
             && self
                 .view
                 .as_ref()
@@ -2459,9 +2459,9 @@ impl RenderOnce for SplitPaneFrame {
             None
         };
 
-        // In Warp Mode the bottom composer bar already displays the host /
+        // In Blocks mode the bottom composer bar already displays the host /
         // local session chip, so hide the overlapping bottom-right pane badge.
-        let host_badge = if pane_warp_ui {
+        let host_badge = if pane_blocks_ui {
             None
         } else {
             raw_host_label.clone()

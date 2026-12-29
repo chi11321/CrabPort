@@ -1706,12 +1706,12 @@ impl CrabportApp {
         }
     }
 
-    /// Broadcast a Warp Mode composer draft or clear action to sibling panes
+    /// Broadcast a Blocks mode composer draft or clear action to sibling panes
     /// in the same tab when `sync_input` is enabled.
-    pub fn broadcast_warp_sync(
+    pub fn broadcast_blocks_sync(
         &self,
         source_view_id: EntityId,
-        msg: &crate::views::terminal::warp::WarpSyncMsg,
+        msg: &crate::views::terminal::blocks::BlockSyncMsg,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1734,7 +1734,7 @@ impl CrabportApp {
             .filter_map(|pid| self.pane_views.get(&pid).cloned())
             .collect();
         for target in targets {
-            target.update(cx, |v, cx| v.apply_synced_warp_msg(msg, window, cx));
+            target.update(cx, |v, cx| v.apply_synced_blocks_msg(msg, window, cx));
         }
     }
 
@@ -1848,11 +1848,11 @@ impl CrabportApp {
                     });
                 });
             });
-            v.set_on_warp_sync(move |msg, window, cx| {
+            v.set_on_blocks_sync(move |msg, window, cx| {
                 let h = app_handle6.clone();
                 window.defer(cx, move |window, cx| {
                     let _ = h.update(cx, |app, cx| {
-                        app.broadcast_warp_sync(view_id_for_input, &msg, window, cx);
+                        app.broadcast_blocks_sync(view_id_for_input, &msg, window, cx);
                     });
                 });
             });

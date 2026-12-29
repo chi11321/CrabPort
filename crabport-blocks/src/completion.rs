@@ -1,9 +1,9 @@
-//! Fast, declarative command completion engine for Warp Mode.
+//! Fast, declarative command completion engine for Blocks mode.
 //!
 //! Combines four ranking layers into a compact suggestion list + inline
 //! ghost-text suffix:
 //! 1. **Session & shell history**: previously run commands matching the typed
-//!    prefix (exact prefix matches also power Fish/Warp-style inline ghost text).
+//!    prefix (exact prefix matches also power inline ghost text).
 //! 2. **Declarative TOML specs + community `tldr-pages` catalog**
 //!    ([`crate::spec::CompletionCatalog`]): command names, descriptions,
 //!    nested subcommands, and per-command `complete_path` rules.
@@ -45,7 +45,7 @@ pub struct RemoteEntryHint {
 
 /// Snapshot of contextual data passed into [`CompletionEngine::query`].
 pub struct CompletionContext<'a> {
-    /// Commands executed in the current Warp session (oldest → newest).
+    /// Commands executed in the current Blocks session (oldest → newest).
     pub session_commands: &'a [String],
     /// Global/tab history entries (most recent first).
     pub history: &'a [String],
@@ -703,7 +703,7 @@ pub fn parse_ls_1ap_output(output: &str) -> Vec<RemoteEntryHint> {
 }
 
 /// Build a safe POSIX shell command that lists `dir` via `ls -1Ap` for remote
-/// Warp path completion (`~` is expanded outside single quotes).
+/// Blocks path completion (`~` is expanded outside single quotes).
 pub fn build_remote_ls_command(dir: &str) -> String {
     if dir == "~" {
         return "ls -1Ap -- \"$HOME\" 2>/dev/null".to_string();
@@ -965,7 +965,7 @@ mod tests {
     fn available_commands_filters_uninstalled_but_keeps_history_and_user_specs() {
         let mut engine = CompletionEngine::new();
         let dir = std::env::temp_dir().join(format!(
-            "crabport-warp-user-filter-{}",
+            "crabport-blocks-user-filter-{}",
             std::process::id()
         ));
         let comp_dir = dir.join("completions");

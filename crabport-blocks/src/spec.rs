@@ -2,11 +2,11 @@
 //! cache loader.
 //!
 //! Sources are layered in ascending priority (higher overrides lower):
-//! 1. Cached community catalog (`{data_dir}/crabport/warp/tldr-index.json`,
+//! 1. Cached community catalog (`{data_dir}/crabport/blocks/tldr-index.json`,
 //!    downloaded from `tldr-pages` — thousands of commands & subcommands).
 //! 2. Built-in curated TOML specs (`specs/builtin.toml`, embedded at compile
 //!    time, with descriptions and `complete_path` rules).
-//! 3. User custom TOML specs (`{data_dir}/crabport/warp/completions/*.toml`,
+//! 3. User custom TOML specs (`{data_dir}/crabport/blocks/completions/*.toml`,
 //!    allowing power users to add/override any command or path rule).
 
 use std::collections::BTreeMap;
@@ -92,7 +92,7 @@ struct TldrCommand {
     platform: Vec<String>,
 }
 
-/// Summary statistics for the Settings → Warp UI.
+/// Summary statistics for the Settings → Blocks UI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CatalogStats {
     pub total_commands: usize,
@@ -119,13 +119,13 @@ impl CompletionCatalog {
     }
 
     /// Build a full catalog layering:
-    /// 1. Cached `tldr-index.json` (if present in `warp_dir`)
+    /// 1. Cached `tldr-index.json` (if present in `blocks_dir`)
     /// 2. Embedded `builtin.toml`
-    /// 3. User custom `*.toml` files in `warp_dir/completions/`
-    pub fn load_from_dir(warp_dir: Option<&Path>) -> Self {
+    /// 3. User custom `*.toml` files in `blocks_dir/completions/`
+    pub fn load_from_dir(blocks_dir: Option<&Path>) -> Self {
         let mut catalog = Self::default();
 
-        if let Some(dir) = warp_dir {
+        if let Some(dir) = blocks_dir {
             let tldr_path = dir.join("tldr-index.json");
             if let Ok(raw) = fs::read_to_string(&tldr_path) {
                 catalog.stats.community_commands = catalog.merge_tldr_index_json(&raw);
@@ -134,7 +134,7 @@ impl CompletionCatalog {
 
         catalog.stats.builtin_commands = catalog.merge_toml_str(BUILTIN_SPECS_TOML).unwrap_or(0);
 
-        if let Some(dir) = warp_dir {
+        if let Some(dir) = blocks_dir {
             let user_dir = dir.join("completions");
             if let Ok(rd) = fs::read_dir(&user_dir) {
                 let mut paths: Vec<_> = rd
@@ -379,7 +379,7 @@ fn split_known_tldr_subcommand(name: &str) -> Option<(&'static str, &str)> {
 
 /// Process-wide shared completion catalog. Initialized lazily from
 /// `specs/builtin.toml` and refreshed via [`reload_global_catalog`] once the
-/// app resolves `{data_dir}/crabport/warp`.
+/// app resolves `{data_dir}/crabport/blocks`.
 static GLOBAL_CATALOG: LazyLock<RwLock<Arc<CompletionCatalog>>> =
     LazyLock::new(|| RwLock::new(Arc::new(CompletionCatalog::builtin())));
 
@@ -388,10 +388,10 @@ pub fn global_catalog() -> Arc<CompletionCatalog> {
     GLOBAL_CATALOG.read().clone()
 }
 
-/// Reload the process-wide [`CompletionCatalog`] from `warp_dir` (layering
+/// Reload the process-wide [`CompletionCatalog`] from `blocks_dir` (layering
 /// cached `tldr-index.json`, built-in `builtin.toml`, and user `completions/*.toml`).
-pub fn reload_global_catalog(warp_dir: Option<&Path>) -> CatalogStats {
-    let catalog = Arc::new(CompletionCatalog::load_from_dir(warp_dir));
+pub fn reload_global_catalog(blocks_dir: Option<&Path>) -> CatalogStats {
+    let catalog = Arc::new(CompletionCatalog::load_from_dir(blocks_dir));
     let stats = catalog.stats();
     *GLOBAL_CATALOG.write() = catalog;
     stats

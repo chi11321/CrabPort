@@ -114,7 +114,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
     entries!(
         // ---- App-level (configurable) ----
         "toggle_command" => crate::app::ToggleCommand, GLOBAL_NO_ALT, plat("cmd-k", "ctrl-k"), true;
-        "toggle_warp_mode" => crate::app::ToggleWarpMode, GLOBAL_NO_ALT, plat("cmd-shift-b", "ctrl-shift-b"), true;
+        "toggle_block_mode" => crate::app::ToggleBlockMode, GLOBAL_NO_ALT, plat("cmd-shift-b", "ctrl-shift-b"), true;
         "open_settings" => crate::menus::OpenSettings, None, plat("cmd-,", "ctrl-,"), true;
         "open_about" => crate::menus::OpenAbout, None, plat("cmd-shift-a", "ctrl-shift-a"), true;
         // ---- App-level (not configurable, still registered) ----
