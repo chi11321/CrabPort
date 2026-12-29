@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::Presence;
 use gpui_animation::preset::pop::{PopConfig, PopTarget, PopTransitionExt, record_pop_origin};
 use rust_i18n::t;
 
@@ -23,8 +24,8 @@ use crate::components::list_row::mono_font;
 use crate::components::scroll::ScrollbarOverlay;
 use crate::layouts::toolbar::human_bytes;
 use crate::motion::{
-    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, duration_base,
-    duration_moderate, speed_multiplier,
+    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, SPRING_TACTILE,
+    duration_base, duration_moderate, speed_multiplier,
 };
 use crate::views::terminal::toolbar::disk_pressure_color;
 
@@ -167,6 +168,38 @@ impl DiskPopover {
     }
 }
 
+/// Animated active left accent pill for a disk row, matching the sidebar's
+/// `ActiveNavPill` spring expansion from the vertical center.
+#[derive(IntoElement)]
+struct ActiveDiskPill {
+    id: ElementId,
+    active: bool,
+}
+
+impl RenderOnce for ActiveDiskPill {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let sample = Presence::new(self.id, self.active, duration_moderate(), SPRING_TACTILE)
+            .sample(window, cx);
+        if !sample.is_mounted() {
+            return div().absolute().size_0().into_any_element();
+        }
+        let p = sample.progress;
+        let h = (26.0 * p).max(2.0);
+        // Inner height of the 1px-bordered row is `ROW_H - 2.0`.
+        let inner_h = ROW_H - 2.0;
+        div()
+            .absolute()
+            .left(px(1.0))
+            .top(px((inner_h - h) * 0.5))
+            .w(px(3.0))
+            .h(px(h))
+            .rounded_full()
+            .bg(rgb(term_blue()))
+            .opacity(p)
+            .into_any_element()
+    }
+}
+
 fn format_ratio(used: u64, total: u64) -> String {
     let (u_val, u_unit) = human_bytes(used);
     let (t_val, t_unit) = human_bytes(total);
@@ -196,27 +229,18 @@ fn render_disk_row(
         text_primary()
     };
 
+    let is_active = selected && selectable;
+    let pill_id = ElementId::NamedChild(id.clone().into(), "__pill".into());
+
+    let unselected_bg = rgba((btn_bg_hover() << 8) | 0x00);
     let selected_bg = rgba((term_blue() << 8) | 0x1A);
-    let rest_bg = if selected && selectable {
-        selected_bg
-    } else {
-        rgba((btn_bg_hover() << 8) | 0x00)
-    };
-    let hover_bg = if selected && selectable {
-        rgba((term_blue() << 8) | 0x30)
-    } else {
-        rgba((btn_bg_hover() << 8) | 0xD8)
-    };
-    let rest_border = if selected && selectable {
-        rgba((term_blue() << 8) | 0x33)
-    } else {
-        rgba((border() << 8) | 0x00)
-    };
-    let hover_border = if selected && selectable {
-        rgba((term_blue() << 8) | 0x66)
-    } else {
-        rgba((border() << 8) | 0xCC)
-    };
+    let unselected_hover_bg = rgba((btn_bg_hover() << 8) | 0xD8);
+    let selected_hover_bg = rgba((term_blue() << 8) | 0x30);
+
+    let unselected_border = rgba((border() << 8) | 0x00);
+    let selected_border = rgba((term_blue() << 8) | 0x33);
+    let unselected_hover_border = rgba((border() << 8) | 0xCC);
+    let selected_hover_border = rgba((term_blue() << 8) | 0x66);
 
     let row = div()
         .id(id.clone())
@@ -227,25 +251,26 @@ fn render_disk_row(
         .py_1p5()
         .rounded(RADIUS_SM)
         .border_1()
-        .border_color(rest_border)
-        .bg(rest_bg)
+        .border_color(if is_active {
+            selected_border
+        } else {
+            unselected_border
+        })
+        .bg(if is_active {
+            selected_bg
+        } else {
+            unselected_bg
+        })
         .flex()
         .flex_col()
         .justify_center()
         .gap_1p5()
         .when(selectable, |el| el.cursor_pointer())
-        // Left accent strip when pinned (absolute so zero horizontal shift).
-        .when(selected && selectable, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(2.0))
-                    .top(px(11.0))
-                    .bottom(px(11.0))
-                    .w(px(3.0))
-                    .rounded_full()
-                    .bg(rgb(term_blue())),
-            )
+        // Left accent pill: spring-animated from vertical center, matching
+        // sidebar's `ActiveNavPill` (absolute so zero horizontal shift).
+        .child(ActiveDiskPill {
+            id: pill_id,
+            active: is_active,
         })
         // Top line: mount point / name on left, ratio + % on right.
         .child(
@@ -342,11 +367,25 @@ fn render_disk_row(
         animated = animated.on_click(cb);
     }
     animated
+        .transition_when_else(
+            is_active,
+            duration_moderate(),
+            EASE_FLUID,
+            move |el| el.bg(selected_bg).border_color(selected_border),
+            move |el| el.bg(unselected_bg).border_color(unselected_border),
+        )
         .transition_on_hover(duration_moderate(), EASE_FLUID, move |hovered, el| {
-            if *hovered {
-                el.bg(hover_bg).border_color(hover_border)
+            if is_active {
+                if *hovered {
+                    el.bg(selected_hover_bg).border_color(selected_hover_border)
+                } else {
+                    el.bg(selected_bg).border_color(selected_border)
+                }
+            } else if *hovered {
+                el.bg(unselected_hover_bg)
+                    .border_color(unselected_hover_border)
             } else {
-                el.bg(rest_bg).border_color(rest_border)
+                el.bg(unselected_bg).border_color(unselected_border)
             }
         })
         .into_any_element()
