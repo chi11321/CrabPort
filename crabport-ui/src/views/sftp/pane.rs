@@ -183,12 +183,11 @@ pub(crate) fn is_sftp_permission_error(message: &str) -> bool {
         || lower.contains("code: 3")
 }
 
-/// Minimum cooldown between consecutive parent-directory double-click triggers
-/// so frantic clicking never leaps multiple levels at once.
-const PARENT_NAV_COOLDOWN: Duration = Duration::from_millis(260);
-/// Extra guard window while waiting for an async remote directory change for
-/// the same `cwd` to complete.
-const PARENT_NAV_SAME_CWD_GUARD: Duration = Duration::from_millis(600);
+/// In-flight guard window while waiting for an async remote directory change
+/// for the *same* `cwd` to finish. As soon as `cwd` actually updates (e.g.
+/// local SFTP or fast SSH), the next double-click fires immediately with zero
+/// cooldown so continuous double-clicking climbs parent directories smoothly.
+const PARENT_NAV_SAME_CWD_GUARD: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
 struct ParentRowTriggerState {
@@ -234,24 +233,22 @@ impl RenderOnce for SftpParentRow {
             .when(can_go_up, |el| {
                 el.cursor_pointer()
                     .on_mouse_down(MouseButton::Left, move |event, w, cx| {
-                        // Only fire on a true OS double-click (`click_count == 2`),
-                        // never on spaced single clicks (`click_count == 1`) or
-                        // triple/quadruple clicks (`click_count >= 3`).
-                        if event.click_count != 2 {
+                        // Fire once per double-click pair (`click_count == 2, 4, 6, ...`):
+                        // - spaced single clicks (`click_count == 1`) never fire,
+                        // - odd clicks in a rapid sequence (`3, 5, ...`) never fire,
+                        // - continuous double-clicking (`1-2`, `3-4`, `5-6`) climbs
+                        //   up one directory per double-click!
+                        if event.click_count < 2 || event.click_count % 2 != 0 {
                             return;
                         }
                         let should_fire = guard_state.update(cx, |s, _| {
                             let now = Instant::now();
-                            if let Some(prev_at) = s.last_triggered_at {
-                                let elapsed = now.saturating_duration_since(prev_at);
-                                if elapsed < PARENT_NAV_COOLDOWN {
-                                    return false;
-                                }
-                                if s.last_cwd.as_deref() == Some(cwd.as_str())
-                                    && elapsed < PARENT_NAV_SAME_CWD_GUARD
-                                {
-                                    return false;
-                                }
+                            if s.last_cwd.as_deref() == Some(cwd.as_str())
+                                && let Some(prev_at) = s.last_triggered_at
+                                && now.saturating_duration_since(prev_at)
+                                    < PARENT_NAV_SAME_CWD_GUARD
+                            {
+                                return false;
                             }
                             s.last_cwd = Some(cwd.clone());
                             s.last_triggered_at = Some(now);
@@ -264,7 +261,7 @@ impl RenderOnce for SftpParentRow {
             })
             .when(!can_go_up, |el| el.opacity(0.4))
             .with_transition(row_id)
-            .transition_on_hover(duration_fast(), EASE_OUT, move |hovered, el| {
+            .transition_on_hover(duration_moderate(), EASE_FLUID, move |hovered, el| {
                 if can_go_up && *hovered {
                     el.bg(hover_bg)
                 } else {

@@ -270,6 +270,9 @@ impl CrabportApp {
         let notifications =
             cx.new(|_cx| NotificationController::new(NotificationPosition::BottomRight));
         let transfers = cx.new(|_cx| crate::views::sftp::TransferCenter::new());
+        let disk_popover = cx.new(|_cx| {
+            crate::views::terminal::disk_popover::DiskPopover::new(app_entity.downgrade())
+        });
         let tunnels = Arc::new(crate::views::tunnels::TunnelRegistry::new());
 
         // Read persisted data through the shared global store. The global
@@ -299,6 +302,7 @@ impl CrabportApp {
             tooltip,
             notifications,
             transfers,
+            disk_popover,
             tunnels,
             command_palette,
             sftp_panel,
@@ -676,6 +680,8 @@ impl Render for CrabportApp {
             .child(self.app_ctx.notifications.clone())
             // -- Global SFTP transfer-history popover --
             .child(self.app_ctx.transfers.clone())
+            // -- Global toolbar disk-usage popover --
+            .child(self.app_ctx.disk_popover.clone())
             // -- Group form overlay (new / rename group, shared across kinds) --
             .when_some(group_form_state, |el, state| {
                 el.child(crate::views::groups::GroupFormView::new(

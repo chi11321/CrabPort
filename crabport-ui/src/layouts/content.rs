@@ -869,108 +869,140 @@ pub fn render_content(
                 // paint phase — see `render_panel_drag_canvas`).
                 .child(render_panel_drag_canvas(handle)),
         )
-        .child(render_terminal_toolbar(
-            TerminalToolbarInput::new(is_terminal, status, metrics, sftp_progress),
-            // The caller already passes `app_ctx` (which owns the context
-            // menu controller) into `render_content`, so we grab it
-            // directly here. Going through `handle.read_with(cx, ...)` would
-            // panic — `CrabportApp` is already borrowed mutably by its own
-            // `render` method, and GPUI forbids nested reads of the same
-            // entity ("cannot read while it is already being updated").
-            Some(ctx.context_menu.clone()),
-            // Trailing right-aligned toolbar controls:
-            // - SFTP tab: transfer history toggle.
-            // - Terminal tabs: split-right, split-down, and side-panel toggle
-            //   (moved off the terminal canvas into the bottom status bar so
-            //   they never overlap shell output).
-            if is_sftp_tab {
-                let transfers = ctx.transfers.clone();
-                let on = transfers.read_with(cx, |c, _| c.is_open());
-                vec![crate::views::sftp::render_transfers_toggle(transfers, on).into_any_element()]
-            } else if is_terminal
-                && (terminal_views.contains_key(&active_tab_id)
-                    || split_trees.contains_key(&active_tab_id))
-            {
-                let handle_split_r = handle.clone();
-                let handle_split_d = handle.clone();
-                let handle_panel = handle.clone();
-                vec![
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(render_toolbar_action_button(
-                            "term-split-right",
-                            "icons/columns-2.svg",
-                            t!("terminal.split_right").to_string(),
-                            false,
-                            ctx.tooltip.clone(),
-                            move |_w, cx| {
-                                handle_split_r.update(cx, |app, cx| {
-                                    app.split_active_pane(SplitDir::Vertical, cx);
-                                });
-                            },
-                        ))
-                        .child(render_toolbar_action_button(
-                            "term-split-down",
-                            "icons/rows-2.svg",
-                            t!("terminal.split_down").to_string(),
-                            false,
-                            ctx.tooltip.clone(),
-                            move |_w, cx| {
-                                handle_split_d.update(cx, |app, cx| {
-                                    app.split_active_pane(SplitDir::Horizontal, cx);
-                                });
-                            },
-                        ))
-                        .child(
-                            div()
-                                .w_px()
-                                .h(px(14.0))
-                                .mx_0p5()
-                                .bg(rgb(border())),
-                        )
-                        .child(render_toolbar_action_button(
-                            "term-toggle-panel",
-                            "icons/panel-right.svg",
-                            t!("terminal.toggle_panel").to_string(),
-                            panel_show,
-                            ctx.tooltip.clone(),
-                            move |_w, cx| {
-                                handle_panel.update(cx, |app, cx| {
-                                    app.toggle_right_panel(active_tab_id, cx);
-                                });
-                            },
-                        ))
-                        .into_any_element(),
-                ]
+        .child({
+            let disk_for_popover = if is_terminal {
+                metrics.disk.clone()
             } else {
-                Vec::new()
-            },
-            // Clicking the in-flight transfer chip expands the transfer
-            // panel (anchored at the chip), so pause / cancel are one click
-            // away from the status the user is looking at.
-            Some(std::rc::Rc::new({
-                let transfers = ctx.transfers.clone();
-                move |pos: gpui::Point<gpui::Pixels>, cx: &mut App| {
-                    let _ = transfers.update(cx, |c, cx| c.toggle(pos, cx));
-                }
-            })
-                as std::rc::Rc<dyn Fn(gpui::Point<gpui::Pixels>, &mut App)>),
-            {
-                let handle = handle.clone();
-                move |id, cx| {
-                    // Toggle the slot's visibility flag in config and persist.
-                    // The toolbar reads the flag on the next render, so the
-                    // ctxmenu checkmark updates immediately.
-                    let _ = crabport_core::config::update(|cfg| {
-                        cfg.appearance.terminal.toolbar.toggle(id);
-                    });
-                    let _ = handle.update(cx, |_, cx| cx.notify());
-                }
-            },
-        ))
+                None
+            };
+            if ctx.disk_popover.read_with(cx, |p, _| p.is_mounted()) {
+                ctx.disk_popover.update(cx, |p, cx| {
+                    p.sync(active_tab_id, disk_for_popover.clone(), cx);
+                });
+            }
+            let (disk_selected_mount, disk_popover_open) = ctx
+                .disk_popover
+                .read_with(cx, |p, _| (p.selected_mount(active_tab_id), p.is_open()));
+
+            render_terminal_toolbar(
+                TerminalToolbarInput::new(is_terminal, status, metrics, sftp_progress)
+                    .disk_popover_state(disk_selected_mount, disk_popover_open),
+                // The caller already passes `app_ctx` (which owns the context
+                // menu controller) into `render_content`, so we grab it
+                // directly here. Going through `handle.read_with(cx, ...)` would
+                // panic — `CrabportApp` is already borrowed mutably by its own
+                // `render` method, and GPUI forbids nested reads of the same
+                // entity ("cannot read while it is already being updated").
+                Some(ctx.context_menu.clone()),
+                // Trailing right-aligned toolbar controls:
+                // - SFTP tab: transfer history toggle.
+                // - Terminal tabs: split-right, split-down, and side-panel toggle
+                //   (moved off the terminal canvas into the bottom status bar so
+                //   they never overlap shell output).
+                if is_sftp_tab {
+                    let transfers = ctx.transfers.clone();
+                    let on = transfers.read_with(cx, |c, _| c.is_open());
+                    vec![
+                        crate::views::sftp::render_transfers_toggle(transfers, on)
+                            .into_any_element(),
+                    ]
+                } else if is_terminal
+                    && (terminal_views.contains_key(&active_tab_id)
+                        || split_trees.contains_key(&active_tab_id))
+                {
+                    let handle_split_r = handle.clone();
+                    let handle_split_d = handle.clone();
+                    let handle_panel = handle.clone();
+                    vec![
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(render_toolbar_action_button(
+                                "term-split-right",
+                                "icons/columns-2.svg",
+                                t!("terminal.split_right").to_string(),
+                                false,
+                                ctx.tooltip.clone(),
+                                move |_w, cx| {
+                                    handle_split_r.update(cx, |app, cx| {
+                                        app.split_active_pane(SplitDir::Vertical, cx);
+                                    });
+                                },
+                            ))
+                            .child(render_toolbar_action_button(
+                                "term-split-down",
+                                "icons/rows-2.svg",
+                                t!("terminal.split_down").to_string(),
+                                false,
+                                ctx.tooltip.clone(),
+                                move |_w, cx| {
+                                    handle_split_d.update(cx, |app, cx| {
+                                        app.split_active_pane(SplitDir::Horizontal, cx);
+                                    });
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .w_px()
+                                    .h(px(14.0))
+                                    .mx_0p5()
+                                    .bg(rgb(border())),
+                            )
+                            .child(render_toolbar_action_button(
+                                "term-toggle-panel",
+                                "icons/panel-right.svg",
+                                t!("terminal.toggle_panel").to_string(),
+                                panel_show,
+                                ctx.tooltip.clone(),
+                                move |_w, cx| {
+                                    handle_panel.update(cx, |app, cx| {
+                                        app.toggle_right_panel(active_tab_id, cx);
+                                    });
+                                },
+                            ))
+                            .into_any_element(),
+                    ]
+                } else {
+                    Vec::new()
+                },
+                // Clicking the disk chip opens the multi-disk popover anchored
+                // directly above the chip.
+                Some(std::rc::Rc::new({
+                    let disk_popover = ctx.disk_popover.clone();
+                    let disk_snapshot = disk_for_popover;
+                    move |pos: gpui::Point<gpui::Pixels>, cx: &mut App| {
+                        let _ = disk_popover.update(cx, |p, cx| {
+                            p.toggle(pos, active_tab_id, disk_snapshot.clone(), cx);
+                        });
+                    }
+                })
+                    as std::rc::Rc<dyn Fn(gpui::Point<gpui::Pixels>, &mut App)>),
+                // Clicking the in-flight transfer chip expands the transfer
+                // panel (anchored at the chip), so pause / cancel are one click
+                // away from the status the user is looking at.
+                Some(std::rc::Rc::new({
+                    let transfers = ctx.transfers.clone();
+                    move |pos: gpui::Point<gpui::Pixels>, cx: &mut App| {
+                        let _ = transfers.update(cx, |c, cx| c.toggle(pos, cx));
+                    }
+                })
+                    as std::rc::Rc<dyn Fn(gpui::Point<gpui::Pixels>, &mut App)>),
+                {
+                    let handle = handle.clone();
+                    move |id, cx| {
+                        // Toggle the slot's visibility flag in config and persist.
+                        // The toolbar reads the flag on the next render, so the
+                        // ctxmenu checkmark updates immediately.
+                        let _ = crabport_core::config::update(|cfg| {
+                            cfg.appearance.terminal.toolbar.toggle(id);
+                        });
+                        let _ = handle.update(cx, |_, cx| cx.notify());
+                    }
+                },
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------

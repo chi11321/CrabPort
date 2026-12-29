@@ -9,8 +9,8 @@ use crate::app_state::AppState;
 use crate::color::*;
 use crate::components::list_row::mono_font;
 use crate::motion::{
-    EASE_STANDARD, RADIUS_MD, SPRING_SMOOTH, SPRING_TACTILE, content_follow, duration_drawer,
-    duration_fast, duration_moderate,
+    EASE_FLUID, RADIUS_MD, SPRING_SMOOTH, SPRING_TACTILE, content_follow, duration_drawer,
+    duration_moderate,
 };
 use crate::windows::AuxWindowKind;
 
@@ -67,9 +67,16 @@ fn render_nav_item(
     let h = handle.clone();
     let row_id = ElementId::Name(format!("sidebar-{item:?}").into());
     let pill_id = ElementId::Name(format!("sidebar-pill-{item:?}").into());
-    let rest_bg = rgba((surface_hover() << 8) | 0x00);
+    let rest_bg = rgba((surface_active() << 8) | 0x00);
     let selected_bg = rgb(surface_active());
-    let hover_bg = rgb(surface_hover());
+    let hover_bg = rgba((surface_active() << 8) | 0xCC);
+    let selected_hover_bg = rgb(btn_bg_hover());
+    let rest_text = rgb(if is_selected {
+        text_primary()
+    } else {
+        text_muted()
+    });
+    let hover_text = rgb(text_primary());
 
     div()
         .id(row_id.clone())
@@ -79,31 +86,36 @@ fn render_nav_item(
         .px_2p5()
         .rounded(RADIUS_MD)
         .bg(if is_selected { selected_bg } else { rest_bg })
+        .text_color(rest_text)
         .flex()
         .flex_row()
         .items_center()
         .cursor_pointer()
+        .with_transition(row_id)
         .on_click(move |_e, _w, cx| {
             h.update(cx, |app, cx| {
                 app.sidebar_item = item;
                 cx.notify();
             });
         })
-        .with_transition(row_id)
         .transition_when_else(
             is_selected,
-            duration_fast(),
-            EASE_STANDARD,
-            move |el| el.bg(selected_bg),
-            move |el| el.bg(rest_bg),
+            duration_moderate(),
+            EASE_FLUID,
+            move |el| el.bg(selected_bg).text_color(hover_text),
+            move |el| el.bg(rest_bg).text_color(rest_text),
         )
-        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+        .transition_on_hover(duration_moderate(), EASE_FLUID, move |hovered, el| {
             if is_selected {
-                el.bg(selected_bg)
+                if *hovered {
+                    el.bg(selected_hover_bg).text_color(hover_text)
+                } else {
+                    el.bg(selected_bg).text_color(hover_text)
+                }
             } else if *hovered {
-                el.bg(hover_bg)
+                el.bg(hover_bg).text_color(hover_text)
             } else {
-                el.bg(rest_bg)
+                el.bg(rest_bg).text_color(rest_text)
             }
         })
         .child(ActiveNavPill {
@@ -135,11 +147,6 @@ fn render_nav_item(
                     div()
                         .text_sm()
                         .when(is_selected, |el| el.font_weight(FontWeight::MEDIUM))
-                        .text_color(rgb(if is_selected {
-                            text_primary()
-                        } else {
-                            text_muted()
-                        }))
                         .whitespace_nowrap(),
                     item.label(),
                 )),
@@ -155,8 +162,10 @@ fn render_action_row(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let row_id = ElementId::Name(id.into());
-    let rest_bg = rgba((surface_hover() << 8) | 0x00);
-    let hover_bg = rgb(surface_hover());
+    let rest_bg = rgba((surface_active() << 8) | 0x00);
+    let hover_bg = rgba((surface_active() << 8) | 0xCC);
+    let rest_text = rgb(text_muted());
+    let hover_text = rgb(text_primary());
 
     div()
         .id(row_id.clone())
@@ -165,19 +174,20 @@ fn render_action_row(
         .px_2p5()
         .rounded(RADIUS_MD)
         .bg(rest_bg)
+        .text_color(rest_text)
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .gap_2()
         .cursor_pointer()
-        .on_click(on_click)
         .with_transition(row_id)
-        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+        .on_click(on_click)
+        .transition_on_hover(duration_moderate(), EASE_FLUID, move |hovered, el| {
             if *hovered {
-                el.bg(hover_bg)
+                el.bg(hover_bg).text_color(hover_text)
             } else {
-                el.bg(rest_bg)
+                el.bg(rest_bg).text_color(rest_text)
             }
         })
         .child(
@@ -194,13 +204,7 @@ fn render_action_row(
                         .flex_shrink_0()
                         .text_color(rgb(icon_color)),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .whitespace_nowrap()
-                        .child(label),
-                ),
+                .child(div().text_xs().whitespace_nowrap().child(label)),
         )
         .when_some(trailing, |el, badge| {
             el.child(

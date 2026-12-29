@@ -453,19 +453,60 @@ pub struct CpuStats {
     pub usage_pct: f32,
 }
 
-/// Disk utilization snapshot. `used` / `total` are bytes on the *primary*
-/// disk (the one the OS boots from on the local machine, or `/` on the
-/// remote). We intentionally do not surface every mount: a typical user
-/// only cares about "how full is my main drive", and enumerating every
-/// mount on a server with many volumes would make the chip unreadable
-/// and slow to query.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DiskStats {
+/// Per-volume / per-mount disk utilization entry surfaced in the toolbar disk
+/// popover.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskEntry {
+    /// Mount point (e.g. `"/"`, `"/Volumes/SN530"`, `"C:\\"`).
+    pub mount_point: String,
+    /// Underlying device or volume label (e.g. `"/dev/sda1"`, `"Macintosh HD"`).
+    pub name: String,
     pub total: u64,
     pub used: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Disk utilization snapshot.
+///
+/// `used` and `total` hold the aggregated (summed) usage across all real,
+/// deduplicated volumes so the toolbar chip displays the combined total by
+/// default. `disks` keeps the per-volume breakdown for the toolbar disk
+/// popover, wrapped in an `Arc` so cloning [`RemoteMetrics`] on every render
+/// frame is a cheap refcount bump.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskStats {
+    pub total: u64,
+    pub used: u64,
+    pub disks: Arc<Vec<DiskEntry>>,
+}
+
+impl DiskStats {
+    /// Build an aggregated [`DiskStats`] from an already-filtered, ordered list
+    /// of volumes. Returns `None` if `disks` is empty or the summed capacity
+    /// is zero.
+    pub fn from_entries(disks: Vec<DiskEntry>) -> Option<Self> {
+        let mut total: u64 = 0;
+        let mut used: u64 = 0;
+        for d in &disks {
+            total = total.saturating_add(d.total);
+            used = used.saturating_add(d.used);
+        }
+        if total == 0 || disks.is_empty() {
+            return None;
+        }
+        Some(Self {
+            total,
+            used,
+            disks: Arc::new(disks),
+        })
+    }
+
+    /// Look up a single volume by exact mount point.
+    pub fn find_mount(&self, mount_point: &str) -> Option<&DiskEntry> {
+        self.disks.iter().find(|d| d.mount_point == mount_point)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RemoteMetrics {
     pub latency_ms: Option<u32>,
     pub memory: Option<MemoryStats>,

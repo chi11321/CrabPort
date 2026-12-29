@@ -12,8 +12,9 @@
 //!   (such as `v_virtual_list`, `gpui::list`, or the terminal grid).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -36,6 +37,94 @@ const SETTLE_EPSILON_PX: f32 = 0.35;
 /// Drift threshold in logical pixels used to detect external scroll changes
 /// (e.g. dragging the scrollbar thumb or programmatic `scroll_to_item`).
 const EXTERNAL_DRIFT_PX: f32 = 1.5;
+
+/// How long an active scroll container retains scroll focus after it stops
+/// moving before nested inner scroll containers are allowed to claim focus.
+const SCROLL_LOCK_COOLDOWN: Duration = Duration::from_millis(350);
+
+/// Residual smooth-scroll travel above which the container is still visibly
+/// moving and keeps its scroll focus lock warm.
+const LOCK_ACTIVE_MOTION_PX: f32 = 1.5;
+
+// ---------------------------------------------------------------------------
+// Per-window scroll focus lock (prevents inner scrollbars stealing outer scroll)
+// ---------------------------------------------------------------------------
+
+/// Tracks which scroll container currently owns the active scroll gesture in a
+/// window.
+///
+/// While an outer container owns the lock (actively scrolling, or within
+/// [`SCROLL_LOCK_COOLDOWN`] of its last movement), its `DispatchPhase::Capture`
+/// listener intercepts vertical wheel/trackpad events *before* any nested inner
+/// scrollable (including `ScrollView`, `ScrollbarOverlay`, `v_virtual_list`,
+/// or multiline `Input`) can hijack the gesture as it scrolls under the cursor.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScrollFocusLock {
+    owner: Option<ElementId>,
+    last_activity: Option<Instant>,
+}
+
+impl ScrollFocusLock {
+    pub(crate) fn is_owned_by(&self, id: &ElementId, now: Instant) -> bool {
+        match (&self.owner, self.last_activity) {
+            (Some(owner), Some(last)) => {
+                owner == id && now.saturating_duration_since(last) < SCROLL_LOCK_COOLDOWN
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn acquire(&mut self, id: ElementId, now: Instant) {
+        self.owner = Some(id);
+        self.last_activity = Some(now);
+    }
+
+    pub(crate) fn refresh_if_owned(&mut self, id: &ElementId, now: Instant) {
+        if self.owner.as_ref() == Some(id) {
+            self.last_activity = Some(now);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScrollLockRegistry {
+    by_window: HashMap<WindowId, ScrollFocusLock>,
+}
+
+impl Global for ScrollLockRegistry {}
+
+#[inline]
+fn is_scroll_locked_by(id: &ElementId, now: Instant, window: &Window, cx: &App) -> bool {
+    let win_id = window.window_handle().window_id();
+    cx.try_global::<ScrollLockRegistry>()
+        .and_then(|reg| reg.by_window.get(&win_id))
+        .is_some_and(|lock| lock.is_owned_by(id, now))
+}
+
+#[inline]
+fn acquire_scroll_lock(id: &ElementId, now: Instant, window: &Window, cx: &mut App) {
+    let win_id = window.window_handle().window_id();
+    cx.default_global::<ScrollLockRegistry>()
+        .by_window
+        .entry(win_id)
+        .or_default()
+        .acquire(id.clone(), now);
+}
+
+#[inline]
+fn refresh_scroll_lock(id: &ElementId, now: Instant, window: &Window, cx: &mut App) {
+    if !cx.has_global::<ScrollLockRegistry>() {
+        return;
+    }
+    let win_id = window.window_handle().window_id();
+    if let Some(lock) = cx
+        .global_mut::<ScrollLockRegistry>()
+        .by_window
+        .get_mut(&win_id)
+    {
+        lock.refresh_if_owned(id, now);
+    }
+}
 
 /// Compute the live exponential decay rate scaled by the user's global
 /// animation speed setting. Returns `None` when animations are disabled.
@@ -165,11 +254,15 @@ fn max_vertical_scroll<H: ScrollbarHandle>(handle: &H) -> f32 {
 }
 
 /// Drive one frame of smooth scrolling against `handle`, requesting the next
-/// animation frame while still settling.
+/// animation frame while still settling. While the container is visibly moving,
+/// keeps its scroll focus lock warm so nested inner scrollbars wait until the
+/// outer scroll has stopped for [`SCROLL_LOCK_COOLDOWN`].
 fn drive_smooth_frame<H: ScrollbarHandle>(
+    lock_id: &ElementId,
     handle: &H,
     state: &Rc<RefCell<SmoothScrollState>>,
     window: &mut Window,
+    cx: &mut App,
 ) {
     let Some(lambda) = smooth_lambda() else {
         state.borrow_mut().active = false;
@@ -178,50 +271,146 @@ fn drive_smooth_frame<H: ScrollbarHandle>(
     let offset = handle.offset();
     let cur_y: f32 = offset.y.into();
     let max_y = max_vertical_scroll(handle);
-    let step = state
-        .borrow_mut()
-        .tick(Instant::now(), cur_y, max_y, lambda);
+    let now = Instant::now();
+    let (step, remaining) = {
+        let mut s = state.borrow_mut();
+        let step = s.tick(now, cur_y, max_y, lambda);
+        let rem = step.map(|(y, _)| (s.target_y - y).abs()).unwrap_or(0.0);
+        (step, rem)
+    };
     if let Some((next_y, still_animating)) = step {
         handle.set_offset(point(offset.x, px(next_y)));
         if still_animating {
+            if remaining > LOCK_ACTIVE_MOTION_PX {
+                refresh_scroll_lock(lock_id, now, window, cx);
+            }
             window.request_animation_frame();
         }
     }
 }
 
-/// Shared wheel-event handler for discrete mouse wheels. Returns `true` when
-/// the event was consumed for smooth scrolling.
-fn handle_smooth_wheel<H: ScrollbarHandle>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollOutcome {
+    /// Applied vertical scroll (either smoothed wheel or direct precise delta).
+    Scrolled,
+    /// Container is at its vertical boundary (or non-scrollable) for this delta.
+    AtBoundary,
+    /// Event is horizontal-only or zero-delta on Y; leave it alone.
+    NotVertical,
+}
+
+/// Apply a vertical scroll event to `handle`.
+///
+/// - Discrete mouse wheels use [`SmoothScrollState`] when smooth scrolling is
+///   enabled.
+/// - High-precision trackpad gestures (or when smooth scrolling is disabled)
+///   update `handle`'s offset directly with 1:1 fidelity and cancel any
+///   lingering smooth-scroll animation.
+fn apply_vertical_scroll<H: ScrollbarHandle>(
     event: &ScrollEvent,
     handle: &H,
-    state: &Rc<RefCell<SmoothScrollState>>,
+    state: Option<&Rc<RefCell<SmoothScrollState>>>,
+    view_id: EntityId,
+    now: Instant,
+    window: &mut Window,
+    cx: &mut App,
+) -> ScrollOutcome {
+    let line_height = window.line_height();
+    let delta = event.delta.pixel_delta(line_height);
+    let delta_x: f32 = delta.x.into();
+    let delta_y: f32 = delta.y.into();
+
+    if delta_y.abs() < 0.01 || delta_x.abs() > delta_y.abs() {
+        return ScrollOutcome::NotVertical;
+    }
+
+    let offset = handle.offset();
+    let cur_y: f32 = offset.y.into();
+    let max_y = max_vertical_scroll(handle);
+    if max_y <= 0.5 {
+        return ScrollOutcome::AtBoundary;
+    }
+
+    if !event.delta.precise()
+        && smooth_lambda().is_some()
+        && let Some(state) = state
+    {
+        let consumed = state
+            .borrow_mut()
+            .push_wheel_delta(now, cur_y, max_y, delta_y);
+        if consumed {
+            cx.notify(view_id);
+            return ScrollOutcome::Scrolled;
+        }
+        return ScrollOutcome::AtBoundary;
+    }
+
+    // Precise trackpad / touch inertia or smooth disabled: apply 1:1 directly.
+    if let Some(state) = state {
+        let mut s = state.borrow_mut();
+        s.active = false;
+        s.last_frame = None;
+    }
+    let next_y = (cur_y + delta_y).clamp(-max_y, 0.0);
+    if (next_y - cur_y).abs() < 0.01 {
+        return ScrollOutcome::AtBoundary;
+    }
+    handle.set_offset(point(offset.x, px(next_y)));
+    cx.notify(view_id);
+    ScrollOutcome::Scrolled
+}
+
+/// Capture-phase scroll handler: only intercepts when `lock_id` currently owns
+/// the window's scroll focus lock, preventing nested inner scrollables that
+/// pass under the cursor from stealing an ongoing outer scroll gesture.
+fn handle_scroll_capture<H: ScrollbarHandle>(
+    lock_id: &ElementId,
+    event: &ScrollEvent,
+    handle: &H,
+    state: Option<&Rc<RefCell<SmoothScrollState>>>,
     view_id: EntityId,
     window: &mut Window,
     cx: &mut App,
-) -> bool {
-    // High-precision trackpad / touch gestures already provide native 1:1
-    // inertia; never intercept them.
-    if event.delta.precise() {
-        return false;
+) {
+    let now = Instant::now();
+    if !is_scroll_locked_by(lock_id, now, window, cx) {
+        return;
     }
-    if smooth_lambda().is_none() {
-        return false;
+    match apply_vertical_scroll(event, handle, state, view_id, now, window, cx) {
+        ScrollOutcome::Scrolled => {
+            acquire_scroll_lock(lock_id, now, window, cx);
+            cx.stop_propagation();
+        }
+        ScrollOutcome::AtBoundary => {
+            // Still within cooldown after active movement: absorb residual
+            // wheel/inertia events without refreshing `last_activity` so inner
+            // containers stay locked until the outer scroll has been idle for
+            // `SCROLL_LOCK_COOLDOWN`.
+            cx.stop_propagation();
+        }
+        ScrollOutcome::NotVertical => {}
     }
+}
 
-    let line_height = window.line_height();
-    let delta = event.delta.pixel_delta(line_height);
-    let delta_y: f32 = delta.y.into();
-    let cur_y: f32 = handle.offset().y.into();
-    let max_y = max_vertical_scroll(handle);
-
-    let consumed = state
-        .borrow_mut()
-        .push_wheel_delta(Instant::now(), cur_y, max_y, delta_y);
-    if consumed {
+/// Bubble-phase scroll handler: runs when no ancestor lock intercepted in
+/// Capture. If this container can scroll in the event's direction, it claims
+/// the scroll focus lock and stops propagation.
+fn handle_scroll_bubble<H: ScrollbarHandle>(
+    lock_id: &ElementId,
+    event: &ScrollEvent,
+    handle: &H,
+    state: Option<&Rc<RefCell<SmoothScrollState>>>,
+    view_id: EntityId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let now = Instant::now();
+    if apply_vertical_scroll(event, handle, state, view_id, now, window, cx)
+        == ScrollOutcome::Scrolled
+    {
+        acquire_scroll_lock(lock_id, now, window, cx);
         cx.stop_propagation();
-        cx.notify(view_id);
     }
-    consumed
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +455,7 @@ impl<H: ScrollbarHandle + Clone> ScrollbarOverlay<H> {
 
 impl<H: ScrollbarHandle + Clone> RenderOnce for ScrollbarOverlay<H> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let lock_id = self.id.clone();
         let handle = self.handle;
         let mode = self.mode;
         let smooth = self.smooth;
@@ -276,7 +466,7 @@ impl<H: ScrollbarHandle + Clone> RenderOnce for ScrollbarOverlay<H> {
                 Rc::new(RefCell::new(SmoothScrollState::default()))
             });
             let state = cell.read(cx).clone();
-            drive_smooth_frame(&handle, &state, window);
+            drive_smooth_frame(&lock_id, &handle, &state, window, cx);
             Some(state)
         } else {
             None
@@ -288,13 +478,18 @@ impl<H: ScrollbarHandle + Clone> RenderOnce for ScrollbarOverlay<H> {
             .id(self.id)
             .absolute()
             .inset_0()
-            // Invisible full-area wheel capture canvas for virtual-list /
+            // Invisible full-area wheel handler for virtual-list /
             // external-handle scroll containers. Uses `HitboxBehavior::Normal`
             // so it never blocks clicks, hovers, or drags underneath, while
             // `hitbox.should_handle_scroll(window)` respects occluding modals
             // and context menus above it.
+            //
+            // Capture phase keeps scroll focus locked to this container while
+            // it is actively scrolling; Bubble phase handles new scroll
+            // gestures once no ancestor owns the lock.
             .when_some(smooth_state, |el, state| {
                 let handle = handle.clone();
+                let lock_id = lock_id.clone();
                 el.child(
                     canvas(
                         move |bounds, window, _cx| {
@@ -303,14 +498,32 @@ impl<H: ScrollbarHandle + Clone> RenderOnce for ScrollbarOverlay<H> {
                         move |_bounds, hitbox, window, _cx| {
                             let handle = handle.clone();
                             let state = state.clone();
+                            let lock_id = lock_id.clone();
                             window.on_mouse_event(
                                 move |event: &ScrollEvent, phase, window, cx| {
-                                    if phase != DispatchPhase::Capture
-                                        || !hitbox.should_handle_scroll(window)
-                                    {
+                                    if !hitbox.should_handle_scroll(window) {
                                         return;
                                     }
-                                    handle_smooth_wheel(event, &handle, &state, view_id, window, cx);
+                                    match phase {
+                                        DispatchPhase::Capture => handle_scroll_capture(
+                                            &lock_id,
+                                            event,
+                                            &handle,
+                                            Some(&state),
+                                            view_id,
+                                            window,
+                                            cx,
+                                        ),
+                                        DispatchPhase::Bubble => handle_scroll_bubble(
+                                            &lock_id,
+                                            event,
+                                            &handle,
+                                            Some(&state),
+                                            view_id,
+                                            window,
+                                            cx,
+                                        ),
+                                    }
                                 },
                             );
                         },
@@ -416,6 +629,7 @@ impl ParentElement for ScrollView {
 
 impl RenderOnce for ScrollView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let lock_id = self.id.clone();
         let handle = match self.handle {
             Some(h) => h,
             None => {
@@ -434,7 +648,7 @@ impl RenderOnce for ScrollView {
                 Rc::new(RefCell::new(SmoothScrollState::default()))
             });
             let state = cell.read(cx).clone();
-            drive_smooth_frame(&handle, &state, window);
+            drive_smooth_frame(&lock_id, &handle, &state, window, cx);
             Some(state)
         } else {
             None
@@ -444,18 +658,64 @@ impl RenderOnce for ScrollView {
         let area_id = ElementId::NamedChild(self.id.clone().into(), "__scroll_area".into());
         let content_id = ElementId::NamedChild(self.id.clone().into(), "__scroll_content".into());
 
-        // Inner content wrapper: receives `on_scroll` in Bubble phase *before*
-        // the outer `overflow_y_scroll()` div, so nested scrollables (like a
-        // multi-line textarea inside a form) still get first dibs on wheel
-        // events while outer discrete wheel events are smoothly animated.
+        // Capture-phase guard painted *before* the scrollable viewport and its
+        // children: whenever this outer ScrollView owns the scroll focus lock,
+        // it intercepts vertical wheel/trackpad events first and stops
+        // propagation so nested inner scrollables passing beneath the cursor
+        // cannot steal focus until this container has stopped for
+        // `SCROLL_LOCK_COOLDOWN`.
+        let capture_guard = {
+            let handle = handle.clone();
+            let state = smooth_state.clone();
+            let lock_id = lock_id.clone();
+            canvas(
+                move |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |_bounds, hitbox, window, _cx| {
+                    let handle = handle.clone();
+                    let state = state.clone();
+                    let lock_id = lock_id.clone();
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                            return;
+                        }
+                        handle_scroll_capture(
+                            &lock_id,
+                            event,
+                            &handle,
+                            state.as_ref(),
+                            view_id,
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+        };
+
+        // Inner content wrapper: receives `on_scroll` in Bubble phase *after*
+        // nested children (when no outer lock is active) and *before* the outer
+        // `overflow_y_scroll()` div's built-in listener, claiming the scroll
+        // focus lock when this ScrollView handles the event.
         let mut inner = div().id(content_id).w_full().min_h_full().flex_none();
         inner.style().refine(&self.content_style);
         let inner = inner
-            .when_some(smooth_state, |el, state| {
+            .on_scroll({
                 let handle = handle.clone();
-                el.on_scroll(move |event, window, cx| {
-                    handle_smooth_wheel(event, &handle, &state, view_id, window, cx);
-                })
+                let state = smooth_state;
+                let lock_id = lock_id.clone();
+                move |event, window, cx| {
+                    handle_scroll_bubble(
+                        &lock_id,
+                        event,
+                        &handle,
+                        state.as_ref(),
+                        view_id,
+                        window,
+                        cx,
+                    );
+                }
             })
             .children(self.children);
 
@@ -468,6 +728,7 @@ impl RenderOnce for ScrollView {
         outer.style().refine(&self.style);
 
         outer
+            .child(capture_guard)
             .child(
                 div()
                     .id(area_id)
@@ -500,7 +761,9 @@ impl RenderOnce for ScrollView {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{BASE_SMOOTH_LAMBDA, SmoothScrollState};
+    use gpui::ElementId;
+
+    use super::{BASE_SMOOTH_LAMBDA, SCROLL_LOCK_COOLDOWN, ScrollFocusLock, SmoothScrollState};
 
     #[test]
     fn smooth_scroll_accumulates_and_settles_at_target() {
@@ -559,5 +822,41 @@ mod tests {
         assert!(!s.push_wheel_delta(t0, -500.0, 500.0, -60.0));
         // Non-scrollable container (max_y == 0) should bubble.
         assert!(!s.push_wheel_delta(t0, 0.0, 0.0, -60.0));
+    }
+
+    #[test]
+    fn scroll_focus_lock_holds_outer_until_cooldown_expires() {
+        let outer = ElementId::Name("outer-scroll".into());
+        let inner = ElementId::Name("inner-scroll".into());
+        let t0 = Instant::now();
+        let mut lock = ScrollFocusLock::default();
+
+        // Initially unlocked.
+        assert!(!lock.is_owned_by(&outer, t0));
+        assert!(!lock.is_owned_by(&inner, t0));
+
+        // Outer acquires focus when it starts scrolling.
+        lock.acquire(outer.clone(), t0);
+        assert!(lock.is_owned_by(&outer, t0));
+        assert!(!lock.is_owned_by(&inner, t0));
+
+        // Still locked right before cooldown expires; refreshing extends lock.
+        let t1 = t0 + SCROLL_LOCK_COOLDOWN - Duration::from_millis(50);
+        assert!(lock.is_owned_by(&outer, t1));
+        lock.refresh_if_owned(&outer, t1);
+        // Refreshing a non-owner does nothing.
+        lock.refresh_if_owned(&inner, t1 + Duration::from_millis(10));
+
+        let t2 = t1 + SCROLL_LOCK_COOLDOWN - Duration::from_millis(10);
+        assert!(lock.is_owned_by(&outer, t2));
+
+        // Once idle past `SCROLL_LOCK_COOLDOWN`, outer releases lock so inner
+        // can claim scroll focus cleanly.
+        let t3 = t1 + SCROLL_LOCK_COOLDOWN;
+        assert!(!lock.is_owned_by(&outer, t3));
+
+        lock.acquire(inner.clone(), t3);
+        assert!(lock.is_owned_by(&inner, t3));
+        assert!(!lock.is_owned_by(&outer, t3));
     }
 }

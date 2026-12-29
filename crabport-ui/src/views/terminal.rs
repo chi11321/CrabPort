@@ -46,6 +46,7 @@ use crate::views::terminal::runs::build_runs;
 use crate::views::terminal::selection::*;
 
 pub mod connection_overlay;
+pub mod disk_popover;
 pub mod search;
 pub mod split;
 pub mod toolbar;

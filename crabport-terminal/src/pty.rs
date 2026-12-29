@@ -69,8 +69,8 @@ use async_channel::{Sender as MpscSender, unbounded};
 use parking_lot::{Mutex, RwLock};
 
 use crate::terminal::{
-    BackendEvent, CpuStats, CrabPortMonitor, CrabPortTerminal, DiskStats, ExecCallback, ExecCancel,
-    ExecOutput, MemoryStats, NetworkStats, RemoteMetrics, RemoteStatus,
+    BackendEvent, CpuStats, CrabPortMonitor, CrabPortTerminal, DiskEntry, DiskStats, ExecCallback,
+    ExecCancel, ExecOutput, MemoryStats, NetworkStats, RemoteMetrics, RemoteStatus,
 };
 
 // ===========================================================================
@@ -317,7 +317,7 @@ impl LocalMetricsCache {
                         bytes_recv: delta_recv,
                     };
 
-                    let disk = pick_primary_disk(disks.list());
+                    let disk = collect_disks(disks.list());
 
                     *snap_bg.write() = RemoteMetrics {
                         latency_ms: None,
@@ -369,72 +369,214 @@ enum Command {
 }
 
 // ===========================================================================
-// Disk selection helper — pick the primary disk to surface in metrics
+// Disk collection helper — gather real volumes and aggregate totals
 // ===========================================================================
 
-/// Pick the disk whose usage we surface in [`RemoteMetrics::disk`]. The
-/// rule is intentionally simple — users typically only care about their
-/// "main" disk, and enumerating every mount would make the toolbar chip
-/// unreadable. Selection order:
-///
-/// 1. On Unix, the mount whose `mount_point` is the prefix of the user's
-///    home directory. This is the disk that actually matters for "is my
-///    home directory full". On Windows, we instead match the system drive
-///    (the root of `%SystemRoot%`, usually `C:\`).
-/// 2. Otherwise the disk with the largest `total_space` — a reasonable
-///    proxy for "primary disk" on hosts where (1) didn't match.
-/// 3. Returns `None` when `disks` is empty (e.g. on a chroot / container
-///    where sysinfo can't enumerate mounts).
-fn pick_primary_disk(disks: &[sysinfo::Disk]) -> Option<DiskStats> {
+struct RawLocalDisk {
+    mount_point: String,
+    name: String,
+    fs_type: String,
+    total: u64,
+    used: u64,
+}
+
+fn is_pseudo_fs_type(fs_type: &str) -> bool {
+    matches!(
+        fs_type.to_ascii_lowercase().as_str(),
+        "tmpfs"
+            | "devtmpfs"
+            | "devfs"
+            | "autofs"
+            | "proc"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "devpts"
+            | "overlay"
+            | "squashfs"
+            | "ramfs"
+            | "efivarfs"
+            | "tracefs"
+            | "debugfs"
+            | "securityfs"
+            | "mqueue"
+            | "hugetlbfs"
+            | "pstore"
+            | "bpf"
+            | "nsfs"
+            | "configfs"
+            | "fusectl"
+            | "rpc_pipefs"
+            | "nfsd"
+            | "fdescfs"
+            | "linprocfs"
+            | "linsysfs"
+            | "portal"
+            | "iso9660"
+            | "udf"
+            | "fuse.lxcfs"
+            | "fuse.portal"
+            | "fuse.gvfsd-fuse"
+            | "fuse.snapfuse"
+    )
+}
+
+fn is_system_or_noise_mount(mount_point: &str) -> bool {
+    let mp = mount_point.trim_end_matches('/');
+    let mp = if mp.is_empty() { "/" } else { mp };
+    mp == "/dev"
+        || mp.starts_with("/dev/")
+        || mp == "/proc"
+        || mp.starts_with("/proc/")
+        || mp == "/sys"
+        || mp.starts_with("/sys/")
+        || mp == "/run"
+        || mp.starts_with("/run/")
+        || mp.starts_with("/snap/")
+        || mp == "/boot/efi"
+        || mp == "/boot/firmware"
+        || mp.starts_with("/System/Volumes/")
+        || mp == "/Volumes/Recovery"
+        || mp.starts_with("/Volumes/.timemachine")
+        || mp == "/private/var/vm"
+        || mp.starts_with("/Library/Developer/CoreSimulator")
+        || mp.starts_with("/var/lib/docker/")
+        || mp.starts_with("/var/lib/containerd/")
+        || mp.starts_with("/var/lib/kubelet/")
+}
+
+fn is_primary_mount(mount_point: &str) -> bool {
+    #[cfg(unix)]
+    {
+        mount_point == "/"
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(sysroot) = std::env::var("SystemRoot") {
+            let sysroot = std::path::Path::new(&sysroot);
+            if let Some(sysroot_root) = sysroot.ancestors().last() {
+                let norm_root = sysroot_root.to_string_lossy().to_ascii_lowercase();
+                let norm_mp = mount_point
+                    .trim_start_matches(r"\\?\")
+                    .to_ascii_lowercase();
+                return norm_mp == norm_root;
+            }
+        }
+        mount_point
+            .trim_start_matches(r"\\?\")
+            .eq_ignore_ascii_case(r"C:\")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        mount_point == "/"
+    }
+}
+
+/// Normalize, filter, deduplicate, sort, and aggregate a list of raw local
+/// disk records into a [`DiskStats`] snapshot.
+fn aggregate_local_disks(raw: Vec<RawLocalDisk>) -> Option<DiskStats> {
+    let non_zero: Vec<RawLocalDisk> = raw.into_iter().filter(|d| d.total > 0).collect();
+    if non_zero.is_empty() {
+        return None;
+    }
+
+    let mut filtered: Vec<RawLocalDisk> = non_zero
+        .iter()
+        .filter(|d| !is_pseudo_fs_type(&d.fs_type) && !is_system_or_noise_mount(&d.mount_point))
+        .map(|d| RawLocalDisk {
+            mount_point: d.mount_point.clone(),
+            name: d.name.clone(),
+            fs_type: d.fs_type.clone(),
+            total: d.total,
+            used: d.used,
+        })
+        .collect();
+
+    // Fallback (e.g. Docker container where `/` is an overlayfs): keep the
+    // primary or largest unfiltered disk so the toolbar never loses its chip.
+    if filtered.is_empty() {
+        let pick = non_zero
+            .iter()
+            .find(|d| is_primary_mount(&d.mount_point))
+            .or_else(|| non_zero.iter().max_by_key(|d| d.total))?;
+        return DiskStats::from_entries(vec![DiskEntry {
+            mount_point: pick.mount_point.clone(),
+            name: pick.name.clone(),
+            total: pick.total,
+            used: pick.used,
+        }]);
+    }
+
+    // Sort primary mount first, then shorter mount paths before deeper ones
+    // when deduplicating shared block devices, then largest total first.
+    filtered.sort_by(|a, b| {
+        is_primary_mount(&b.mount_point)
+            .cmp(&is_primary_mount(&a.mount_point))
+            .then_with(|| a.mount_point.len().cmp(&b.mount_point.len()))
+            .then_with(|| b.total.cmp(&a.total))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+
+    // Deduplicate identical mount points and repeated `/dev/*` block devices
+    // (bind mounts / btrfs subvolumes) so shared storage is never double-counted.
+    let mut seen_mounts = std::collections::HashSet::new();
+    let mut seen_devices = std::collections::HashSet::new();
+    let mut entries: Vec<DiskEntry> = Vec::with_capacity(filtered.len());
+    for d in filtered {
+        if !seen_mounts.insert(d.mount_point.clone()) {
+            continue;
+        }
+        if d.name.starts_with("/dev/") && !seen_devices.insert(d.name.clone()) {
+            continue;
+        }
+        entries.push(DiskEntry {
+            mount_point: d.mount_point,
+            name: d.name,
+            total: d.total,
+            used: d.used,
+        });
+    }
+
+    // Final display order: primary mount first, then remaining disks by
+    // capacity descending, then mount point ascending.
+    entries.sort_by(|a, b| {
+        is_primary_mount(&b.mount_point)
+            .cmp(&is_primary_mount(&a.mount_point))
+            .then_with(|| b.total.cmp(&a.total))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+
+    DiskStats::from_entries(entries)
+}
+
+/// Collect all real local volumes from `sysinfo` and compute their aggregated
+/// usage alongside the per-volume breakdown for the toolbar disk popover.
+fn collect_disks(disks: &[sysinfo::Disk]) -> Option<DiskStats> {
     if disks.is_empty() {
         return None;
     }
-
-    // (1) Match by home / system drive.
-    let pick = disks.iter().find(|d| {
-        let mp = d.mount_point();
-        #[cfg(unix)]
-        {
-            if let Some(home) = std::env::var_os("HOME") {
-                let home = std::path::Path::new(&home);
-                return mp == home || home.starts_with(mp);
+    let raw = disks
+        .iter()
+        .map(|d| {
+            let total = d.total_space();
+            let used = total.saturating_sub(d.available_space());
+            let mount_point = d
+                .mount_point()
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string();
+            let name = d.name().to_string_lossy().to_string();
+            let fs_type = d.file_system().to_string_lossy().to_string();
+            RawLocalDisk {
+                mount_point,
+                name,
+                fs_type,
+                total,
+                used,
             }
-            false
-        }
-        #[cfg(windows)]
-        {
-            // On Windows the system drive is the root of %SystemRoot%
-            // (e.g. `C:\\`). sysinfo returns mount points as `\\\\?\\C:\\`
-            // or `C:\\`, so we compare the first non-prefix character.
-            if let Ok(sysroot) = std::env::var("SystemRoot") {
-                let sysroot = std::path::Path::new(&sysroot);
-                if let Some(sysroot_root) = sysroot.ancestors().nth(1) {
-                    return mp == sysroot_root;
-                }
-            }
-            false
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            false
-        }
-    });
-
-    // (2) Fallback to the largest disk.
-    let pick = pick.or_else(|| {
-        disks
-            .iter()
-            .max_by_key(|d| d.total_space())
-            .filter(|d| d.total_space() > 0)
-    });
-
-    let d = pick?;
-    let total = d.total_space();
-    if total == 0 {
-        return None;
-    }
-    let used = total.saturating_sub(d.available_space());
-    Some(DiskStats { total, used })
+        })
+        .collect();
+    aggregate_local_disks(raw)
 }
 
 // ===========================================================================
@@ -1966,6 +2108,68 @@ mod tests {
         assert!(!out.timed_out);
         assert_eq!(out.exit_code, None);
         assert!(out.output.contains("started"), "{}", out.output);
+    }
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    fn raw(mount: &str, name: &str, fs: &str, total: u64, used: u64) -> RawLocalDisk {
+        RawLocalDisk {
+            mount_point: mount.to_string(),
+            name: name.to_string(),
+            fs_type: fs.to_string(),
+            total,
+            used,
+        }
+    }
+
+    #[test]
+    fn filters_macos_apfs_siblings_and_sums_real_volumes() {
+        let stats = aggregate_local_disks(vec![
+            raw("/", "Macintosh HD", "apfs", 500, 270),
+            raw("/System/Volumes/Data", "Data", "apfs", 500, 270),
+            raw("/System/Volumes/VM", "VM", "apfs", 500, 270),
+            raw("/Volumes/Recovery", "Recovery", "apfs", 500, 270),
+            raw("/Volumes/SN530", "SN530", "apfs", 1000, 200),
+            raw("/dev", "devfs", "devfs", 1, 1),
+        ])
+        .expect("aggregates");
+        assert_eq!(stats.disks.len(), 2);
+        assert_eq!(stats.disks[0].mount_point, "/");
+        assert_eq!(stats.disks[1].mount_point, "/Volumes/SN530");
+        assert_eq!(stats.total, 1500);
+        assert_eq!(stats.used, 470);
+    }
+
+    #[test]
+    fn dedups_repeated_block_devices_and_skips_virtual_fs() {
+        let stats = aggregate_local_disks(vec![
+            raw("/", "/dev/nvme0n1p2", "ext4", 200, 80),
+            raw("/home", "/dev/nvme0n1p2", "ext4", 200, 80),
+            raw("/run", "tmpfs", "tmpfs", 16, 1),
+            raw("/data", "/dev/sda1", "xfs", 800, 120),
+        ])
+        .expect("aggregates");
+        assert_eq!(stats.disks.len(), 2);
+        assert_eq!(stats.disks[0].mount_point, "/");
+        assert_eq!(stats.disks[1].mount_point, "/data");
+        assert_eq!(stats.total, 1000);
+        assert_eq!(stats.used, 200);
+    }
+
+    #[test]
+    fn overlay_only_environment_falls_back_to_root() {
+        let stats = aggregate_local_disks(vec![
+            raw("/", "overlay", "overlay", 300, 90),
+            raw("/dev", "tmpfs", "tmpfs", 10, 0),
+        ])
+        .expect("falls back");
+        assert_eq!(stats.disks.len(), 1);
+        assert_eq!(stats.disks[0].mount_point, "/");
+        assert_eq!(stats.total, 300);
+        assert_eq!(stats.used, 90);
     }
 }
 

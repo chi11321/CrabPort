@@ -334,7 +334,11 @@ impl RenderOnce for StyledInput {
                 |el| el.items_center().h(height),
             )
             .w_full()
-            .overflow_y_scroll()
+            .when_else(
+                multi_line,
+                |el| el.overflow_y_scroll(),
+                |el| el.overflow_hidden(),
+            )
             .rounded(RADIUS_MD)
             .bg(rgb(base_bg))
             .border_1()

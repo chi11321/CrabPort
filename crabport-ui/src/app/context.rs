@@ -57,6 +57,8 @@ pub struct AppCtx {
     /// in-flight progress chip; jobs are registered by the surfaces that
     /// start transfers (`SftpTabView`, terminal-tab SFTP callbacks).
     pub transfers: Entity<crate::views::sftp::TransferCenter>,
+    /// Global toolbar disk-usage popover (multi-disk breakdown + aggregated sum).
+    pub disk_popover: Entity<crate::views::terminal::disk_popover::DiskPopover>,
 
     // -- Shared data registries --
     /// Central tunnel registry (stopped + running). Single source of truth
