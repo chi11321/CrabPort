@@ -26,6 +26,8 @@
 //! the toolbar / right-hand panel / keybindings keep operating on the pane
 //! the user is interacting with.
 
+use std::collections::HashMap;
+
 /// A binary split direction.
 ///
 /// `Vertical` → children laid out left/right (a vertical divider line).
@@ -153,6 +155,10 @@ pub struct SplitTree {
     /// Pane id of the pane that should receive keyboard focus / drive the
     /// toolbar. Updated whenever a pane is clicked or created.
     pub active_pane: u64,
+    /// Direction that created each split pane (used to drive the one-shot
+    /// lightweight directional enter animation when a new pane appears).
+    /// Initial single-pane tabs have no entry so normal tab opens don't slide.
+    pub enter_dirs: HashMap<u64, SplitDir>,
 }
 
 impl SplitTree {
@@ -161,6 +167,7 @@ impl SplitTree {
         Self {
             root: SplitNode::Pane(pane_id),
             active_pane: pane_id,
+            enter_dirs: HashMap::new(),
         }
     }
 
@@ -176,12 +183,22 @@ impl SplitTree {
     /// The new pane becomes the active pane.
     pub fn split_active(&mut self, dir: SplitDir, new_pane_id: u64) {
         let active = self.active_pane;
+        self.split_target(active, dir, new_pane_id);
+    }
+
+    /// Split a specific pane (`target_pane`) in `dir`, splicing `new_pane_id`
+    /// as the second child of the fresh split. Falls back to `active_pane` if
+    /// `target_pane` is not found in the tree.
+    pub fn split_target(&mut self, target_pane: u64, dir: SplitDir, new_pane_id: u64) {
+        let target = if self.root.find_pane(target_pane) {
+            target_pane
+        } else {
+            self.active_pane
+        };
         let old_leaf = std::mem::replace(&mut self.root, SplitNode::Pane(new_pane_id));
-        // old_leaf is the entire previous tree; we need to splice the split
-        // in at the active pane's position. Rebuild by walking: replace the
-        // active Pane node with a Split { a: old active, b: new }.
-        self.root = splice_pane(old_leaf, active, dir, new_pane_id);
+        self.root = splice_pane(old_leaf, target, dir, new_pane_id);
         self.active_pane = new_pane_id;
+        self.enter_dirs.insert(new_pane_id, dir);
     }
 
     /// Remove a pane. If the tree becomes empty, returns `None` (caller
@@ -202,6 +219,7 @@ impl SplitTree {
             .root
             .remove_pane(id)
             .unwrap_or(SplitNode::Pane(remaining[0]));
+        self.enter_dirs.remove(&id);
         if self.active_pane == id {
             self.active_pane = remaining[0];
         }

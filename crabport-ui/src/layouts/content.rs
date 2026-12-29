@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::Presence;
+use gpui_animation::transition::Transition;
 use rust_i18n::t;
 
 use crate::app::AppCtx;
@@ -11,7 +14,10 @@ use crate::app::{CrabportApp, SidebarItem, Tab, TabKind};
 use crate::color::*;
 use crate::components::dialog::{AlertSeverity, AlertState};
 use crate::layouts::panel::{render_panel, render_panel_divider, render_panel_drag_canvas};
-use crate::motion::{EASE_STANDARD, RADIUS_SM, duration_fast};
+use crate::motion::{
+    EASE_FLUID, EASE_STANDARD, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_fast,
+    duration_moderate, speed_multiplier,
+};
 use crate::views::panel::{MountedPanel, PanelKind};
 use crate::views::panel::ai::AiPanel;
 use crate::views::panel::sftp::SftpDragValue;
@@ -247,6 +253,21 @@ pub fn render_content(
             if let Some(tab) = active_tab {
                 let tab_id = tab.id;
                 // Clone the terminal entity so the on_drop handler can
+                // Read the active terminal view's search state first so both
+                // the floating search bar and the multi-pane hover pill know
+                // whether search is open at the top-right corner.
+                let term_view = terminal_views.get(&tab_id).cloned();
+                let (search_visible, search_state, search_active, search_total) = match &term_view {
+                    Some(entity) => entity.read_with(cx, |view, _cx| {
+                        (
+                            view.search_visible(),
+                            view.search_state().cloned(),
+                            view.search_active(),
+                            view.search_match_count(),
+                        )
+                    }),
+                    None => (false, None, None, 0),
+                };
                 // trigger a download when the user drags an SFTP file row
                 // onto the terminal area.
                 let term_entity_for_drop = terminal_views.get(&tab_id).cloned();
@@ -258,8 +279,11 @@ pub fn render_content(
                         &tree.root,
                         tree.active_pane,
                         multi_pane,
+                        search_visible,
+                        &tree.enter_dirs,
                         tab_id,
                         pane_views,
+                        &ctx.tooltip,
                         handle,
                     )
                     .into_any_element()
@@ -277,20 +301,6 @@ pub fn render_content(
                         .justify_center()
                         .child(div().text_color(rgb(text_muted())).child("Terminal"))
                         .into_any_element()
-                };
-                // Read the active terminal view's search state so the search
-                // bar can float at the top-right corner when opened.
-                let term_view = terminal_views.get(&tab_id).cloned();
-                let (search_visible, search_state, search_active, search_total) = match &term_view {
-                    Some(entity) => entity.read_with(cx, |view, _cx| {
-                        (
-                            view.search_visible(),
-                            view.search_state().cloned(),
-                            view.search_active(),
-                            view.search_match_count(),
-                        )
-                    }),
-                    None => (false, None, None, 0),
                 };
                 // Clone the download callback + terminal entity so the
                 // on_drop handler can trigger a download when the user
@@ -1015,12 +1025,16 @@ pub fn render_content(
 
 /// Recursively render a split node into a full-size element using
 /// gpui-component's `ResizablePanelGroup` for drag-to-resize dividers.
+#[allow(clippy::too_many_arguments)]
 fn render_split_node(
     node: &SplitNode,
     active_pane: u64,
     multi_pane: bool,
+    search_visible: bool,
+    enter_dirs: &HashMap<u64, SplitDir>,
     tab_id: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
+    tooltip: &Entity<crate::components::tooltip::TooltipController>,
     handle: &Entity<CrabportApp>,
 ) -> AnyElement {
     use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
@@ -1029,8 +1043,11 @@ fn render_split_node(
             *pane_id,
             active_pane,
             multi_pane,
+            search_visible,
+            enter_dirs.get(pane_id).copied(),
             tab_id,
             pane_views,
+            tooltip,
             handle,
         )
         .into_any_element(),
@@ -1044,10 +1061,28 @@ fn render_split_node(
             };
             // Render children. For a nested split child, wrap it in a
             // `resizable_panel` so the inner group fills its allocated space.
-            let child_a =
-                render_split_child(a, active_pane, multi_pane, tab_id, pane_views, handle);
-            let child_b =
-                render_split_child(b, active_pane, multi_pane, tab_id, pane_views, handle);
+            let child_a = render_split_child(
+                a,
+                active_pane,
+                multi_pane,
+                search_visible,
+                enter_dirs,
+                tab_id,
+                pane_views,
+                tooltip,
+                handle,
+            );
+            let child_b = render_split_child(
+                b,
+                active_pane,
+                multi_pane,
+                search_visible,
+                enter_dirs,
+                tab_id,
+                pane_views,
+                tooltip,
+                handle,
+            );
 
             let group = if axis == gpui::Axis::Horizontal {
                 h_resizable(group_id)
@@ -1064,12 +1099,16 @@ fn render_split_node(
 
 /// Render a split child — either a leaf pane or a nested group (wrapped
 /// in a `resizable_panel` by the caller's group).
+#[allow(clippy::too_many_arguments)]
 fn render_split_child(
     node: &SplitNode,
     active_pane: u64,
     multi_pane: bool,
+    search_visible: bool,
+    enter_dirs: &HashMap<u64, SplitDir>,
     tab_id: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
+    tooltip: &Entity<crate::components::tooltip::TooltipController>,
     handle: &Entity<CrabportApp>,
 ) -> AnyElement {
     match node {
@@ -1077,78 +1116,220 @@ fn render_split_child(
             *pane_id,
             active_pane,
             multi_pane,
+            search_visible,
+            enter_dirs.get(pane_id).copied(),
             tab_id,
             pane_views,
+            tooltip,
             handle,
         )
         .into_any_element(),
         SplitNode::Split { .. } => {
             // Nested split: render as a group, which itself becomes the child.
-            render_split_node(node, active_pane, multi_pane, tab_id, pane_views, handle)
+            render_split_node(
+                node,
+                active_pane,
+                multi_pane,
+                search_visible,
+                enter_dirs,
+                tab_id,
+                pane_views,
+                tooltip,
+                handle,
+            )
         }
     }
 }
 
-/// Render a single terminal pane with click-to-focus, and — when the tab
-/// holds more than one pane — a focus ring on the pane that owns the
-/// keyboard (#89): with identical-looking panes, the ring is what tells you
-/// at a glance which terminal you're typing into.
-fn render_pane(
-    pane_id: u64,
-    active_pane: u64,
-    multi_pane: bool,
-    tab_id: u64,
-    pane_views: &HashMap<u64, Entity<TerminalView>>,
-    handle: &Entity<CrabportApp>,
-) -> impl IntoElement {
-    let is_active = pane_id == active_pane;
-    let view = pane_views.get(&pane_id).cloned();
-    let view_for_focus = view.clone();
-    let glow_id = ElementId::Name(format!("pane-glow-{}-{}", tab_id, pane_id).into());
-    let mut el = div()
-        .id(ElementId::Name(
-            format!("pane-{}-{}", tab_id, pane_id).into(),
-        ))
-        .size_full()
-        // Occlude so this pane's hitbox blocks sibling panes' mouse
-        // handlers — without this, overlapping hitboxes (e.g. when the
-        // resizable-panel flex layout doesn't fully clip children) cause a
-        // single click to fire `on_mouse_down` on *every* pane, re-focusing
-        // the wrong one.
-        .occlude()
-        .on_mouse_down(MouseButton::Left, {
-            let handle = handle.clone();
-            move |_e, w, cx| {
-                handle.update(cx, |app, cx| {
-                    app.focus_pane(tab_id, pane_id, cx);
-                });
-                if let Some(view) = &view_for_focus {
-                    let fh = view.read_with(cx, |v, cx| v.focus_handle(cx));
-                    w.focus(&fh, cx);
-                }
-                cx.stop_propagation();
-            }
+struct PaneEnterState {
+    started_at: Instant,
+    finished: bool,
+}
+
+/// One-shot visual enter transition for newly created split panes: translates
+/// content by 16px along the split axis and fades opacity 0 → 1 without
+/// changing layout bounds (zero extra PTY `SIGWINCH` resizes).
+#[derive(IntoElement)]
+struct PaneEnterTransition {
+    id: ElementId,
+    enter_dir: Option<SplitDir>,
+    child: AnyElement,
+}
+
+impl RenderOnce for PaneEnterTransition {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(dir) = self.enter_dir else {
+            return self.child;
+        };
+        let state = window.use_keyed_state(self.id, cx, |_, _| PaneEnterState {
+            started_at: Instant::now(),
+            finished: false,
         });
-    if let Some(view) = view {
-        el = el.child(view);
+        if state.read(cx).finished {
+            return self.child;
+        }
+        let (finished, started_at) = state.update(cx, |s, _| {
+            if SPRING_TACTILE.is_finished(s.started_at, Duration::ZERO) {
+                s.finished = true;
+            }
+            (s.finished, s.started_at)
+        });
+        if finished {
+            return self.child;
+        }
+
+        window.request_animation_frame();
+        let raw = SPRING_TACTILE.run(started_at, Duration::ZERO);
+        let opacity = raw.clamp(0.0, 1.0);
+        let offset = (1.0 - raw) * 16.0;
+
+        let mut inner = div().size_full().relative().opacity(opacity);
+        inner = match dir {
+            SplitDir::Vertical => inner.left(px(offset)),
+            SplitDir::Horizontal => inner.top(px(offset)),
+        };
+
+        div()
+            .size_full()
+            .overflow_hidden()
+            .child(inner.child(self.child))
+            .into_any_element()
     }
-    // The glow paints *after* the view, because TerminalView fills itself
-    // with an opaque `term_bg` — the old active-pane tint sat on this
-    // container and was painted over, which is why the focused pane was
-    // impossible to pick out. The overlay has no listeners, so every click
-    // and drag passes through to the terminal beneath; the glow fades in on
-    // the pane that takes focus and out of the one that loses it.
-    if multi_pane {
+}
+
+/// Baseline duration (ms) for the previously focused pane's glow to fade out.
+const PANE_GLOW_FADE_OUT_MS: f32 = 160.0;
+/// Baseline stagger delay (ms) before the newly focused pane starts fading in,
+/// so the previous pane's glow fades out *first* and then the new pane fades in.
+const PANE_GLOW_ENTER_DELAY_MS: f32 = 130.0;
+/// Baseline duration (ms) for the newly focused pane's glow to fade in.
+const PANE_GLOW_FADE_IN_MS: f32 = 220.0;
+
+struct PaneFocusGlowState {
+    active: bool,
+    from: f32,
+    to: f32,
+    cur: f32,
+    started_at: Instant,
+    delay: Duration,
+    duration: Duration,
+    running: bool,
+}
+
+impl PaneFocusGlowState {
+    fn new(active: bool) -> Self {
+        let v = if active { 1.0 } else { 0.0 };
+        Self {
+            active,
+            from: v,
+            to: v,
+            cur: v,
+            started_at: Instant::now(),
+            delay: Duration::ZERO,
+            duration: Duration::ZERO,
+            running: false,
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        if !self.running {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed < self.delay {
+            self.cur = self.from;
+            return;
+        }
+        let move_elapsed = elapsed - self.delay;
+        if self.duration.is_zero() || move_elapsed >= self.duration {
+            self.cur = self.to;
+            self.running = false;
+            return;
+        }
+        let t = (move_elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        // EaseOutCubic (`EASE_FLUID`): responsive start, silky decelerating tail.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.cur = self.from + (self.to - self.from) * eased;
+    }
+}
+
+/// Smooth sequential perimeter focus glow rendered on top of the active split
+/// pane: when focus moves from Pane A to Pane B, Pane A's glow fades out first
+/// (`160ms`), then Pane B's glow fades in (`220ms` after a `130ms` handoff
+/// delay). Combines a crisp `1px` inner rim with a soft `10px` 4-sided edge
+/// wash and unmounts to `size_0` when idle so unfocused panes pay zero overdraw.
+#[derive(IntoElement)]
+struct PaneFocusGlow {
+    id: ElementId,
+    active: bool,
+}
+
+impl RenderOnce for PaneFocusGlow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let init_active = self.active;
+        let state = window.use_keyed_state(self.id, cx, |_, _| {
+            PaneFocusGlowState::new(init_active)
+        });
+
+        let (p, running) = {
+            let idle = {
+                let read = state.read(cx);
+                (!read.running && read.active == self.active).then_some(read.cur)
+            };
+            if let Some(cur) = idle {
+                (cur, false)
+            } else {
+                state.update(cx, |s, _| {
+                    let now = Instant::now();
+                    s.advance(now);
+                    if s.active != self.active {
+                        s.active = self.active;
+                        s.from = s.cur;
+                        s.to = if self.active { 1.0 } else { 0.0 };
+                        s.started_at = now;
+                        let mult = speed_multiplier();
+                        let frac = (s.to - s.from).abs().clamp(0.0, 1.0);
+                        if self.active {
+                            // Delay enter only when starting from off (`<= 0.01`)
+                            // so rapid focus reversals back to a still-fading pane
+                            // resume smoothly without an awkward pause.
+                            let delay_ms = if s.cur <= 0.01 {
+                                PANE_GLOW_ENTER_DELAY_MS * mult
+                            } else {
+                                0.0
+                            };
+                            s.delay = Duration::from_secs_f32((delay_ms / 1000.0).max(0.0));
+                            s.duration = Duration::from_secs_f32(
+                                (PANE_GLOW_FADE_IN_MS * mult * frac.max(0.05) / 1000.0).max(0.0),
+                            );
+                        } else {
+                            s.delay = Duration::ZERO;
+                            s.duration = Duration::from_secs_f32(
+                                (PANE_GLOW_FADE_OUT_MS * mult * frac.max(0.05) / 1000.0).max(0.0),
+                            );
+                        }
+                        s.running = frac > f32::EPSILON;
+                        if !s.running {
+                            s.cur = s.to;
+                        }
+                    }
+                    (s.cur.clamp(0.0, 1.0), s.running)
+                })
+            }
+        };
+
+        if running {
+            window.request_animation_frame();
+        }
+        if p <= 0.001 {
+            return div().absolute().size_0().into_any_element();
+        }
         let glow = input_border_focused();
         // Same hue at both stops so the fade never drifts gray in Hsla.
-        let lit = rgba((glow << 8) | 0x24);
+        let lit = rgba((glow << 8) | 0x3A);
         let clear = rgba((glow << 8) | 0x00);
-        // A tight rim: the wash reaches only ~8pt in from each edge, so
-        // the terminal keeps its plain background across the middle.
-        let glow_px = px(8.0);
-        // gpui 0.2 has two-stop linear gradients only, so the radial
-        // edge-to-centre wash is composed from one strip per side; the two
-        // neighbours overlap at each corner, pooling the light there.
+        let rim = rgba((glow << 8) | 0x88);
+        let glow_px = px(10.0);
         let strip = |angle: f32| {
             linear_gradient(
                 angle,
@@ -1156,59 +1337,352 @@ fn render_pane(
                 linear_color_stop(clear, 1.0),
             )
         };
-        el = el.child(
-            div()
-                .id(glow_id.clone())
-                .absolute()
-                .inset_0()
-                // Pointer-events: none — the glow is purely visual.
-                .with_transition(glow_id)
-                .transition_when_else(
-                    is_active,
-                    duration_fast(),
-                    EASE_STANDARD,
-                    |el| el.opacity(1.0),
-                    |el| el.opacity(0.0),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w_full()
-                        .h(glow_px)
-                        .bg(strip(180.0)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .w_full()
-                        .h(glow_px)
-                        .bg(strip(0.0)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .h_full()
-                        .w(glow_px)
-                        .bg(strip(90.0)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .h_full()
-                        .w(glow_px)
-                        .bg(strip(270.0)),
-                ),
-        );
+
+        div()
+            .absolute()
+            .inset_0()
+            .border_1()
+            .border_color(rim)
+            .opacity(p)
+            // Pointer-events: none — purely visual.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(glow_px)
+                    .bg(strip(180.0)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w_full()
+                    .h(glow_px)
+                    .bg(strip(0.0)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .h_full()
+                    .w(glow_px)
+                    .bg(strip(90.0)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .h_full()
+                    .w(glow_px)
+                    .bg(strip(270.0)),
+            )
+            .into_any_element()
     }
-    el
+}
+
+/// Compact icon button inside a split pane's hover floating pill.
+fn render_pane_pill_button(
+    id: ElementId,
+    icon: &'static str,
+    tooltip_text: String,
+    danger: bool,
+    tooltip_ctrl: Entity<crate::components::tooltip::TooltipController>,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let rest_bg = if danger {
+        rgba((term_red() << 8) | 0x00)
+    } else {
+        rgba((btn_bg_hover() << 8) | 0x00)
+    };
+    let hover_bg = if danger {
+        rgba((term_red() << 8) | 0x2A)
+    } else {
+        rgba((btn_bg_hover() << 8) | 0xE6)
+    };
+    let rest_icon = rgb(text_muted());
+    let hover_icon = rgb(if danger { term_red() } else { text_primary() });
+    let tooltip_for_hover = tooltip_ctrl.clone();
+    let tooltip_for_click = tooltip_ctrl;
+
+    div()
+        .id(id.clone())
+        .size(px(20.0))
+        .rounded(RADIUS_SM)
+        .bg(rest_bg)
+        .text_color(rest_icon)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
+            cx.stop_propagation();
+        })
+        .with_transition(id)
+        .on_hover(move |hovered, w, cx| {
+            if *hovered {
+                tooltip_for_hover.update(cx, |t, cx| {
+                    t.show(tooltip_text.clone(), w.mouse_position(), cx);
+                });
+            } else {
+                tooltip_for_hover.update(cx, |t, cx| {
+                    t.hide(cx);
+                });
+            }
+        })
+        .on_click(move |_e, w, cx| {
+            tooltip_for_click.update(cx, |t, cx| t.dismiss(cx));
+            on_click(w, cx);
+            cx.stop_propagation();
+        })
+        .transition_on_hover(duration_moderate(), EASE_FLUID, move |hovered, el| {
+            if *hovered {
+                el.bg(hover_bg).text_color(hover_icon)
+            } else {
+                el.bg(rest_bg).text_color(rest_icon)
+            }
+        })
+        .child(svg().path(icon).size(px(12.5)))
+}
+
+/// Floating top-right action pill rendered over a split pane while hovered in
+/// multi-pane mode (`Split Right`, `Split Down`, `Close Pane`). Takes zero
+/// terminal rows and unmounts cleanly when hidden.
+#[derive(IntoElement)]
+struct PaneFloatingPill {
+    tab_id: u64,
+    pane_id: u64,
+    visible: bool,
+    tooltip: Entity<crate::components::tooltip::TooltipController>,
+    handle: Entity<CrabportApp>,
+}
+
+impl RenderOnce for PaneFloatingPill {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let presence_id =
+            ElementId::Name(format!("pane-pill-presence-{}-{}", self.tab_id, self.pane_id).into());
+        let sample = Presence::new(presence_id, self.visible, duration_moderate(), EASE_FLUID)
+            .sample(window, cx);
+        if !sample.is_mounted() {
+            return div().absolute().size_0().into_any_element();
+        }
+        let p = sample.progress;
+        let top_px = 8.0 - (1.0 - p) * 4.0;
+        let tab_id = self.tab_id;
+        let pane_id = self.pane_id;
+        let h_split_r = self.handle.clone();
+        let h_split_d = self.handle.clone();
+        let h_close = self.handle;
+
+        div()
+            .id(ElementId::Name(
+                format!("pane-pill-{}-{}", tab_id, pane_id).into(),
+            ))
+            .absolute()
+            .top(px(top_px))
+            .right(px(8.0))
+            .h(px(26.0))
+            .px_1()
+            .rounded(RADIUS_MD)
+            .bg(rgba((command_bg() << 8) | 0xEB))
+            .border_1()
+            .border_color(rgba((command_border() << 8) | 0xCC))
+            .shadow_md()
+            .opacity(p)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .when(self.visible, |el| {
+                // Do NOT call `.occlude()` here: occluding would block the
+                // parent `SplitPaneFrame`'s hitbox behind the pill and fire
+                // `hovered = false` the moment the pointer enters the pill.
+                // Stopping propagation in Bubble phase (pill paints after
+                // `TerminalView`) cleanly prevents clicks from reaching the
+                // terminal underneath while keeping pane hover active.
+                el.on_mouse_down(MouseButton::Left, |_e, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Left, |_e, _w, cx| {
+                    cx.stop_propagation();
+                })
+            })
+            .child(render_pane_pill_button(
+                ElementId::Name(format!("pane-split-r-{}-{}", tab_id, pane_id).into()),
+                "icons/columns-2.svg",
+                t!("terminal.split_right").to_string(),
+                false,
+                self.tooltip.clone(),
+                move |_w, cx| {
+                    h_split_r.update(cx, |app, cx| {
+                        app.split_pane(tab_id, pane_id, SplitDir::Vertical, cx);
+                    });
+                },
+            ))
+            .child(render_pane_pill_button(
+                ElementId::Name(format!("pane-split-d-{}-{}", tab_id, pane_id).into()),
+                "icons/rows-2.svg",
+                t!("terminal.split_down").to_string(),
+                false,
+                self.tooltip.clone(),
+                move |_w, cx| {
+                    h_split_d.update(cx, |app, cx| {
+                        app.split_pane(tab_id, pane_id, SplitDir::Horizontal, cx);
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .w_px()
+                    .h(px(12.0))
+                    .mx_0p5()
+                    .bg(rgb(border())),
+            )
+            .child(render_pane_pill_button(
+                ElementId::Name(format!("pane-close-{}-{}", tab_id, pane_id).into()),
+                "icons/close.svg",
+                t!("terminal.close_pane").to_string(),
+                true,
+                self.tooltip,
+                move |_w, cx| {
+                    h_close.update(cx, |app, cx| {
+                        app.close_pane(tab_id, pane_id, cx);
+                    });
+                },
+            ))
+            .into_any_element()
+    }
+}
+
+/// Interactive wrapper for a single terminal pane: tracks pane hover (for the
+/// multi-pane floating pill), runs the lightweight directional enter slide,
+/// draws the smooth active-pane focus glow, and handles click-to-focus.
+#[derive(IntoElement)]
+struct SplitPaneFrame {
+    tab_id: u64,
+    pane_id: u64,
+    is_active: bool,
+    multi_pane: bool,
+    search_visible: bool,
+    enter_dir: Option<SplitDir>,
+    view: Option<Entity<TerminalView>>,
+    tooltip: Entity<crate::components::tooltip::TooltipController>,
+    handle: Entity<CrabportApp>,
+}
+
+impl RenderOnce for SplitPaneFrame {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let tab_id = self.tab_id;
+        let pane_id = self.pane_id;
+        let hover_key = ElementId::Name(format!("pane-hover-{}-{}", tab_id, pane_id).into());
+        let hover_state = window.use_keyed_state(hover_key, cx, |_, _| false);
+        let is_hovered = *hover_state.read(cx);
+        let view_id = window.current_view();
+
+        let view_for_focus = self.view.clone();
+        let glow_id = ElementId::Name(format!("pane-glow-{}-{}", tab_id, pane_id).into());
+        let enter_id = ElementId::Name(format!("pane-enter-{}-{}", tab_id, pane_id).into());
+
+        let mut content = div()
+            .id(ElementId::Name(
+                format!("pane-{}-{}", tab_id, pane_id).into(),
+            ))
+            .relative()
+            .size_full()
+            // Occlude so this pane's hitbox blocks sibling panes' mouse
+            // handlers — without this, overlapping hitboxes (e.g. when the
+            // resizable-panel flex layout doesn't fully clip children) cause a
+            // single click to fire `on_mouse_down` on *every* pane, re-focusing
+            // the wrong one.
+            .occlude()
+            .on_hover({
+                let hover_state = hover_state.clone();
+                move |hovered, _w, cx| {
+                    let changed = hover_state.update(cx, |s, _| {
+                        if *s != *hovered {
+                            *s = *hovered;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        cx.notify(view_id);
+                    }
+                }
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let handle = self.handle.clone();
+                move |_e, w, cx| {
+                    handle.update(cx, |app, cx| {
+                        app.focus_pane(tab_id, pane_id, cx);
+                    });
+                    if let Some(view) = &view_for_focus {
+                        let fh = view.read_with(cx, |v, cx| v.focus_handle(cx));
+                        w.focus(&fh, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            });
+
+        if let Some(view) = self.view {
+            content = content.child(view);
+        }
+
+        // Glow paints after TerminalView (which fills opaque `term_bg`) and
+        // smoothly fades out even when collapsing back to single-pane mode.
+        content = content
+            .child(PaneFocusGlow {
+                id: glow_id,
+                active: self.multi_pane && self.is_active,
+            })
+            .child(PaneFloatingPill {
+                tab_id,
+                pane_id,
+                visible: self.multi_pane
+                    && is_hovered
+                    && !(self.is_active && self.search_visible),
+                tooltip: self.tooltip,
+                handle: self.handle,
+            });
+
+        PaneEnterTransition {
+            id: enter_id,
+            enter_dir: self.enter_dir,
+            child: content.into_any_element(),
+        }
+    }
+}
+
+/// Render a single terminal pane with click-to-focus, smooth focus glow,
+/// lightweight split-enter slide, and multi-pane hover action pill.
+#[allow(clippy::too_many_arguments)]
+fn render_pane(
+    pane_id: u64,
+    active_pane: u64,
+    multi_pane: bool,
+    search_visible: bool,
+    enter_dir: Option<SplitDir>,
+    tab_id: u64,
+    pane_views: &HashMap<u64, Entity<TerminalView>>,
+    tooltip: &Entity<crate::components::tooltip::TooltipController>,
+    handle: &Entity<CrabportApp>,
+) -> impl IntoElement {
+    SplitPaneFrame {
+        tab_id,
+        pane_id,
+        is_active: pane_id == active_pane,
+        multi_pane,
+        search_visible,
+        enter_dir,
+        view: pane_views.get(&pane_id).cloned(),
+        tooltip: tooltip.clone(),
+        handle: handle.clone(),
+    }
 }
 
 /// The pane id of the first leaf under a node (used to key dividers).

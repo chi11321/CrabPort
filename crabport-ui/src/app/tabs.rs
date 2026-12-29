@@ -826,6 +826,20 @@ impl CrabportApp {
         let active_pane = focused_pane
             .or_else(|| self.last_focused_pane.filter(|&p| tree.root.find_pane(p)))
             .unwrap_or(tree.active_pane);
+        self.split_pane(tab_id, active_pane, dir, cx);
+    }
+
+    /// Split a specific pane (`target_pane`) within `tab_id` in `dir`. Used by
+    /// both [`Self::split_active_pane`] and each pane's hover floating pill so
+    /// clicking split on an unfocused pane splits *that* pane directly.
+    pub fn split_pane(&mut self, tab_id: u64, target_pane: u64, dir: SplitDir, cx: &mut Context<Self>) {
+        if !self
+            .split_trees
+            .get(&tab_id)
+            .is_some_and(|t| t.root.find_pane(target_pane))
+        {
+            return;
+        }
         let new_pane_id = self.alloc_pane_id();
 
         // Create an independent new PTY/channel for the split pane.
@@ -833,7 +847,7 @@ impl CrabportApp {
         // existing connection (SSH: new session channel; local: new shell).
         // For Telnet (no channel multiplexing), it returns `None` and we
         // fall back to creating a new TelnetBackend (new TCP connection).
-        let view = if let Some(src) = self.pane_views.get(&active_pane).cloned() {
+        let view = if let Some(src) = self.pane_views.get(&target_pane).cloned() {
             let count = new_pane_id;
             // Extract the backend + metadata from the source view. `spawn_channel`
             // is synchronous (SSH uses `TOKIO.block_on` internally) so we can
@@ -939,7 +953,7 @@ impl CrabportApp {
         self.register_pane_focus_callback(&view, cx);
         self.pane_views.insert(new_pane_id, view);
         if let Some(tree) = self.split_trees.get_mut(&tab_id) {
-            tree.split_active(dir, new_pane_id);
+            tree.split_target(target_pane, dir, new_pane_id);
             // Sync terminal_views[tab_id] → the now-active pane's view so the
             // toolbar / panel logic keeps reading the focused pane.
             let active_pane = tree.active_pane;
