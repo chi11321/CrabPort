@@ -44,8 +44,8 @@ pub struct Snippet {
 #[derive(Default)]
 pub struct SnippetsPanel {
     snippets: Arc<Vec<Snippet>>,
-    on_run: Option<Rc<dyn Fn(String, &mut App)>>,
-    on_paste: Option<Rc<dyn Fn(String, &mut App)>>,
+    on_run: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    on_paste: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// Global tooltip host for button hover tooltips.
     tooltip: Option<Entity<crate::components::tooltip::TooltipController>>,
     /// Shared search / scroll / hover state.
@@ -64,8 +64,8 @@ impl SnippetsPanel {
     #[allow(dead_code)]
     pub fn set_state(
         &mut self,
-        on_run: Option<Rc<dyn Fn(String, &mut App)>>,
-        on_paste: Option<Rc<dyn Fn(String, &mut App)>>,
+        on_run: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+        on_paste: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
         tooltip: Entity<crate::components::tooltip::TooltipController>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -173,10 +173,10 @@ impl Render for SnippetsPanel {
                             term_green(),
                             "panel.run_tooltip",
                             tooltip.clone(),
-                            move |_e, _w, cx| {
+                            move |_e, w, cx| {
                                 cx.stop_propagation();
                                 if let Some(cb) = on_run_for_btn.as_ref() {
-                                    cb(cmd_for_run.clone(), cx);
+                                    cb(cmd_for_run.clone(), w, cx);
                                 }
                             },
                         );
@@ -193,10 +193,10 @@ impl Render for SnippetsPanel {
                             term_cyan(),
                             "panel.paste_tooltip",
                             tooltip.clone(),
-                            move |_e, _w, cx| {
+                            move |_e, w, cx| {
                                 cx.stop_propagation();
                                 if let Some(cb) = on_paste_for_btn.as_ref() {
-                                    cb(cmd_for_paste.clone(), cx);
+                                    cb(cmd_for_paste.clone(), w, cx);
                                 }
                             },
                         );
@@ -231,10 +231,10 @@ impl Render for SnippetsPanel {
                                     .border_1()
                                     .border_color(rgb(border()))
                                     .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, move |e, _w, cx| {
+                                    .on_mouse_down(MouseButton::Left, move |e, w, cx| {
                                         if e.click_count >= 2 {
                                             if let Some(cb) = on_paste_for_card.as_ref() {
-                                                cb(cmd_for_dblclick.clone(), cx);
+                                                cb(cmd_for_dblclick.clone(), w, cx);
                                             }
                                         }
                                     })

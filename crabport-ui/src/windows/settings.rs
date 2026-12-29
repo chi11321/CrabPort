@@ -48,6 +48,8 @@ pub enum SettingsTab {
     Appearance,
     /// The right-hand panel's behavior (visibility on connect, default page).
     Panels,
+    /// Warp command-block mode and declarative completion settings.
+    Warp,
     /// Session liveness: keepalive probes and auto-reconnect.
     Connection,
     /// Trusted SSH host keys (the TOFU store).
@@ -57,10 +59,11 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 7] = [
+    const ALL: [SettingsTab; 8] = [
         SettingsTab::General,
         SettingsTab::Appearance,
         SettingsTab::Panels,
+        SettingsTab::Warp,
         SettingsTab::Connection,
         SettingsTab::KnownHosts,
         SettingsTab::Keybinds,
@@ -72,6 +75,7 @@ impl SettingsTab {
             SettingsTab::General => t!("window.settings.tab.general").into(),
             SettingsTab::Appearance => t!("window.settings.tab.appearance").into(),
             SettingsTab::Panels => t!("window.settings.tab.panels").into(),
+            SettingsTab::Warp => t!("window.settings.tab.warp").into(),
             SettingsTab::Connection => t!("window.settings.tab.connection").into(),
             SettingsTab::KnownHosts => t!("window.settings.tab.known_hosts").into(),
             SettingsTab::Keybinds => t!("window.settings.tab.keybinds").into(),
@@ -84,6 +88,7 @@ impl SettingsTab {
             SettingsTab::General => "icons/sliders-horizontal.svg",
             SettingsTab::Appearance => "icons/palette.svg",
             SettingsTab::Panels => "icons/panel-right.svg",
+            SettingsTab::Warp => "icons/wand-sparkles.svg",
             SettingsTab::Connection => "icons/plug.svg",
             SettingsTab::KnownHosts => "icons/shield-check.svg",
             SettingsTab::Keybinds => "icons/keyboard.svg",
@@ -1471,6 +1476,230 @@ impl SettingsWindow {
     }
 
     // -------------------------------------------------------------------
+    // Warp pane (block mode, completion, community catalog, shortcuts)
+    // -------------------------------------------------------------------
+
+    fn render_warp_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let handle = cx.entity().clone();
+        let snap = config::snapshot();
+        let warp_enabled = snap.appearance.terminal.warp_mode;
+        let warp_cfg = snap.warp;
+        let stats = crabport_warp::global_catalog().stats();
+        let downloading = crate::warp_catalog::is_downloading();
+
+        const THRESHOLDS: [usize; 4] = [0, 30, 50, 100];
+        let threshold_idx = THRESHOLDS
+            .iter()
+            .position(|&v| v == warp_cfg.auto_collapse_line_threshold)
+            .unwrap_or(0);
+        let threshold_control = {
+            let mut seg =
+                SegmentedControl::new("settings-warp-collapse-threshold").active(threshold_idx);
+            for &val in &THRESHOLDS {
+                let h = handle.clone();
+                let label = if val == 0 {
+                    t!("window.settings.warp.threshold_off").to_string()
+                } else {
+                    t!("window.settings.warp.threshold_lines", count = val).to_string()
+                };
+                seg = seg.segment(Segment::new(label).on_select(move |_w, cx| {
+                    let _ = config::update(|cfg| {
+                        cfg.warp.auto_collapse_line_threshold = val;
+                    });
+                    h.update(cx, |_, cx| cx.notify());
+                }));
+            }
+            seg
+        };
+
+        const MAX_BLOCK_TIERS: [usize; 3] = [50, 100, 200];
+        let max_blocks_idx = MAX_BLOCK_TIERS
+            .iter()
+            .position(|&v| v == warp_cfg.max_blocks)
+            .unwrap_or(1);
+        let max_blocks_control = {
+            let mut seg =
+                SegmentedControl::new("settings-warp-max-blocks").active(max_blocks_idx);
+            for &val in &MAX_BLOCK_TIERS {
+                let h = handle.clone();
+                seg = seg.segment(Segment::new(val.to_string()).on_select(move |_w, cx| {
+                    let _ = config::update(|cfg| {
+                        cfg.warp.max_blocks = val;
+                    });
+                    h.update(cx, |_, cx| cx.notify());
+                }));
+            }
+            seg
+        };
+
+        let catalog_summary_text = if downloading {
+            t!("window.settings.warp.catalog_downloading").to_string()
+        } else {
+            t!(
+                "window.settings.warp.catalog_summary",
+                total = stats.total_commands,
+                builtin = stats.builtin_commands,
+                community = stats.community_commands,
+                user = stats.user_spec_files
+            )
+            .to_string()
+        };
+
+        let refresh_btn = {
+            let h = handle.clone();
+            let label = if downloading {
+                t!("window.settings.warp.catalog_downloading").to_string()
+            } else {
+                t!("window.settings.warp.catalog_refresh").to_string()
+            };
+            Button::action("settings-warp-refresh-catalog", label)
+                .flex_shrink_0()
+                .disabled(downloading)
+                .on_click(move |_e, _w, cx| {
+                    let (tx, rx) = smol::channel::bounded::<()>(1);
+                    let h_done = h.downgrade();
+                    crate::warp_catalog::refresh_catalog_background(move |_| {
+                        let _ = tx.send_blocking(());
+                    });
+                    cx.spawn(async move |cx| {
+                        let _ = rx.recv().await;
+                        let _ = cx.update(|cx| {
+                            if let Some(ent) = h_done.upgrade() {
+                                ent.update(cx, |_, cx| cx.notify());
+                            }
+                            cx.refresh_windows();
+                        });
+                    })
+                    .detach();
+                    h.update(cx, |_, cx| cx.notify());
+                })
+        };
+
+        let open_specs_btn = {
+            let h = handle.clone();
+            Button::action(
+                "settings-warp-open-specs",
+                t!("window.settings.warp.open_specs_dir").to_string(),
+            )
+            .flex_shrink_0()
+            .on_click(move |_e, _w, cx| {
+                let _ = crate::warp_catalog::open_custom_specs_dir();
+                let _ = crate::warp_catalog::reload_local_specs();
+                h.update(cx, |_, cx| cx.notify());
+            })
+        };
+
+        div().size_full().flex().flex_col().child(
+            crate::components::scroll::ScrollView::new("settings-warp-scroll")
+                .flex_1()
+                .min_h_0()
+                .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
+                .child(settings_page_title(SettingsTab::Warp.label()))
+                .child(
+                    Section::new()
+                        .header(t!("window.settings.warp.section_mode"))
+                        .desc(t!("window.settings.warp.mode_desc"))
+                        .field(
+                            t!("window.settings.warp.enabled").to_string(),
+                            crate::components::switch::Switch::new("settings-warp-enabled")
+                                .checked(warp_enabled)
+                                .on_change({
+                                    let h = handle.clone();
+                                    move |checked, _w, cx| {
+                                        let _ = config::update(|cfg| {
+                                            cfg.appearance.terminal.warp_mode = *checked;
+                                        });
+                                        h.update(cx, |_, cx| cx.notify());
+                                        cx.refresh_windows();
+                                    }
+                                }),
+                        )
+                        .field(
+                            t!("window.settings.warp.auto_collapse_previous").to_string(),
+                            crate::components::switch::Switch::new(
+                                "settings-warp-auto-collapse-prev",
+                            )
+                            .checked(warp_cfg.auto_collapse_previous)
+                            .on_change({
+                                let h = handle.clone();
+                                move |checked, _w, cx| {
+                                    let _ = config::update(|cfg| {
+                                        cfg.warp.auto_collapse_previous = *checked;
+                                    });
+                                    h.update(cx, |_, cx| cx.notify());
+                                }
+                            }),
+                        )
+                        .field(
+                            t!("window.settings.warp.auto_collapse_threshold").to_string(),
+                            threshold_control,
+                        )
+                        .field(
+                            t!("window.settings.warp.max_blocks").to_string(),
+                            max_blocks_control,
+                        ),
+                )
+                .child(
+                    Section::new()
+                        .header(t!("window.settings.warp.section_completion"))
+                        .desc(t!("window.settings.warp.completion_desc"))
+                        .field(
+                            t!("window.settings.warp.completion_enabled").to_string(),
+                            crate::components::switch::Switch::new("settings-warp-comp-enabled")
+                                .checked(warp_cfg.completion_enabled)
+                                .on_change({
+                                    let h = handle.clone();
+                                    move |checked, _w, cx| {
+                                        let _ = config::update(|cfg| {
+                                            cfg.warp.completion_enabled = *checked;
+                                        });
+                                        h.update(cx, |_, cx| cx.notify());
+                                        cx.refresh_windows();
+                                    }
+                                }),
+                        )
+                        .field(
+                            t!("window.settings.warp.remote_path_completion").to_string(),
+                            crate::components::switch::Switch::new("settings-warp-remote-paths")
+                                .checked(warp_cfg.remote_path_completion)
+                                .on_change({
+                                    let h = handle.clone();
+                                    move |checked, _w, cx| {
+                                        let _ = config::update(|cfg| {
+                                            cfg.warp.remote_path_completion = *checked;
+                                        });
+                                        h.update(cx, |_, cx| cx.notify());
+                                    }
+                                }),
+                        )
+                        .field(
+                            t!("window.settings.warp.auto_download_catalog").to_string(),
+                            crate::components::switch::Switch::new("settings-warp-auto-catalog")
+                                .checked(warp_cfg.auto_download_catalog)
+                                .on_change({
+                                    let h = handle.clone();
+                                    move |checked, _w, cx| {
+                                        let _ = config::update(|cfg| {
+                                            cfg.warp.auto_download_catalog = *checked;
+                                        });
+                                        h.update(cx, |_, cx| cx.notify());
+                                    }
+                                }),
+                        )
+                        .field_with_desc(
+                            t!("window.settings.warp.catalog_status").to_string(),
+                            catalog_summary_text,
+                            refresh_btn,
+                        )
+                        .field(
+                            t!("window.settings.warp.custom_specs").to_string(),
+                            open_specs_btn,
+                        ),
+                ),
+        )
+    }
+
+    // -------------------------------------------------------------------
     // Panels pane (right-hand panel behavior)
     // -------------------------------------------------------------------
 
@@ -1726,6 +1955,52 @@ impl SettingsWindow {
             section = section.bare(row);
         }
 
+        let warp_shortcut_chip = |keys: &'static str| {
+            div()
+                .px_2p5()
+                .py_1()
+                .rounded(crate::motion::RADIUS_SM)
+                .bg(rgb(surface_hover()))
+                .border_1()
+                .border_color(rgb(border()))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(text_primary()))
+                .child(keys)
+        };
+
+        let warp_shortcuts = Section::new()
+            .header(t!("window.settings.warp.section_shortcuts"))
+            .desc(t!("window.settings.warp.shortcuts_desc"))
+            .field(
+                t!("window.settings.warp.shortcut_complete").to_string(),
+                warp_shortcut_chip("Tab"),
+            )
+            .field(
+                t!("window.settings.warp.shortcut_pick_run").to_string(),
+                warp_shortcut_chip("↑ / ↓ + Enter"),
+            )
+            .field(
+                t!("window.settings.warp.shortcut_nav_block").to_string(),
+                warp_shortcut_chip("Alt + ↑ / ↓"),
+            )
+            .field(
+                t!("window.settings.warp.shortcut_toggle_block").to_string(),
+                warp_shortcut_chip("Alt + Enter"),
+            )
+            .field(
+                t!("window.settings.warp.shortcut_rerun_block").to_string(),
+                warp_shortcut_chip("Alt + R"),
+            )
+            .field(
+                t!("window.settings.warp.shortcut_copy_block").to_string(),
+                warp_shortcut_chip("Alt + C"),
+            )
+            .field(
+                t!("window.settings.warp.shortcut_clear").to_string(),
+                warp_shortcut_chip("Ctrl + L"),
+            );
+
         let reset_all = Section::new().field_with_desc(
             t!("window.settings.keybinds.reset_all").to_string(),
             t!("window.settings.keybinds.reset_all_desc").to_string(),
@@ -1753,6 +2028,7 @@ impl SettingsWindow {
                 .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
                 .child(settings_page_title(SettingsTab::Keybinds.label()))
                 .child(section)
+                .child(warp_shortcuts)
                 .child(reset_all),
         )
     }
@@ -1812,6 +2088,7 @@ impl Render for SettingsWindow {
             SettingsTab::General => self.render_general_pane(cx).into_any_element(),
             SettingsTab::Appearance => self.render_appearance_pane(cx).into_any_element(),
             SettingsTab::Panels => self.render_panels_pane(cx).into_any_element(),
+            SettingsTab::Warp => self.render_warp_pane(cx).into_any_element(),
             SettingsTab::Connection => self.render_connection_pane(cx).into_any_element(),
             SettingsTab::KnownHosts => self.render_known_hosts_pane(cx).into_any_element(),
             // The AI tab is either its landing page or one of its

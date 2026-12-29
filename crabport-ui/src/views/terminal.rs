@@ -50,6 +50,7 @@ pub mod disk_popover;
 pub mod search;
 pub mod split;
 pub mod toolbar;
+pub mod warp;
 
 mod color;
 mod fonts;
@@ -79,8 +80,15 @@ pub struct AgentTerminalHandles {
     pub host_id: Option<i64>,
     /// The pane id this view was created with (see [`TerminalView::pane_id`]).
     pub pane_id: u64,
-    /// Directory the shell last reported (OSC 7), as of the snapshot.
+    /// Directory the shell last reported (OSC 7 or Warp prompt detection),
+    /// as of the snapshot.
     pub cwd: Option<String>,
+    /// Shared bridge into the pane's Warp blocks (structured `terminal_read`
+    /// and live block adoption for AI `terminal_run`).
+    pub warp_bridge: Arc<warp::WarpAiBridge>,
+    /// Repaint flag so out-of-band AI `terminal_run` commands wake the Warp
+    /// view immediately.
+    pub needs_repaint: Arc<AtomicBool>,
 }
 
 /// Snapshot of an in-flight SFTP transfer, surfaced to the toolbar so the
@@ -206,6 +214,9 @@ pub struct TerminalView {
     /// bytes into this pane. Used by `CrabportApp` to broadcast input to
     /// sibling panes when tab-scoped sync input is enabled.
     on_user_input: Option<Rc<dyn Fn(&[u8], &mut App)>>,
+    /// Invoked when Warp Mode composer draft or clear actions should mirror
+    /// across sibling panes while tab-scoped sync input is enabled.
+    on_warp_sync: Option<Rc<dyn Fn(warp::WarpSyncMsg, &mut Window, &mut App)>>,
     /// Invoked when the user right-clicks inside the terminal pane.
     /// Receives the click position (window-relative pixels) and the pane
     /// id, so the app can show a context menu with Copy/Paste/etc. actions
@@ -269,6 +280,30 @@ pub struct TerminalView {
     /// the counter still matches, so a burst of typing produces one scan
     /// instead of one per character.
     search_debounce: u64,
+    /// Warp-style command-block mode state (blocks, composer input, history
+    /// cursor, prompt-settle tracking). Active when
+    /// `config.appearance.terminal.warp_mode` is enabled and the session is
+    /// not in `ALT_SCREEN`.
+    warp: warp::WarpState,
+    /// Tracks whether the previous render showed the Warp UI so we can hand
+    /// keyboard focus cleanly between the Warp `Input` and the raw PTY canvas
+    /// whenever Warp Mode is toggled or a TUI enters/exits `ALT_SCREEN`.
+    warp_ui_was_active: bool,
+    /// Shared app tooltip controller for Warp Mode action buttons.
+    tooltip: Option<Entity<crate::components::tooltip::TooltipController>>,
+    /// Shared cx-free bridge exposing Warp blocks to the AI agent and
+    /// receiving AI `terminal_run` commands as live Warp blocks.
+    warp_bridge: Arc<warp::WarpAiBridge>,
+    /// True when this pane belongs to a multi-pane split tab (used by Warp
+    /// Mode to reserve top clearance and compact split layout).
+    multi_pane: bool,
+    /// Whether this pane is the active pane in its tab (always true in
+    /// single-pane mode; drives Warp Mode active/inactive split visual hierarchy).
+    pane_active: bool,
+    /// Whether tab-scoped Sync Input is currently enabled on this split tab.
+    pane_sync_input: bool,
+    /// Re-entrancy guard while mirroring a sibling pane's Warp composer draft.
+    syncing_warp_draft: bool,
 }
 
 /// Encode a key event into the kitty keyboard protocol's `CSI u` form, or one
@@ -336,8 +371,17 @@ fn encode_kitty_key(keystroke: &Keystroke) -> Option<Vec<u8>> {
                 "backspace" => 127,
                 "escape" => 27,
                 "space" => 32,
-                // Regular character: take its first Unicode scalar value.
-                s if !s.is_empty() => s.chars().next()? as u32,
+                // Regular character: normalize ASCII letters to lowercase base
+                // codepoint per the Kitty keyboard protocol spec (`shift` is
+                // already encoded in `reported`).
+                s if !s.is_empty() => {
+                    let ch = s.chars().next()?;
+                    if modifiers.shift && ch.is_ascii_uppercase() {
+                        ch.to_ascii_lowercase() as u32
+                    } else {
+                        ch as u32
+                    }
+                }
                 _ => return None,
             };
             format!("\x1b[{};{}u", cp, reported)
@@ -660,6 +704,7 @@ impl TerminalView {
             on_split_request: None,
             on_close_request: None,
             on_user_input: None,
+            on_warp_sync: None,
             on_context_menu: None,
             sftp_progress: None,
             on_sftp_progress_changed: None,
@@ -675,6 +720,14 @@ impl TerminalView {
             search_matches: Vec::new(),
             search_active: None,
             search_debounce: 0,
+            warp: warp::WarpState::new(),
+            warp_ui_was_active: false,
+            tooltip: None,
+            warp_bridge: Arc::new(warp::WarpAiBridge::new()),
+            multi_pane: false,
+            pane_active: true,
+            pane_sync_input: false,
+            syncing_warp_draft: false,
         }
     }
 
@@ -1424,6 +1477,9 @@ impl TerminalView {
     /// Used by the right-click context menu to decide whether to enable
     /// the "Copy" item.
     pub fn has_selection(&self) -> bool {
+        if self.warp.has_output_selection() {
+            return true;
+        }
         self.selection
             .lock()
             .as_ref()
@@ -1435,6 +1491,7 @@ impl TerminalView {
     /// menu's "Clear Selection" item.
     pub fn clear_selection(&mut self) {
         *self.selection.lock() = None;
+        self.warp.clear_output_selection();
     }
 
     /// Clear the terminal screen by asking the shell to run `clear`.
@@ -1628,13 +1685,86 @@ impl TerminalView {
 
     /// Write bytes received from a sibling pane's sync-input broadcast.
     /// Deliberately does NOT fire `on_user_input` so broadcasts cannot loop.
+    pub fn set_on_warp_sync(
+        &mut self,
+        f: impl Fn(warp::WarpSyncMsg, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_warp_sync = Some(Rc::new(f));
+    }
+
     pub fn write_synced_bytes(&mut self, data: &[u8], cx: &mut Context<Self>) {
         if data.is_empty() {
             return;
         }
+        // When this sibling pane is in Warp Block Mode (and not inside a
+        // full-screen TUI like Vim), materialize newline-terminated broadcast
+        // commands as real Warp Command Blocks instead of silently writing to
+        // the hidden PTY.
+        let warp_active = crabport_core::config::with(|cfg| cfg.appearance.terminal.warp_mode)
+            && !self.session.alt_screen_active();
+        if warp_active {
+            if data == [0x03] {
+                self.session.write_raw(data);
+                self.needs_repaint.store(true, Ordering::Release);
+                cx.notify();
+                return;
+            }
+            if (data.ends_with(b"\r") || data.ends_with(b"\n"))
+                && let Ok(text) = std::str::from_utf8(data)
+            {
+                let cmd = text.trim_end_matches(['\r', '\n']);
+                if !cmd.trim().is_empty() {
+                    let cwd_hint = self.resolved_warp_cwd();
+                    let prefs = self.warp_engine_prefs();
+                    let _ = self
+                        .warp
+                        .submit_command(cmd, cwd_hint.as_deref(), &self.session, prefs);
+                    self.warp_bridge
+                        .sync_snapshot(self.warp.blocks(), self.warp.selected_block());
+                    self.needs_repaint.store(true, Ordering::Release);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         self.session.write(data);
         self.session.scroll_to_bottom();
         cx.notify();
+    }
+
+    /// Apply a mirrored Warp draft or clear event broadcast from a sibling
+    /// pane while Sync Input is enabled.
+    pub fn apply_synced_warp_msg(
+        &mut self,
+        msg: &warp::WarpSyncMsg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crabport_core::config::with(|cfg| cfg.appearance.terminal.warp_mode)
+            || self.session.alt_screen_active()
+        {
+            return;
+        }
+        match msg {
+            warp::WarpSyncMsg::Draft(text) => {
+                if let Some(input_state) = self.warp.input_state.clone() {
+                    if input_state.read(cx).value().as_str() != text.as_str() {
+                        self.syncing_warp_draft = true;
+                        input_state.update(cx, |state, cx| {
+                            state.set_value(text.clone(), window, cx);
+                        });
+                        self.syncing_warp_draft = false;
+                        cx.notify();
+                    }
+                }
+            }
+            warp::WarpSyncMsg::Clear => {
+                self.warp.clear_blocks();
+                self.warp_bridge
+                    .sync_snapshot(self.warp.blocks(), self.warp.selected_block());
+                cx.notify();
+            }
+        }
     }
 
     /// Write user-originated input bytes to the PTY and notify the sync-input
@@ -1720,7 +1850,9 @@ impl TerminalView {
             tunnel_source: self.tunnel_source.clone(),
             host_id: self.host_id,
             pane_id: self.count,
-            cwd: self.last_cwd.clone(),
+            cwd: self.resolved_warp_cwd(),
+            warp_bridge: self.warp_bridge.clone(),
+            needs_repaint: self.needs_repaint.clone(),
         }
     }
 
@@ -1780,6 +1912,10 @@ impl TerminalView {
     }
 
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
+        // Reset cached remote `$PATH` command list so the reconnected host is
+        // probed fresh.
+        self.warp.remote_available_commands = None;
+        self.warp.remote_commands_probe_started = false;
         // Try SSH first, then Telnet, then Serial.
         let backend: Arc<dyn crabport_terminal::terminal::CrabPortTerminal> =
             if let Some(info) = self.ssh_info.clone() {
@@ -1875,7 +2011,441 @@ impl TerminalView {
 
         self.session = session;
         self.backend = backend;
+        self.warp.clear_blocks();
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------
+    // Warp Mode command execution & history
+    // -----------------------------------------------------------------
+
+    pub fn set_tooltip(
+        &mut self,
+        tooltip: Entity<crate::components::tooltip::TooltipController>,
+    ) {
+        self.tooltip = Some(tooltip);
+    }
+
+    pub fn has_tooltip(&self) -> bool {
+        self.tooltip.is_some()
+    }
+
+    pub fn alt_screen_active(&self) -> bool {
+        self.session.alt_screen_active()
+    }
+
+    pub fn pane_state(&self) -> (bool, bool, bool) {
+        (self.multi_pane, self.pane_active, self.pane_sync_input)
+    }
+
+    pub fn set_pane_state(&mut self, multi_pane: bool, active: bool, sync_input: bool) {
+        let multi_changed = self.multi_pane != multi_pane;
+        self.multi_pane = multi_pane;
+        self.pane_active = active;
+        self.pane_sync_input = sync_input;
+        if multi_changed {
+            let warp_ui_active =
+                crabport_core::config::with(|cfg| cfg.appearance.terminal.warp_mode)
+                    && !self.session.alt_screen_active();
+            self.warp
+                .set_multi_pane_clearance(multi_pane, warp_ui_active);
+        }
+    }
+
+    /// Ensure the active focus handle for this terminal view is ready: when
+    /// Warp Mode UI is active, lazily initializes the Warp composer's
+    /// `InputState` and invokes its `.focus(window, cx)` so the cursor blinks
+    /// immediately on newly opened tabs and freshly split panes.
+    pub fn ensure_warp_focus_handle(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        let warp_ui_active =
+            crabport_core::config::with(|cfg| cfg.appearance.terminal.warp_mode)
+                && !self.session.alt_screen_active();
+        if warp_ui_active {
+            self.warp_ui_was_active = true;
+            warp::focus_warp_input(&mut self.warp, window, cx)
+        } else {
+            self.focus_handle.clone()
+        }
+    }
+
+    fn warp_engine_prefs(&self) -> warp::WarpEnginePrefs {
+        crabport_core::config::with(|cfg| warp::WarpEnginePrefs {
+            max_blocks: cfg.warp.max_blocks,
+            auto_collapse_previous: cfg.warp.auto_collapse_previous,
+            auto_collapse_line_threshold: cfg.warp.auto_collapse_line_threshold,
+        })
+    }
+
+    /// Insert text (e.g. from the History / Snippets panel or clipboard paste):
+    /// appends into the Warp composer input and focuses it when Warp Mode UI is
+    /// active, or writes raw bytes straight to the PTY in classic / TUI mode.
+    pub fn insert_text_or_write(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let warp_ui_active =
+            crabport_core::config::with(|cfg| cfg.appearance.terminal.warp_mode)
+                && !self.session.alt_screen_active();
+        if warp_ui_active {
+            let input_state = warp::ensure_warp_input_state(&mut self.warp, window, cx);
+            self.warp_ui_was_active = true;
+            let current = input_state.read(cx).value().to_string();
+            let next = if current.is_empty() {
+                text.to_string()
+            } else {
+                format!("{current}{text}")
+            };
+            self.warp.clear_output_selection();
+            self.warp.suppress_auto_open_once = true;
+            input_state.update(cx, |state, cx| {
+                state.set_value(next, window, cx);
+            });
+            let _ = warp::focus_warp_input(&mut self.warp, window, cx);
+            cx.notify();
+        } else {
+            self.session.write_raw(text.as_bytes());
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    /// Execute a command (e.g. from the Snippets panel Run button): creates a
+    /// live Warp Command Block when Warp Mode UI is active, or writes the line
+    /// with `\r` to the PTY otherwise.
+    pub fn run_command_or_write(
+        &mut self,
+        cmd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let warp_ui_active =
+            crabport_core::config::with(|cfg| cfg.appearance.terminal.warp_mode)
+                && !self.session.alt_screen_active();
+        if warp_ui_active {
+            let fh = self.ensure_warp_focus_handle(window, cx);
+            window.focus(&fh, cx);
+            self.run_warp_command(cmd, cx);
+        } else {
+            self.session.write_raw(format!("{cmd}\r").as_bytes());
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn copy_warp_output_selection(&self, cx: &mut Context<Self>) -> bool {
+        if let Some(selected) = self.warp.selected_output_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn resolved_warp_cwd(&self) -> Option<String> {
+        self.last_cwd
+            .clone()
+            .or_else(|| self.warp.detected_cwd().map(ToOwned::to_owned))
+            .or_else(|| self.session.sftp_cwd().map(|p| p.as_str().to_string()))
+    }
+
+    fn refresh_warp_completions(
+        &mut self,
+        input: &str,
+        auto_open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (comp_enabled, remote_paths) = crabport_core::config::with(|cfg| {
+            (cfg.warp.completion_enabled, cfg.warp.remote_path_completion)
+        });
+        if !comp_enabled {
+            self.warp.completion.reset();
+            return;
+        }
+        let session_cmds = self.warp.engine.session_commands();
+        let history = self.session.command_history();
+        let cwd = self.resolved_warp_cwd();
+        let local_home = dirs::home_dir();
+        let is_remote = !self.remote_host.is_empty();
+        let remote_sftp_cwd = self.session.sftp_cwd();
+        let remote_entries: Vec<warp::RemoteEntryHint> = if is_remote {
+            self.session
+                .sftp_entries()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|e| warp::RemoteEntryHint {
+                            name: e.name.clone(),
+                            is_dir: e.is_dir,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let remote_dir = remote_sftp_cwd
+            .as_ref()
+            .filter(|_| !remote_entries.is_empty())
+            .map(|dir| (dir.as_str(), remote_entries.as_slice()));
+
+        let local_avail = if !is_remote {
+            Some(warp::local_available_commands())
+        } else {
+            if self.warp.remote_available_commands.is_none()
+                && !self.warp.remote_commands_probe_started
+                && self.session.allow_exec_capture()
+            {
+                self.probe_remote_commands_for_completion(cx);
+            }
+            None
+        };
+        let available_commands = if is_remote {
+            self.warp.remote_available_commands.as_deref()
+        } else {
+            local_avail.as_deref()
+        };
+
+        let host_cmd_desc = t!("terminal.warp_comp_local").to_string();
+        let ctx = warp::CompletionContext {
+            session_commands: &session_cmds,
+            history: &history,
+            cwd: cwd.as_deref(),
+            local_home: local_home.as_deref(),
+            is_remote,
+            remote_path_completion: remote_paths && self.session.allow_exec_capture(),
+            remote_dir,
+            available_commands,
+            host_cmd_description: Some(&host_cmd_desc),
+        };
+        if let Some(needed_dir) = self.warp.completion.update(input, &ctx, auto_open) {
+            self.probe_remote_dir_for_completion(needed_dir, cx);
+        }
+    }
+
+    /// Probe installed executables in the remote SSH host's `$PATH` once per
+    /// session so Warp command completions only suggest tools that exist on
+    /// that remote machine.
+    fn probe_remote_commands_for_completion(&mut self, cx: &mut Context<Self>) {
+        if !self.session.allow_exec_capture() || self.warp.remote_commands_probe_started {
+            return;
+        }
+        self.warp.remote_commands_probe_started = true;
+        let rx = self.session.exec_capture(
+            warp::build_remote_commands_probe(),
+            Duration::from_secs(4),
+            crabport_terminal::terminal::ExecCancel::default(),
+        );
+        cx.spawn(async move |this, cx| {
+            let received = rx.recv().await.ok();
+            let _ = this.update(cx, |view, cx| {
+                if let Some(out) = received {
+                    let parsed = warp::parse_remote_commands_output(&out.output);
+                    if !parsed.is_empty() {
+                        tracing::debug!(
+                            host = %view.remote_host,
+                            count = parsed.len(),
+                            "warp remote host PATH commands cached"
+                        );
+                        view.warp.remote_available_commands = Some(Arc::new(parsed));
+                        if let Some(input_state) = view.warp.input_state.as_ref() {
+                            let live = input_state.read(cx).value().to_string();
+                            if !live.trim().is_empty() && view.warp.completion.open {
+                                view.refresh_warp_completions(&live, true, cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Run a lightweight out-of-band `ls -1Ap` on the remote SSH host so
+    /// typing `cd /` or `ls /etc/` populates live directory completions
+    /// without touching the interactive shell or SFTP panel.
+    fn probe_remote_dir_for_completion(&self, target_dir: String, cx: &mut Context<Self>) {
+        if !self.session.allow_exec_capture() {
+            return;
+        }
+        let cmd = warp::build_remote_ls_command(&target_dir);
+        let rx = self.session.exec_capture(
+            &cmd,
+            Duration::from_secs(2),
+            crabport_terminal::terminal::ExecCancel::default(),
+        );
+        cx.spawn(async move |this, cx| {
+            let received = rx.recv().await.ok();
+            let _ = this.update(cx, |view, cx| {
+                if let Some(out) = received {
+                    let entries = warp::parse_ls_1ap_output(&out.output);
+                    view.warp
+                        .completion
+                        .insert_remote_dir_entries(target_dir.clone(), entries);
+                    if let Some(input_state) = view.warp.input_state.as_ref() {
+                        let live = input_state.read(cx).value().to_string();
+                        if !live.trim().is_empty() {
+                            view.refresh_warp_completions(&live, true, cx);
+                        }
+                    }
+                    cx.notify();
+                } else {
+                    view.warp.completion.clear_pending_remote_dir(&target_dir);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn on_warp_draft_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.syncing_warp_draft {
+            return;
+        }
+        let Some(input_state) = self.warp.input_state.as_ref() else {
+            return;
+        };
+        let text = input_state.read(cx).value().to_string();
+        self.warp.clear_output_selection();
+        self.warp.engine.reset_history_cursor();
+        let auto_open = if self.warp.suppress_auto_open_once {
+            self.warp.suppress_auto_open_once = false;
+            false
+        } else {
+            true
+        };
+        self.refresh_warp_completions(&text, auto_open, cx);
+        if let Some(cb) = self.on_warp_sync.clone() {
+            cb(warp::WarpSyncMsg::Draft(text), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_warp_completion_item(
+        &mut self,
+        insert_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input_state) = self.warp.input_state.clone() else {
+            return;
+        };
+        let keep_open = insert_text.ends_with('/') || insert_text.ends_with('\\');
+        if !keep_open {
+            self.warp.completion.dismiss();
+            self.warp.suppress_auto_open_once = true;
+        }
+        input_state.update(cx, |state, cx| {
+            state.set_value(insert_text, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn accept_warp_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.warp.completion.selected_item().cloned() {
+            self.apply_warp_completion_item(item.insert_text, window, cx);
+        } else if let Some(input_state) = self.warp.input_state.as_ref() {
+            let text = input_state.read(cx).value().to_string();
+            self.refresh_warp_completions(&text, true, cx);
+            cx.notify();
+        }
+    }
+
+    /// Called when the user moved selection in the completion popup via `↑`/`↓`
+    /// and then pressed `Enter`: fills the selected completion and immediately
+    /// executes it.
+    fn confirm_and_run_warp_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.warp.completion.selected_item().cloned() else {
+            self.submit_warp_input(window, cx);
+            return;
+        };
+        let Some(input_state) = self.warp.input_state.clone() else {
+            return;
+        };
+        self.warp.completion.reset();
+        self.syncing_warp_draft = true;
+        input_state.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        self.syncing_warp_draft = false;
+        if let Some(cb) = self.on_warp_sync.clone() {
+            cb(warp::WarpSyncMsg::Draft(String::new()), window, cx);
+        }
+        self.run_warp_command(&item.insert_text, cx);
+    }
+
+    fn pick_warp_completion(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.warp.completion.items.get(idx).cloned() {
+            self.apply_warp_completion_item(item.insert_text, window, cx);
+        }
+    }
+
+    pub(crate) fn submit_warp_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input_state) = self.warp.input_state.clone() else {
+            return;
+        };
+        let cmd = input_state.read(cx).value().to_string();
+        if cmd.trim().is_empty() {
+            return;
+        }
+        self.warp.completion.reset();
+        self.syncing_warp_draft = true;
+        input_state.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.syncing_warp_draft = false;
+        if let Some(cb) = self.on_warp_sync.clone() {
+            cb(warp::WarpSyncMsg::Draft(String::new()), window, cx);
+        }
+        self.run_warp_command(&cmd, cx);
+    }
+
+    fn run_warp_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
+        let cwd_hint = self.resolved_warp_cwd();
+        let prefs = self.warp_engine_prefs();
+        if let Some(bytes) = self
+            .warp
+            .submit_command(cmd, cwd_hint.as_deref(), &self.session, prefs)
+        {
+            self.warp_bridge
+                .sync_snapshot(self.warp.blocks(), self.warp.selected_block());
+            if let Some(cb) = self.on_user_input.clone() {
+                cx.defer(move |cx| {
+                    cb(&bytes, cx);
+                });
+            }
+            self.needs_repaint.store(true, Ordering::Release);
+            cx.notify();
+        }
+    }
+
+    fn navigate_warp_history(
+        &mut self,
+        older: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input_state) = self.warp.input_state.clone() else {
+            return;
+        };
+        let current = input_state.read(cx).value().to_string();
+        let history = self.session.command_history();
+        if let Some(next_text) = self.warp.navigate_history(older, &current, &history) {
+            self.warp.completion.dismiss();
+            self.warp.suppress_auto_open_once = true;
+            input_state.update(cx, |state, cx| {
+                state.set_value(next_text, window, cx);
+            });
+            cx.notify();
+        }
     }
 
     fn resolve_keystroke(
@@ -2168,43 +2738,60 @@ impl Render for TerminalView {
         if self.pending_paste {
             self.pending_paste = false;
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let bytes = text.into_bytes();
-                self.session.write(&bytes);
-                if let Some(cb) = self.on_user_input.clone() {
-                    cx.defer(move |cx| {
-                        cb(&bytes, cx);
-                    });
+                let warp_ui_active =
+                    crabport_core::config::with(|cfg| cfg.appearance.terminal.warp_mode)
+                        && !self.session.alt_screen_active();
+                if warp_ui_active {
+                    self.insert_text_or_write(&text, _window, cx);
+                } else {
+                    let bytes = if self.session.bracketed_paste_mode() {
+                        keybind::wrap_bracketed_paste(&text)
+                    } else {
+                        text.into_bytes()
+                    };
+                    self.session.write(&bytes);
+                    if let Some(cb) = self.on_user_input.clone() {
+                        cx.defer(move |cx| {
+                            cb(&bytes, cx);
+                        });
+                    }
                 }
             }
         }
         if self.pending_copy {
             self.pending_copy = false;
-            let sel = self.selection.lock().clone();
-            let text = match sel {
-                Some(ref sel) if !sel.is_empty() => Self::copy_selected_text(&self.session, sel),
-                _ => self.session.with_term(|term| {
-                    let grid = term.grid();
-                    let display_offset = grid.display_offset();
-                    let num_cols = grid.columns();
-                    let num_lines = grid.screen_lines();
-                    let mut result = String::new();
-                    for row in 0..num_lines {
-                        let grid_row = row as i32 - display_offset as i32;
-                        let line_text = crate::views::terminal::selection::extract_row_text(
-                            grid, grid_row, 0, num_cols,
-                        );
-                        let trimmed = line_text.trim_end();
-                        if !trimmed.is_empty() || row + 1 < num_lines {
-                            result.push_str(trimmed);
-                            if row + 1 < num_lines {
-                                result.push('\n');
+            if let Some(warp_sel) = self.warp.selected_output_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(warp_sel));
+            } else {
+                let sel = self.selection.lock().clone();
+                let text = match sel {
+                    Some(ref sel) if !sel.is_empty() => {
+                        Self::copy_selected_text(&self.session, sel)
+                    }
+                    _ => self.session.with_term(|term| {
+                        let grid = term.grid();
+                        let display_offset = grid.display_offset();
+                        let num_cols = grid.columns();
+                        let num_lines = grid.screen_lines();
+                        let mut result = String::new();
+                        for row in 0..num_lines {
+                            let grid_row = row as i32 - display_offset as i32;
+                            let line_text = crate::views::terminal::selection::extract_row_text(
+                                grid, grid_row, 0, num_cols,
+                            );
+                            let trimmed = line_text.trim_end();
+                            if !trimmed.is_empty() || row + 1 < num_lines {
+                                result.push_str(trimmed);
+                                if row + 1 < num_lines {
+                                    result.push('\n');
+                                }
                             }
                         }
-                    }
-                    result
-                }),
-            };
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        result
+                    }),
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
         }
 
         // Auto-detect font config changes made elsewhere (e.g. the Settings
@@ -2340,18 +2927,313 @@ impl Render for TerminalView {
         let spinner_rotation_mrad = ov.spinner_rotation.load(Ordering::Relaxed);
         drop(ov);
 
+        // Warp Block Mode: when enabled in config and no full-screen TUI
+        // (Vim, Neovim, htop, less, tmux) holds `ALT_SCREEN`, render the
+        // command-block workspace + modern bottom input composer with a smooth
+        // cross-fade + slide transition when entering or exiting Warp Mode.
+        let (warp_mode, warp_comp_enabled) = crabport_core::config::with(|cfg| {
+            (cfg.appearance.terminal.warp_mode, cfg.warp.completion_enabled)
+        });
+        let in_alt_screen = self.session.alt_screen_active();
+        let warp_ui_active = warp_mode && !in_alt_screen;
+        let warp_presence = gpui_animation::presence::Presence::new(
+            ElementId::Name(format!("warp-mode-presence-{}", self.count).into()),
+            warp_ui_active,
+            crate::motion::duration_base(),
+            crate::motion::EASE_FLUID,
+        )
+        .exit(crate::motion::duration_fast(), crate::motion::EASE_STANDARD)
+        .sample(_window, cx);
+
+        let mut warp_transition_overlay: Option<AnyElement> = None;
+
+        if warp_mode || warp_presence.is_mounted() {
+            if warp_mode {
+                let pending_ext = self.warp_bridge.take_external_commands();
+                if !pending_ext.is_empty() {
+                    self.warp.adopt_external_blocks(pending_ext);
+                }
+                let prefs = self.warp_engine_prefs();
+                let still_running = self.warp.sync_from_session(&self.session, prefs);
+                self.warp_bridge
+                    .sync_snapshot(self.warp.blocks(), self.warp.selected_block());
+                if warp_ui_active && still_running {
+                    _window.request_animation_frame();
+                }
+            }
+            if warp_presence.is_mounted() {
+                let input_state = warp::ensure_warp_input_state(&mut self.warp, _window, cx);
+                if warp_ui_active && !self.warp_ui_was_active {
+                    self.warp_ui_was_active = true;
+                    warp::focus_warp_input(&mut self.warp, _window, cx);
+                } else if !warp_ui_active && self.warp_ui_was_active {
+                    self.warp_ui_was_active = false;
+                    _window.focus(&focus_handle, cx);
+                }
+                self.warp.flush_scroll_bottom();
+
+                let cwd_label = self.resolved_warp_cwd().unwrap_or_default();
+                let host_label = if self.remote_host.is_empty() {
+                    t!("terminal.local_label").to_string()
+                } else {
+                    self.remote_host.clone()
+                };
+
+                let entity_for_warp = cx.entity();
+                let callbacks = warp::WarpRenderCallbacks {
+                    on_copy_command: Rc::new(|cmd, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                    }),
+                    on_copy_output: Rc::new(|out, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(out));
+                    }),
+                    on_rerun: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |cmd, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.run_warp_command(&cmd, cx);
+                            });
+                        }
+                    }),
+                    on_toggle_collapse: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |block_id, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.warp.toggle_collapse(block_id);
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_select_block: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |block_id, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.warp.set_selected_block(Some(block_id));
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_output_selection: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |ev, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                let should_refocus_input = this.warp.apply_output_selection(ev);
+                                if should_refocus_input {
+                                    warp::focus_warp_input(&mut this.warp, window, cx);
+                                } else if this.warp.has_output_selection() {
+                                    window.focus(&this.focus_handle, cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_copy_selection: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |cx| ent.update(cx, |this, cx| this.copy_warp_output_selection(cx))
+                    }),
+                    on_interrupt: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |cx| {
+                            ent.update(cx, |this, cx| {
+                                this.write_user_bytes(&[0x03], cx);
+                                this.needs_repaint.store(true, Ordering::Release);
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_clear: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.warp.clear_blocks();
+                                this.warp_bridge.sync_snapshot(
+                                    this.warp.blocks(),
+                                    this.warp.selected_block(),
+                                );
+                                if let Some(cb) = this.on_warp_sync.clone() {
+                                    cb(warp::WarpSyncMsg::Clear, window, cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_submit: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.submit_warp_input(window, cx);
+                            });
+                        }
+                    }),
+                    on_history_nav: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |older, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.navigate_warp_history(older, window, cx);
+                            });
+                        }
+                    }),
+                    on_accept_completion: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.accept_warp_completion(window, cx);
+                            });
+                        }
+                    }),
+                    on_confirm_and_run_completion: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.confirm_and_run_warp_completion(window, cx);
+                            });
+                        }
+                    }),
+                    on_pick_completion: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |idx, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.pick_warp_completion(idx, window, cx);
+                            });
+                        }
+                    }),
+                    on_move_completion: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |delta, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.warp.completion.move_selection(delta) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_dismiss_completion: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |cx| {
+                            ent.update(cx, |this, cx| {
+                                this.warp.completion.dismiss();
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_select_adjacent_block: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |delta, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.warp.select_adjacent_block(delta) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_toggle_selected_block: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |cx| {
+                            ent.update(cx, |this, cx| {
+                                if let Some(id) = this.warp.selected_block() {
+                                    this.warp.toggle_collapse(id);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_rerun_selected_block: Rc::new({
+                        let ent = entity_for_warp.clone();
+                        move |cx| {
+                            ent.update(cx, |this, cx| {
+                                if let Some(id) = this.warp.selected_block()
+                                    && let Some(cmd) = this
+                                        .warp
+                                        .blocks()
+                                        .iter()
+                                        .find(|b| b.id == id)
+                                        .map(|b| b.command.clone())
+                                {
+                                    this.run_warp_command(&cmd, cx);
+                                }
+                            });
+                        }
+                    }),
+                    on_copy_selected_block: Rc::new({
+                        let ent = entity_for_warp;
+                        move |cx| {
+                            let text = ent.read(cx).warp.selected_block().and_then(|id| {
+                                ent.read(cx)
+                                    .warp
+                                    .blocks()
+                                    .iter()
+                                    .find(|b| b.id == id)
+                                    .map(|b| b.plain_output())
+                            });
+                            if let Some(out) = text {
+                                cx.write_to_clipboard(ClipboardItem::new_string(out));
+                            }
+                        }
+                    }),
+                };
+
+                let warp_focused = input_state.read(cx).focus_handle(cx).is_focused(_window);
+                let top_pad = px(self.warp.sample_top_pad(_window));
+                let pane_active = !self.multi_pane || self.pane_active;
+                let warp_body = warp::render_warp_view(
+                    self.count,
+                    &mut self.warp,
+                    &input_state,
+                    warp_focused,
+                    self.multi_pane,
+                    pane_active,
+                    self.multi_pane && self.pane_sync_input,
+                    warp_comp_enabled,
+                    warp_presence.progress,
+                    top_pad,
+                    &cwd_label,
+                    &host_label,
+                    font_size,
+                    self.tooltip.clone(),
+                    callbacks,
+                    _window,
+                    cx,
+                );
+
+                // Always keep the Warp view mounted inside the single stable
+                // root container below (never swapping root containers at
+                // `progress >= 0.999`) so enter/exit transitions never remount
+                // children or replay inner animations.
+                warp_transition_overlay = Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(warp_body)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let warp_settled = warp_ui_active && warp_presence.progress >= 0.999;
+
+        // Transitioning out of Warp UI (into Vim/ALT_SCREEN or toggling Warp
+        // Mode OFF): hand keyboard focus back to the native PTY canvas.
+        if !warp_ui_active && self.warp_ui_was_active {
+            self.warp_ui_was_active = false;
+            _window.focus(&focus_handle, cx);
+        }
+
         div()
             .id(ElementId::Name(
                 format!("terminal-view-{}", self.count).into(),
             ))
-            .pt_2()
-            .pl_2()
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .overflow_hidden()
             .bg(rgb(term_bg()))
             .track_focus(&focus_handle)
-            .key_context("CrabPortTerminal")
+            .key_context(if self.session.alt_screen_active() {
+                "CrabPortTerminal AltScreen"
+            } else {
+                "CrabPortTerminal"
+            })
             .on_action(cx.listener(|this, _: &TerminalTab, _window, cx| {
                 this.write_user_bytes(b"	", cx);
                 this.session.scroll_to_bottom();
@@ -2411,6 +3293,38 @@ impl Render for TerminalView {
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                // While Warp Mode UI is active, focus only lands on the root
+                // terminal handle when the user has selected text inside a
+                // Warp output block — handle Cmd/Ctrl+C and Escape cleanly and
+                // never leak keys to the hidden classic PTY underneath.
+                let warp_active_now = crabport_core::config::with(|cfg| {
+                    cfg.appearance.terminal.warp_mode
+                }) && !this.session.alt_screen_active();
+                if warp_active_now {
+                    let m = &event.keystroke.modifiers;
+                    let is_copy = if cfg!(target_os = "macos") {
+                        m.platform && !m.control && !m.alt && !m.shift
+                    } else {
+                        m.control && !m.platform && !m.alt && !m.shift
+                    };
+                    if is_copy && event.keystroke.key.as_str() == "c" {
+                        if this.copy_warp_output_selection(cx) {
+                            cx.stop_propagation();
+                        }
+                    } else if !m.control
+                        && !m.alt
+                        && !m.platform
+                        && !m.shift
+                        && event.keystroke.key.as_str() == "escape"
+                        && this.warp.has_output_selection()
+                    {
+                        this.warp.clear_output_selection();
+                        warp::focus_warp_input(&mut this.warp, _window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 // Kitty keyboard protocol: when active, every key is encoded as
                 // `CSI u` (or its function-key escape) and routed straight to the
                 // PTY, bypassing the IME text path. This is what lets TUI tools
@@ -2489,8 +3403,10 @@ impl Render for TerminalView {
                         // terminal as a DEL (#58). So: when preedit is active
                         // AND the matched byte is an editing key, fall through
                         // to the platform instead of writing.
-                        let is_editing_key =
-                            matches!(bytes.as_slice(), [0x08] | [0x7f] | [0x1b, b'[', b'3', b'~']);
+                        let is_editing_key = matches!(
+                            bytes.as_slice(),
+                            [0x08] | [0x7f] | [0x1b] | [b'\r'] | [0x1b, b'[', b'3', b'~']
+                        );
                         let composing = this
                             .marked_text
                             .lock()
@@ -2536,8 +3452,22 @@ impl Render for TerminalView {
                             .map(|s| !s.is_empty())
                             .unwrap_or(false);
                         if !composing {
+                            // Encode Alt+<key> / Ctrl+Alt+<key> as ESC-prefixed
+                            // Meta sequences so Vim/Neovim `<M-...>` and
+                            // `<C-M-...>` shortcuts work. On macOS, restrict
+                            // Option-as-Meta to alternate-screen TUIs so Option
+                            // still types accented characters in plain shells.
+                            let allow_alt_meta =
+                                !cfg!(target_os = "macos") || this.session.alt_screen_active();
                             let bytes = keybind::control_byte(&event.keystroke)
                                 .map(|byte| vec![byte])
+                                .or_else(|| {
+                                    if allow_alt_meta {
+                                        keybind::encode_alt_key(&event.keystroke)
+                                    } else {
+                                        None
+                                    }
+                                })
                                 .or_else(|| {
                                     keybind::encode_special_key(
                                         &event.keystroke.key,
@@ -2558,7 +3488,36 @@ impl Render for TerminalView {
                     }
                 }
             }))
-            .child(
+            .child(if warp_settled {
+                // Settled fully inside Warp Mode: keep the PTY grid dimensions
+                // synced without spending frame time shaping/painting classic
+                // terminal glyphs underneath.
+                canvas(
+                    move |bounds, window, _cx| {
+                        let _ = sync_pty_grid(
+                            bounds,
+                            cell_width,
+                            line_height,
+                            &last_resized_grid,
+                            &session,
+                            &selection_prepaint,
+                            window,
+                            view_id,
+                        );
+                        *last_bounds.lock() = Some(bounds);
+                    },
+                    |_bounds, _state, _window, _cx| {},
+                )
+                .absolute()
+                .inset_0()
+                .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .pt_2()
+                    .pl_2()
+                    .relative()
+                    .child(
                 canvas(
                     // ---- prepaint: resize + try-lock incremental snapshot ----
                     move |bounds, window, _cx| {
@@ -3350,15 +4309,12 @@ impl Render for TerminalView {
                             }
                         }
                     }),
-            )
-            // Scrollbar overlay: only visible when there is scrollback history.
-            // Uses the same `gpui_component::Scrollbar` widget as the rest of
-            // the app (History / SFTP / Snippets / Tunnels panels, About
-            // window, …) so styling, hover/drag, and fade animations stay
-            // consistent. The handle (`TerminalScrollbarHandle`) bridges the
-            // pixel-based `ScrollbarHandle` API to the alacritty grid's
-            // row-based scroll model.
-            .when(history_size_sb.load(Ordering::Relaxed) > 0, |el| {
+                )
+                .into_any_element()
+            })
+            // Scrollbar overlay: only visible when there is scrollback history
+            // and the classic PTY canvas is visible.
+            .when(!warp_settled && history_size_sb.load(Ordering::Relaxed) > 0, |el| {
                 // Keep the handle's line_height fresh so its `offset()` /
                 // `content_size()` math agrees with the latest font metrics.
                 scrollbar_handle.set_line_height(line_height);
@@ -3370,6 +4326,8 @@ impl Render for TerminalView {
                     .smooth(false),
                 )
             })
+            // Mid-transition Warp enter/exit cross-fade overlay.
+            .when_some(warp_transition_overlay, |el, overlay| el.child(overlay))
             // Connection overlay — shown for remote sessions (SSH / Telnet)
             // and during the local-PTY startup window, while
             // `PendingPtyBackend` is constructing the real `PtyBackend` on a
@@ -3397,11 +4355,18 @@ impl Render for TerminalView {
                     Some(on_reconnect),
                 ))
             })
+            .into_any_element()
     }
 }
 
 impl Focusable for TerminalView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if crabport_core::config::with(|cfg| cfg.appearance.terminal.warp_mode)
+            && !self.session.alt_screen_active()
+            && let Some(ref input) = self.warp.input_state
+        {
+            return input.read(cx).focus_handle(cx);
+        }
         self.focus_handle.clone()
     }
 }

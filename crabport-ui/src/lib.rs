@@ -13,6 +13,7 @@ pub mod motion;
 pub mod theme;
 pub mod version_check;
 pub mod views;
+pub mod warp_catalog;
 pub mod windows;
 
 pub use app::CrabportApp;

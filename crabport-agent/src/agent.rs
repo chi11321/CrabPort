@@ -275,13 +275,16 @@ impl Agent {
         ))
     }
 
-    /// `terminal_read`: hand back the most recent screenful.
+    /// `terminal_read`: hand back the most recent screenful, or structured
+    /// Warp command blocks when the pane is in Warp block mode.
     fn read_terminal(&self, session: &Arc<dyn AgentSession>, args: &Value) -> Executed {
         let lines = args
             .get("lines")
             .and_then(|lines| lines.as_u64())
             .unwrap_or(200) as usize;
-        let text = session.dump_text(lines);
+        let text = session
+            .dump_warp_blocks(lines)
+            .unwrap_or_else(|| session.dump_text(lines));
         let text = if text.trim().is_empty() {
             t!("ai_panel.tool_read_empty").to_string()
         } else {
@@ -1109,6 +1112,7 @@ mod tests {
     struct MockPaneSession {
         desc: crate::session::TerminalDescriptor,
         output: String,
+        warp_blocks: Option<String>,
         peers: Vec<(crate::session::TerminalDescriptor, Arc<MockPaneSession>)>,
     }
 
@@ -1124,6 +1128,9 @@ mod tests {
         }
         fn dump_text(&self, _lines: usize) -> String {
             self.output.clone()
+        }
+        fn dump_warp_blocks(&self, _lines: usize) -> Option<String> {
+            self.warp_blocks.clone()
         }
         fn list_terminals(&self) -> Vec<crate::session::TerminalDescriptor> {
             self.peers.iter().map(|(d, _)| d.clone()).collect()
@@ -1166,17 +1173,20 @@ mod tests {
         let p2 = Arc::new(MockPaneSession {
             desc: d2.clone(),
             output: "postgres ready".into(),
+            warp_blocks: None,
             peers: Vec::new(),
         });
         let p1 = Arc::new(MockPaneSession {
             desc: d1.clone(),
             output: "local zsh".into(),
+            warp_blocks: None,
             peers: vec![
                 (
                     d1.clone(),
                     Arc::new(MockPaneSession {
                         desc: d1.clone(),
                         output: "local zsh".into(),
+                        warp_blocks: None,
                         peers: Vec::new(),
                     }),
                 ),
@@ -1234,5 +1244,34 @@ mod tests {
         assert!(!single.contains("Terminals currently open in this window"));
         let multi = crate::prompt::system_prompt_with_terminals(&[d1, d2]);
         assert!(multi.contains("id=2 | root@db-1"));
+    }
+
+    #[test]
+    fn terminal_read_prefers_warp_blocks_when_present() {
+        let d1 = crate::session::TerminalDescriptor {
+            id: "1".into(),
+            label: "Local".into(),
+            cwd: Some("/work".into()),
+            is_active: true,
+            allow_exec_capture: false,
+            allow_sftp: false,
+            allow_tunnels: false,
+        };
+        let warp_transcript = "[Warp command blocks]\n\n[Block #1 | status=exit 0 | selected]\n$ cargo test\nok".to_string();
+        let session: Arc<dyn AgentSession> = Arc::new(MockPaneSession {
+            desc: d1,
+            output: "raw prompt noise".into(),
+            warp_blocks: Some(warp_transcript.clone()),
+            peers: Vec::new(),
+        });
+        let mut agent = Agent::new();
+        match agent.run(
+            &session,
+            "terminal_read",
+            &serde_json::json!({"lines": 50, "purpose": "inspect warp block"}),
+        ) {
+            Executed::Done(out) => assert_eq!(out.text, warp_transcript),
+            _ => panic!("expected Done"),
+        }
     }
 }

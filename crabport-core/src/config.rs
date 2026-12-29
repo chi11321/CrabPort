@@ -425,6 +425,16 @@ pub struct TerminalConfig {
     /// The reconnect uses exponential backoff (1 → 2 → 4 → … → 30 s cap).
     #[serde(default)]
     pub auto_reconnect: bool,
+
+    /// Warp-style command-block mode for terminal panes.
+    ///
+    /// When enabled, commands and their ANSI-colored outputs are grouped into
+    /// interactive cards (copy command/output, re-run, collapse, exit-status &
+    /// duration badges) paired with a modern bottom input composer, while
+    /// full-screen TUIs (Vim, Neovim, htop, less, tmux) automatically switch
+    /// to the raw PTY canvas whenever `ALT_SCREEN` is active.
+    #[serde(default)]
+    pub warp_mode: bool,
 }
 
 fn default_terminal_font_size() -> f32 {
@@ -454,6 +464,7 @@ impl Default for TerminalConfig {
             toolbar: ToolbarVisibilityConfig::default(),
             keepalive_interval_secs: default_keepalive_interval_secs(),
             auto_reconnect: false,
+            warp_mode: false,
         }
     }
 }
@@ -1107,6 +1118,62 @@ impl AiAgentConfig {
     }
 }
 
+/// Warp command-block mode preferences. Stored under `[warp]` in `config.toml`.
+///
+/// The master on/off toggle remains `appearance.terminal.warp_mode` for
+/// backwards compatibility with existing configs and toolbar shortcuts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WarpConfig {
+    /// Enable interactive command completion popup & Tab ghost suggestions.
+    #[serde(default = "default_warp_true")]
+    pub completion_enabled: bool,
+
+    /// Dynamically probe remote SSH directories (e.g. `cd /`, `ls /etc/`)
+    /// out-of-band via `ls -1Ap` for path completion.
+    #[serde(default = "default_warp_true")]
+    pub remote_path_completion: bool,
+
+    /// Automatically download and cache the community `tldr-pages` command
+    /// catalog into `{data_dir}/crabport/warp/tldr-index.json` (7-day TTL).
+    #[serde(default = "default_warp_true")]
+    pub auto_download_catalog: bool,
+
+    /// Automatically collapse the previous command block whenever a new
+    /// command is submitted so the workspace stays focused on live output.
+    #[serde(default)]
+    pub auto_collapse_previous: bool,
+
+    /// Auto-collapse any completed block whose output reaches at least this
+    /// many lines (`0` disables line-threshold auto-collapse).
+    #[serde(default)]
+    pub auto_collapse_line_threshold: usize,
+
+    /// Maximum number of retained command blocks per pane (`10..=500`).
+    #[serde(default = "default_warp_max_blocks")]
+    pub max_blocks: usize,
+}
+
+fn default_warp_true() -> bool {
+    true
+}
+
+fn default_warp_max_blocks() -> usize {
+    100
+}
+
+impl Default for WarpConfig {
+    fn default() -> Self {
+        Self {
+            completion_enabled: true,
+            remote_path_completion: true,
+            auto_download_catalog: true,
+            auto_collapse_previous: false,
+            auto_collapse_line_threshold: 0,
+            max_blocks: default_warp_max_blocks(),
+        }
+    }
+}
+
 /// Top-level config root, serialized to `config.toml` and reachable via the
 /// [`CONFIG`] `LazyLock`.
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -1121,6 +1188,10 @@ pub struct CrabPortConfig {
     /// AI assistant settings, stored under `[ai]`.
     #[serde(default)]
     pub ai: AiConfig,
+
+    /// Warp command-block mode settings, stored under `[warp]`.
+    #[serde(default)]
+    pub warp: WarpConfig,
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,6 +1258,19 @@ pub fn config_path() -> Result<PathBuf, ConfigError> {
     let base =
         dirs::data_dir().ok_or_else(|| ConfigError::Io("cannot determine data dir".into()))?;
     Ok(base.join("crabport").join("config.toml"))
+}
+
+/// Directory storing Warp completion cache (`tldr-index.json`) and custom user
+/// TOML specs (`completions/*.toml`).
+pub fn warp_data_dir() -> Result<PathBuf, ConfigError> {
+    let base =
+        dirs::data_dir().ok_or_else(|| ConfigError::Io("cannot determine data dir".into()))?;
+    Ok(base.join("crabport").join("warp"))
+}
+
+/// Directory where users can drop custom `*.toml` Warp completion specs.
+pub fn warp_completions_dir() -> Result<PathBuf, ConfigError> {
+    Ok(warp_data_dir()?.join("completions"))
 }
 
 // ---------------------------------------------------------------------------

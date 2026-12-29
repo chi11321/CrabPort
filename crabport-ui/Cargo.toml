@@ -9,6 +9,7 @@ crabport-agent = { path = "../crabport-agent" }
 crabport-core = { path = "../crabport-core" }
 crabport-ai = { path = "../crabport-ai" }
 crabport-terminal = { path = "../crabport-terminal" }
+crabport-warp = { path = "../crabport-warp" }
 crabport-ssh = { path = "../crabport-ssh" }
 crabport-sftp = { path = "../crabport-sftp" }
 crabport-telnet = { path = "../crabport-telnet" }

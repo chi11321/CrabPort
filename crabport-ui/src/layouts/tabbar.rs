@@ -23,6 +23,18 @@ const TAB_REORDER_FLIP_DURATION: Duration = Duration::from_millis(240);
 /// Horizontal margin between adjacent tabs in `#tabbar-scroll`.
 const TAB_SLOT_GAP: f32 = 4.0;
 
+/// Minimum pointer travel (in logical pixels) before a press on a top tab chip
+/// promotes into a drag gesture. GPUI's built-in `div` drag threshold is only
+/// 2px, which frequently fires on micro-jitter during normal clicks.
+const TAB_DRAG_THRESHOLD_PX: f32 = 6.0;
+
+#[inline]
+fn exceeds_tab_drag_threshold(origin: Point<Pixels>, current: Point<Pixels>) -> bool {
+    let dx = f32::from(current.x - origin.x);
+    let dy = f32::from(current.y - origin.y);
+    dx * dx + dy * dy >= TAB_DRAG_THRESHOLD_PX * TAB_DRAG_THRESHOLD_PX
+}
+
 /// High-bit tag reserving synthetic slot IDs for a split pane previewed in the
 /// tab bar before drop (never collides with monotonic `CrabportApp::next_tab_id`).
 const DETACH_PREVIEW_ID_BIT: u64 = 1 << 63;
@@ -544,6 +556,7 @@ fn render_animated_tab_slot(
     handle: &Entity<CrabportApp>,
     on_close: &Rc<dyn Fn(u64, &mut Window, &mut App) + 'static>,
     drop_ctx: &TabBarDropCtx,
+    drag_gate: &Rc<Cell<Option<Point<Pixels>>>>,
 ) -> impl IntoElement + use<> {
     let base_w = tab_base_width(slot.kind);
     let p = slot.cur;
@@ -638,7 +651,12 @@ fn render_animated_tab_slot(
 
         if !slot.exiting && slot.kind != TabKind::Home {
             let drag_val = SessionDrag::tab(tab_id, slot.kind, slot.title.clone());
-            chip = chip.on_drag(drag_val, |v, _offset, _w, cx| cx.new(|_| v.clone()));
+            let gate_down = drag_gate.clone();
+            chip = chip
+                .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _w, _cx| {
+                    gate_down.set(Some(event.position));
+                })
+                .on_drag(drag_val, |v, _offset, _w, cx| cx.new(|_| v.clone()));
         }
 
         if !slot.exiting && slot.kind == TabKind::Terminal {
@@ -898,6 +916,14 @@ impl RenderOnce for TabBarElement {
             &drop_ctx,
         );
 
+        let drag_gate = window
+            .use_keyed_state("tabbar-drag-gate", cx, |_, _| {
+                Rc::new(Cell::new(Option::<Point<Pixels>>::None))
+            })
+            .read(cx)
+            .clone();
+        let drag_gate_paint = drag_gate.clone();
+
         let scroll_strip = attach_tabbar_drop_handlers(
             div()
                 .id("tabbar-scroll")
@@ -916,7 +942,36 @@ impl RenderOnce for TabBarElement {
                         move |bounds, _window, _cx| {
                             scroll_bounds_cell.set(bounds);
                         },
-                        |_bounds, (), _window, _cx| {},
+                        move |_bounds, (), window, _cx| {
+                            // Capture-phase drag gate: suppress GPUI's built-in 2px
+                            // Bubble-phase `on_drag` trigger until the pointer moves
+                            // at least `TAB_DRAG_THRESHOLD_PX` from the press point.
+                            let gate_move = drag_gate_paint.clone();
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, _window, cx| {
+                                    if phase != DispatchPhase::Capture || cx.has_active_drag() {
+                                        return;
+                                    }
+                                    if let Some(origin) = gate_move.get() {
+                                        if exceeds_tab_drag_threshold(origin, event.position) {
+                                            gate_move.set(None);
+                                        } else {
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                },
+                            );
+                            let gate_up = drag_gate_paint.clone();
+                            window.on_mouse_event(
+                                move |event: &MouseUpEvent, phase, _window, _cx| {
+                                    if phase == DispatchPhase::Capture
+                                        && event.button == MouseButton::Left
+                                    {
+                                        gate_up.set(None);
+                                    }
+                                },
+                            );
+                        },
                     )
                     .absolute()
                     .inset_0(),
@@ -930,6 +985,7 @@ impl RenderOnce for TabBarElement {
                         &handle,
                         &on_close,
                         &drop_ctx,
+                        &drag_gate,
                     )
                 })),
             &drop_ctx,
@@ -1172,5 +1228,26 @@ mod tests {
             !d_after.iter().any(|(s, _)| s.id == preview_id),
             "synthetic preview slot must be rekeyed cleanly"
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn tab_drag_threshold_filters_small_click_jitter() {
+        let origin = point(px(100.0), px(20.0));
+        assert!(!exceeds_tab_drag_threshold(
+            origin,
+            point(px(102.0), px(21.0))
+        ));
+        assert!(!exceeds_tab_drag_threshold(
+            origin,
+            point(px(104.0), px(24.0))
+        ));
+        assert!(exceeds_tab_drag_threshold(
+            origin,
+            point(px(106.0), px(20.0))
+        ));
+        assert!(exceeds_tab_drag_threshold(
+            origin,
+            point(px(100.0), px(26.5))
+        ));
     }
 }

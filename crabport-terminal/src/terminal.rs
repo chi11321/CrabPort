@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering},
 };
 
 use alacritty_terminal::{
@@ -849,6 +849,28 @@ mod tests {
         assert!(!big.iter().any(|e| e == "new-3"));
         assert!(!big.iter().any(|e| e == "new-4"));
     }
+
+    #[test]
+    fn feed_escape_tracks_alt_screen_bracketed_paste_and_osc_133() {
+        let backend = std::sync::Arc::new(crate::pty::FailedPtyBackend::new("test".into()));
+        let session = super::TerminalSession::new(backend, 40, 10);
+        assert!(!session.alt_screen_active());
+        assert!(!session.bracketed_paste_mode());
+        assert_eq!(session.osc_last_exit_code(), None);
+
+        // Vim entering alt-screen + bracketed paste.
+        session.feed_escape(b"\x1b[?1049h\x1b[?2004h");
+        assert!(session.alt_screen_active());
+        assert!(session.bracketed_paste_mode());
+
+        // Exiting Vim + shell emitting OSC 133;D;2 (exit code 2) + OSC 133;A.
+        let seq_before = session.osc_prompt_seq();
+        session.feed_escape(b"\x1b[?2004l\x1b[?1049l\x1b]133;D;2\x07\x1b]133;A\x1b\\");
+        assert!(!session.alt_screen_active());
+        assert!(!session.bracketed_paste_mode());
+        assert_eq!(session.osc_last_exit_code(), Some(2));
+        assert_eq!(session.osc_prompt_seq(), seq_before + 2);
+    }
 }
 
 pub struct TerminalSession {
@@ -890,6 +912,17 @@ pub struct TerminalSession {
     /// re-materializing the whole grid into a `String` on every tick — the
     /// text extraction is 400 heap-allocated lines per poll.
     grid_rev: Arc<AtomicU64>,
+    /// Lock-free mirror of `TermMode::ALT_SCREEN`, updated on every PTY chunk
+    /// so UI key contexts and Warp Mode auto-passthrough never stall on `term`.
+    alt_screen: Arc<AtomicBool>,
+    /// Lock-free mirror of `TermMode::BRACKETED_PASTE`, updated on every PTY
+    /// chunk so Paste wraps clipboard text cleanly for Vim/Neovim.
+    bracketed_paste: Arc<AtomicBool>,
+    /// Monotonically incremented whenever OSC 133 (`A` prompt start or `D`
+    /// command finished) is observed in the PTY output stream.
+    osc_prompt_seq: Arc<AtomicU64>,
+    /// Last exit status reported by `OSC 133;D;<code>` (`i32::MIN` = unknown).
+    osc_last_exit_code: Arc<AtomicI32>,
 }
 
 impl TerminalSession {
@@ -919,6 +952,10 @@ impl TerminalSession {
             )),
             kitty_keyboard: Arc::new(AtomicU8::new(0)),
             grid_rev: Arc::new(AtomicU64::new(0)),
+            alt_screen: Arc::new(AtomicBool::new(false)),
+            bracketed_paste: Arc::new(AtomicBool::new(false)),
+            osc_prompt_seq: Arc::new(AtomicU64::new(0)),
+            osc_last_exit_code: Arc::new(AtomicI32::new(i32::MIN)),
         }
     }
 
@@ -953,6 +990,10 @@ impl TerminalSession {
             )),
             kitty_keyboard: Arc::new(AtomicU8::new(0)),
             grid_rev: Arc::new(AtomicU64::new(0)),
+            alt_screen: Arc::new(AtomicBool::new(false)),
+            bracketed_paste: Arc::new(AtomicBool::new(false)),
+            osc_prompt_seq: Arc::new(AtomicU64::new(0)),
+            osc_last_exit_code: Arc::new(AtomicI32::new(i32::MIN)),
         }
     }
 
@@ -967,6 +1008,10 @@ impl TerminalSession {
         let command_history = self.command_history.clone();
         let kitty_state = self.kitty_keyboard.clone();
         let grid_rev = self.grid_rev.clone();
+        let alt_screen = self.alt_screen.clone();
+        let bracketed_paste = self.bracketed_paste.clone();
+        let osc_prompt_seq = self.osc_prompt_seq.clone();
+        let osc_last_exit_code = self.osc_last_exit_code.clone();
 
         smol::spawn(async move {
             let mut parser = Processor::<StdSyncHandler>::new();
@@ -985,6 +1030,7 @@ impl TerminalSession {
                             // stream (which a multiplexer like tmux would forward
                             // to the pane and print as garbage).
                             Self::scan_kitty_negotiation(&data, &kitty_state);
+                            Self::scan_osc_133(&data, &osc_prompt_seq, &osc_last_exit_code);
                             // Batch-drain: hold the term lock once and advance all
                             // currently-queued chunks. Cuts lock churn and wakeup
                             // storms when the PTY floods (cat / top / build logs).
@@ -1009,6 +1055,12 @@ impl TerminalSession {
                             loop {
                                 match rx.try_recv() {
                                     Ok(BackendEvent::Data(more)) => {
+                                        Self::scan_kitty_negotiation(&more, &kitty_state);
+                                        Self::scan_osc_133(
+                                            &more,
+                                            &osc_prompt_seq,
+                                            &osc_last_exit_code,
+                                        );
                                         parser.advance(&mut *terminal, &more);
                                         if kitty_state.load(Ordering::SeqCst) != 0
                                             && !terminal.mode().contains(TermMode::ALT_SCREEN)
@@ -1050,6 +1102,13 @@ impl TerminalSession {
                                     Err(_) => break, // queue drained
                                 }
                             }
+                            let mode = *terminal.mode();
+                            alt_screen
+                                .store(mode.contains(TermMode::ALT_SCREEN), Ordering::Release);
+                            bracketed_paste.store(
+                                mode.contains(TermMode::BRACKETED_PASTE),
+                                Ordering::Release,
+                            );
                             drop(terminal);
                             grid_rev.fetch_add(1, Ordering::Release);
                             let _ = wakeup_tx.try_broadcast(());
@@ -1153,9 +1212,16 @@ impl TerminalSession {
     }
 
     pub fn feed_escape(&self, data: &[u8]) {
+        Self::scan_osc_133(data, &self.osc_prompt_seq, &self.osc_last_exit_code);
         let mut term = self.term.lock();
         let mut parser = Processor::<StdSyncHandler>::new();
         parser.advance(&mut *term, data);
+        let mode = *term.mode();
+        self.alt_screen
+            .store(mode.contains(TermMode::ALT_SCREEN), Ordering::Release);
+        self.bracketed_paste
+            .store(mode.contains(TermMode::BRACKETED_PASTE), Ordering::Release);
+        self.grid_rev.fetch_add(1, Ordering::Release);
     }
 
     /// Forward user keystrokes to the backend. We intentionally do **not**
@@ -1215,6 +1281,119 @@ impl TerminalSession {
     /// focus in/out events.
     pub fn kitty_keyboard_enabled(&self) -> bool {
         self.kitty_keyboard.load(Ordering::SeqCst) != 0
+    }
+
+    /// Lock-free check for whether the active program is in the alternate
+    /// screen buffer (`\x1b[?1049h` — Vim, Neovim, Less, Htop, Tmux, Nano).
+    pub fn alt_screen_active(&self) -> bool {
+        self.alt_screen.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check for whether the active program enabled xterm bracketed
+    /// paste mode (`\x1b[?2004h`).
+    pub fn bracketed_paste_mode(&self) -> bool {
+        self.bracketed_paste.load(Ordering::Acquire)
+    }
+
+    /// Sequence counter bumped whenever an `OSC 133;A` (prompt start) or
+    /// `OSC 133;D` (command finished) shell-integration marker arrives.
+    pub fn osc_prompt_seq(&self) -> u64 {
+        self.osc_prompt_seq.load(Ordering::Acquire)
+    }
+
+    /// Most recent exit status reported via `OSC 133;D;<code>`, if any.
+    pub fn osc_last_exit_code(&self) -> Option<i32> {
+        let v = self.osc_last_exit_code.load(Ordering::Acquire);
+        (v != i32::MIN).then_some(v)
+    }
+
+    /// Clear the cached OSC 133 exit code before launching a new Warp block.
+    pub fn clear_osc_exit_code(&self) {
+        self.osc_last_exit_code.store(i32::MIN, Ordering::Release);
+    }
+
+    /// Monotonic cursor row (`history_size + cursor.line`) for tracking command
+    /// block boundaries in Warp Mode.
+    pub fn monotonic_cursor_line(&self) -> i64 {
+        self.with_term(|term| {
+            let grid = term.grid();
+            grid.history_size() as i64 + grid.cursor.point.line.0 as i64
+        })
+    }
+
+    /// Explicitly record a command in history (used by Warp Mode's input
+    /// composer so submitted commands enter history immediately with exact text).
+    pub fn record_history_command(&self, raw_cmd: &str) {
+        let cmd = raw_cmd.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        let cmd = cmd.to_string();
+        let cb = {
+            let mut history = self.command_history.lock();
+            if history.front().is_some_and(|first| first == &cmd) {
+                return;
+            }
+            if let Some(pos) = history.iter().position(|c| c == &cmd) {
+                history.remove(pos);
+            }
+            if history.len() >= MAX_COMMAND_HISTORY {
+                history.pop_back();
+            }
+            history.push_front(cmd.clone());
+            self.on_command.lock().clone()
+        };
+        if let Some(cb) = cb {
+            cb(&cmd);
+        }
+    }
+
+    /// Scan PTY output for FinalTerm / iTerm2 / Warp `OSC 133` shell
+    /// integration markers (`\x1b]133;A\x07`, `\x1b]133;D;<code>\x07`, or ST
+    /// `\x1b\\`-terminated equivalents).
+    pub(crate) fn scan_osc_133(
+        data: &[u8],
+        prompt_seq: &AtomicU64,
+        last_exit_code: &AtomicI32,
+    ) {
+        let mut i = 0;
+        while i + 6 < data.len() {
+            if data[i] == 0x1b && data[i + 1] == b']' && data[i + 2..].starts_with(b"133;") {
+                let payload_start = i + 6;
+                let mut end = payload_start;
+                while end < data.len() {
+                    if data[end] == 0x07 {
+                        break;
+                    }
+                    if data[end] == 0x1b && end + 1 < data.len() && data[end + 1] == b'\\' {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end < data.len() {
+                    if let Ok(payload) = std::str::from_utf8(&data[payload_start..end]) {
+                        let mut parts = payload.split(';');
+                        match parts.next() {
+                            Some("D") => {
+                                if let Some(code_str) = parts.next()
+                                    && let Ok(code) = code_str.trim().parse::<i32>()
+                                {
+                                    last_exit_code.store(code, Ordering::Release);
+                                }
+                                prompt_seq.fetch_add(1, Ordering::Release);
+                            }
+                            Some("A") => {
+                                prompt_seq.fetch_add(1, Ordering::Release);
+                            }
+                            _ => {}
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
     }
 
     /// Whether the running program has enabled DECCKM (`\x1b[?1h`), the

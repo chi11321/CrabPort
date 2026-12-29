@@ -22,9 +22,10 @@ Terminal tools (pass optional `terminal` id or host label to target a \
 specific pane when multiple terminals are open; omit to use the active pane):\n\
 - terminal_list: list every terminal pane open in this window (id, host \
 label, active flag, cwd, capabilities).\n\
-- terminal_read: read the most recent output lines. Use it before asking \
-questions the screen can answer, and after a visible command to see what \
-happened.\n\
+- terminal_read: read the most recent output lines (or structured command \
+blocks with command, cwd, exit status, and any [selected] marker when Warp \
+block mode is active). Use it before asking questions the screen can answer, \
+and after a visible command to see what happened.\n\
 - terminal_exec (your default executor): run one command out of band and get \
 its captured stdout, stderr and exit code directly. It does not appear in \
 the user's terminal and cannot answer prompts.\n\

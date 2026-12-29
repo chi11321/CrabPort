@@ -52,7 +52,7 @@ pub struct HistoryCommand {
 #[derive(Default)]
 pub struct HistoryCommandPanel {
     history: Arc<Vec<HistoryCommand>>,
-    on_paste: Option<Rc<dyn Fn(String, &mut App)>>,
+    on_paste: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// Triggered by the toolbar refresh button — asks the active terminal's
     /// backend to re-read the TTY history file and broadcast a
     /// `HistoryLoaded` event.
@@ -76,7 +76,7 @@ impl HistoryCommandPanel {
     pub fn set_state(
         &mut self,
         history: Arc<Vec<HistoryCommand>>,
-        on_paste: Option<Rc<dyn Fn(String, &mut App)>>,
+        on_paste: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
         on_refresh: Option<Rc<dyn Fn(&mut App)>>,
         notifications: Entity<crate::components::notification::NotificationController>,
         tooltip: Entity<crate::components::tooltip::TooltipController>,
@@ -230,10 +230,10 @@ impl Render for HistoryCommandPanel {
                             term_cyan(),
                             "panel.paste_tooltip",
                             tooltip.clone(),
-                            move |_e, _w, cx| {
+                            move |_e, w, cx| {
                                 cx.stop_propagation();
                                 if let Some(cb) = on_paste_for_btn.as_ref() {
-                                    cb(cmd_for_paste.clone(), cx);
+                                    cb(cmd_for_paste.clone(), w, cx);
                                 }
                             },
                         );
@@ -257,10 +257,10 @@ impl Render for HistoryCommandPanel {
                                             rgba(0x00000000)
                                         })
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, move |e, _w, cx| {
+                                        .on_mouse_down(MouseButton::Left, move |e, w, cx| {
                                             if e.click_count >= 2 {
                                                 if let Some(cb) = on_paste_for_row.as_ref() {
-                                                    cb(cmd_for_row_click.clone(), cx);
+                                                    cb(cmd_for_row_click.clone(), w, cx);
                                                 }
                                             }
                                         }),

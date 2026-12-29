@@ -175,6 +175,7 @@ actions!(
     app,
     [
         ToggleCommand,
+        ToggleWarpMode,
         TerminalTab,
         TerminalShiftTab,
         TerminalIncreaseFont,
@@ -747,6 +748,19 @@ impl CrabportApp {
     }
 
     // -- Helpers --
+
+    pub(crate) fn toggle_warp_mode(
+        &mut self,
+        _: &ToggleWarpMode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = config::update(|cfg| {
+            cfg.appearance.terminal.warp_mode = !cfg.appearance.terminal.warp_mode;
+        });
+        cx.notify();
+        cx.refresh_windows();
+    }
 }
 
 impl Render for CrabportApp {
@@ -862,9 +876,9 @@ impl Render for CrabportApp {
             let active = self.tabs.iter().find(|t| t.id == self.active_tab_id);
             if let Some(tab) = active
                 && tab.kind == TabKind::Terminal
-                && let Some(entity) = self.terminal_views.get(&tab.id)
+                && let Some(entity) = self.terminal_views.get(&tab.id).cloned()
             {
-                let fh = entity.read_with(cx, |view, cx| view.focus_handle(cx));
+                let fh = entity.update(cx, |view, cx| view.ensure_warp_focus_handle(_window, cx));
                 _window.focus(&fh, cx);
             }
             self.last_focused_tab_id = Some(self.active_tab_id);
@@ -875,7 +889,7 @@ impl Render for CrabportApp {
         // pane and its cursor renders solid.
         if let Some(pane_id) = self.pending_focus_pane.take() {
             if let Some(view) = self.pane_views.get(&pane_id).cloned() {
-                let fh = view.read_with(cx, |view, cx| view.focus_handle(cx));
+                let fh = view.update(cx, |view, cx| view.ensure_warp_focus_handle(_window, cx));
                 _window.focus(&fh, cx);
             }
         }
@@ -901,6 +915,7 @@ impl Render for CrabportApp {
             .key_context("App")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::toggle_command))
+            .on_action(cx.listener(Self::toggle_warp_mode))
             // -- Full-width top tab bar --
             .child(render_tab_bar(
                 &handle,
@@ -984,6 +999,7 @@ pub fn open_main_window(cx: &mut App) {
 /// through [`handle_open_urls`] instead, which talks to the already-
 /// constructed `CrabportApp`.
 pub fn open_main_window_with_path(initial_path: Option<PathBuf>, cx: &mut App) {
+    crate::warp_catalog::init_on_startup();
     // Reclaim any parked live sessions (from a prior macOS window close to
     // Dock) so we reopen at the same bounds with all terminals/tunnels intact.
     let parked = if cx.has_global::<ParkedMainSlot>() {
@@ -1033,8 +1049,8 @@ pub fn open_main_window_with_path(initial_path: Option<PathBuf>, cx: &mut App) {
         #[cfg(target_os = "linux")]
         window_decorations: Some(WindowDecorations::Client),
         window_min_size: Some(Size {
-            width: px(560.0),
-            height: px(340.0),
+            width: px(860.0),
+            height: px(520.0),
         }),
         ..Default::default()
     };
