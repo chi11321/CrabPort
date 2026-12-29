@@ -1,45 +1,48 @@
-//! Declarative settings-section builder.
+//! Declarative grouped settings-section card builder.
 //!
-//! The Settings window renders repeated blocks of the same shape:
+//! Renders a cohesive macOS/Termius-style grouped settings block:
 //!
 //! ```text
-//! ┌ section_header ─────────────┐
-//! section_desc (optional)
-//! ┌ field: label ─── control ──┐
-//! │ field: label ─── control ──│
-//! └────────────────────────────┘
+//! Section Title
+//! Optional muted description
+//! ┌────────────────────────────────────────────────────────┐
+//! │ Row Label                                  [ Control ] │
+//! │ Optional row subtitle                                  │
+//! ├────────────────────────────────────────────────────────┤
+//! │ Another Label                              [ Control ] │
+//! └────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! [`Section`] lets the caller declare this structure with a fluent API,
-//! removing the deeply-nested `div().child(div().child(div(...)))` chains
-//! that were repeated for every section in `render_appearance_pane`.
+//! Every row shares consistent vertical padding (`py_3`), horizontal inset
+//! (`px_4`), hairline separators, and clear left-label / right-control
+//! alignment so controls never float awkwardly in empty space.
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::color::*;
+use crate::motion::RADIUS_LG;
 
-/// A single settings section: optional header + description + a stack of
-/// rows, each one a title (optional) on the left and its control on the
-/// right.
-///
-/// Built with a builder API:
-///
-/// ```ignore
-/// Section::new()
-///     .header(t!("..."))
-///     .desc(t!("..."))
-///     .field("Font family", div().w(px(240.)).child(dropdown))
-///     .field("Font size", div().w(px(180.)).child(stepper))
-/// ```
+enum SectionRow {
+    Field {
+        label: SharedString,
+        desc: Option<SharedString>,
+        mono_desc: bool,
+        control: AnyElement,
+    },
+    Bare {
+        control: AnyElement,
+    },
+}
+
+/// A grouped settings section: optional header + description above a bordered
+/// surface card containing uniformly padded rows separated by hairlines.
 #[derive(IntoElement)]
 pub struct Section {
     header: Option<SharedString>,
     desc: Option<SharedString>,
-    fields: Vec<(Option<SharedString>, AnyElement)>,
-    /// Gap between the header, the description and the row list. Rows inside
-    /// the list carry their own padding and hairline border instead.
-    gap_section: gpui::DefiniteLength,
+    header_action: Option<AnyElement>,
+    rows: Vec<SectionRow>,
 }
 
 impl Default for Section {
@@ -53,113 +56,233 @@ impl Section {
         Self {
             header: None,
             desc: None,
-            fields: Vec::new(),
-            gap_section: px(12.0).into(),
+            header_action: None,
+            rows: Vec::new(),
         }
     }
 
-    /// Section title (bold, `text_sm`).
+    /// Section heading shown above the card.
     pub fn header(mut self, text: impl Into<SharedString>) -> Self {
         self.header = Some(text.into());
         self
     }
 
-    /// Muted description below the header.
+    /// Muted section subtitle shown directly below the heading.
     pub fn desc(mut self, text: impl Into<SharedString>) -> Self {
         self.desc = Some(text.into());
         self
     }
 
-    /// Add a labelled field row. `label` is the row's title, shown on the
-    /// left of `control`; the control sits against the section's right edge.
+    /// Optional trailing action button aligned on the right of the section header.
+    pub fn header_action(mut self, action: impl IntoElement + 'static) -> Self {
+        self.header_action = Some(action.into_any_element());
+        self
+    }
+
+    /// Add a labelled row: `label` on the left, `control` anchored on the right.
     pub fn field(
         mut self,
         label: impl Into<SharedString>,
         control: impl IntoElement + 'static,
     ) -> Self {
-        self.fields
-            .push((Some(label.into()), control.into_any_element()));
+        self.rows.push(SectionRow::Field {
+            label: label.into(),
+            desc: None,
+            mono_desc: false,
+            control: control.into_any_element(),
+        });
         self
     }
 
-    /// Add a bare control row (no title). The control still sits against the
-    /// section's right edge (a full-width control fills the row).
+    /// Add a labelled row with a muted subtitle under the label and `control`
+    /// anchored on the right.
+    pub fn field_with_desc(
+        mut self,
+        label: impl Into<SharedString>,
+        desc: impl Into<SharedString>,
+        control: impl IntoElement + 'static,
+    ) -> Self {
+        self.rows.push(SectionRow::Field {
+            label: label.into(),
+            desc: Some(desc.into()),
+            mono_desc: false,
+            control: control.into_any_element(),
+        });
+        self
+    }
+
+    /// Add a labelled row whose subtitle is rendered in a single-line truncated
+    /// monospace font (ideal for file/directory paths).
+    pub fn field_with_path(
+        mut self,
+        label: impl Into<SharedString>,
+        path: impl Into<SharedString>,
+        control: impl IntoElement + 'static,
+    ) -> Self {
+        self.rows.push(SectionRow::Field {
+            label: label.into(),
+            desc: Some(path.into()),
+            mono_desc: true,
+            control: control.into_any_element(),
+        });
+        self
+    }
+
+    /// Add a full-width custom row inside the card (e.g. a sub-page link row
+    /// or keybind row that handles its own internal split layout).
     pub fn bare(mut self, control: impl IntoElement + 'static) -> Self {
-        self.fields.push((None, control.into_any_element()));
+        self.rows.push(SectionRow::Bare {
+            control: control.into_any_element(),
+        });
         self
     }
 }
 
 impl RenderOnce for Section {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        // Every item is one row: its title on the left, its control pushed to
-        // the right edge, and a hairline border between rows (matching the
-        // settings look Zed uses). Rows without a title are just the control,
-        // still right-aligned.
-        let row_count = self.fields.len();
+        let row_count = self.rows.len();
         let rows: Vec<AnyElement> = self
-            .fields
+            .rows
             .into_iter()
             .enumerate()
-            .map(|(ix, (label, control))| {
-                let has_label = label.is_some();
-                let mut row = div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_4()
-                    .py_2p5()
-                    // Labelled rows split into title | control; an unlabelled
-                    // row is just its control, against the same right edge
-                    // (a full-width control simply fills the row).
-                    .when(has_label, |el| el.justify_between())
-                    .when(!has_label, |el| el.justify_end());
-                match label {
-                    Some(label) => {
-                        row = row
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(rgb(text_primary()))
-                                    .child(label),
-                            )
-                            // The control keeps its own width; the title side
-                            // absorbs the slack (and truncates rather than
-                            // pushing the control off the row).
-                            .child(div().flex_shrink_0().child(control));
-                    }
-                    None => row = row.child(control),
-                }
-                let mut item = div().w_full().flex().flex_col().child(row);
+            .map(|(ix, row)| {
+                let row_el = match row {
+                    SectionRow::Field {
+                        label,
+                        desc,
+                        mono_desc,
+                        control,
+                    } => div()
+                        .w_full()
+                        .min_h(px(46.0))
+                        .px_4()
+                        .py_2p5()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(text_primary()))
+                                        .child(label),
+                                )
+                                .when_some(desc, |el, desc| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(text_muted()))
+                                            .when_else(
+                                                mono_desc,
+                                                |d| {
+                                                    d.font_family(
+                                                        crate::components::list_row::mono_font(),
+                                                    )
+                                                    .truncate()
+                                                },
+                                                |d| d.whitespace_normal(),
+                                            )
+                                            .child(desc),
+                                    )
+                                }),
+                        )
+                        .child(div().flex_shrink_0().child(control)),
+                    SectionRow::Bare { control } => div()
+                        .w_full()
+                        .min_h(px(46.0))
+                        .px_4()
+                        .py_2p5()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(control),
+                };
+
+                let mut item = div().w_full().flex().flex_col().child(row_el);
                 if ix + 1 < row_count {
-                    item = item.child(div().w_full().h(px(1.)).flex_shrink_0().bg(rgb(border())));
+                    item = item.child(
+                        div()
+                            .w_full()
+                            .h_px()
+                            .flex_shrink_0()
+                            .bg(rgb(border())),
+                    );
                 }
                 item.into_any_element()
             })
             .collect();
 
+        let has_header_block =
+            self.header.is_some() || self.desc.is_some() || self.header_action.is_some();
+
         div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(self.gap_section)
-            .when_some(self.header, |el, header| {
+            .gap_2()
+            .when(has_header_block, |el| {
                 el.child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(text_primary()))
-                        .child(header),
+                        .w_full()
+                        .px_0p5()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .when_some(self.header, |el, header| {
+                                    el.child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(text_primary()))
+                                            .child(header),
+                                    )
+                                })
+                                .when_some(self.desc, |el, desc| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(text_muted()))
+                                            .child(desc),
+                                    )
+                                }),
+                        )
+                        .when_some(self.header_action, |el, action| {
+                            el.child(div().flex_shrink_0().child(action))
+                        }),
                 )
             })
-            .when_some(self.desc, |el, desc| {
-                el.child(div().text_xs().text_color(rgb(text_muted())).child(desc))
-            })
             .when(!rows.is_empty(), |el| {
-                el.child(div().w_full().flex().flex_col().children(rows))
+                el.child(
+                    div()
+                        .w_full()
+                        .rounded(RADIUS_LG)
+                        .bg(rgb(surface_hover()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
             })
     }
 }

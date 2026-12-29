@@ -1,6 +1,7 @@
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::AnimatedWrapper;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::Presence;
 use gpui_component::input::InputState;
 use crate::components::scroll::ScrollView;
 use rust_i18n::t;
@@ -138,6 +139,10 @@ impl CommandView {
         cx.notify();
     }
 
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub fn set_hosts(&mut self, hosts: Vec<ConnectionHost>) {
         self.hosts = hosts;
     }
@@ -161,6 +166,18 @@ impl CommandView {
 impl Render for CommandView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_open = self.open;
+        // Skip building the full overlay, dialog, and animated host rows when
+        // the command palette is closed and its exit transition has finished.
+        let presence = Presence::new(
+            ElementId::Name("command-palette-presence".into()),
+            is_open,
+            duration_base(),
+            EASE_LINEAR,
+        )
+        .sample(window, cx);
+        if !presence.is_mounted() {
+            return div().into_any_element();
+        }
         if is_open && self.pending_focus {
             self.pending_focus = false;
             if let Some(ref entity) = self.search_state {
@@ -176,15 +193,17 @@ impl Render for CommandView {
         let hosts = self.hosts.clone();
         let query = self.search_query.clone();
 
-        render_overlay(is_open, on_close.clone()).child(render_dialog(
-            is_open,
-            search,
-            hosts,
-            query,
-            on_close,
-            on_select_host,
-            on_new_connection,
-        ))
+        render_overlay(is_open, on_close.clone())
+            .child(render_dialog(
+                is_open,
+                search,
+                hosts,
+                query,
+                on_close,
+                on_select_host,
+                on_new_connection,
+            ))
+            .into_any_element()
     }
 }
 

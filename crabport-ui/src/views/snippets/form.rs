@@ -259,13 +259,8 @@ impl SnippetFormView {
 
 impl RenderOnce for SnippetFormView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // Load snippet groups from the store so newly-created groups appear
-        // without a round-trip through the app state (mirrors how the tunnel
-        // form receives `hosts` pre-loaded).
-        let groups = AppState::store(cx)
-            .lock()
-            .groups(GroupKind::Snippet)
-            .unwrap_or_default();
+        // Read cached snippet groups (invalidated on group CRUD).
+        let groups = AppState::groups(GroupKind::Snippet, cx).as_ref().clone();
 
         let open = self.open;
         let on_close = self.on_close.clone();

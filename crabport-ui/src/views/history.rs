@@ -25,10 +25,12 @@
 //! ```
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::transition::Transition;
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
@@ -39,6 +41,7 @@ use crate::app_state::AppState;
 use crate::color::*;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
 use crate::components::dialog::{AlertController, AlertSeverity, AlertState};
+use crate::components::list_row::{SPRING_GROUP_POP, scaled_stagger};
 use crate::components::scroll::ScrollbarOverlay;
 use crate::motion::{EASE_STANDARD, RADIUS_MD, duration_fast};
 use crate::views::collection::{
@@ -129,13 +132,50 @@ impl Default for HistoryView {
     }
 }
 
+/// Maximum number of visible rows that receive incremental entrance stagger
+/// (rows beyond this cap animate together with the last staggered slot).
+const MAX_STAGGER_ROWS: usize = 8;
+/// Per-row stagger interval (ms at 1.0× speed) for the history list entrance.
+const ROW_STAGGER_MS: u64 = 18;
+
+struct HistoryEntranceState {
+    started_at: Instant,
+    active: bool,
+}
+
 impl Render for HistoryView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let events = AppState::store(cx)
-            .lock()
-            .connection_history()
-            .unwrap_or_default();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let events = AppState::connection_history(cx);
         let count = events.len();
+
+        // Staggered spring entrance whenever the History page mounts fresh
+        // (switching to the History sidebar tab). Once settled, `active` flips
+        // to `false` so steady-state scrolling/hovering pays zero overhead.
+        let entrance_state = window.use_keyed_state(
+            ElementId::Name("connection-history-entrance".into()),
+            cx,
+            |_, _| HistoryEntranceState {
+                started_at: Instant::now(),
+                active: true,
+            },
+        );
+        let entrance_started_at = if !entrance_state.read(cx).active {
+            None
+        } else {
+            let max_slots = count.saturating_sub(1).min(MAX_STAGGER_ROWS) as u64;
+            let tail_start_offset = scaled_stagger(max_slots * ROW_STAGGER_MS);
+            entrance_state.update(cx, |s, _| {
+                if SPRING_GROUP_POP.is_finished(s.started_at + tail_start_offset, Duration::ZERO) {
+                    s.active = false;
+                    None
+                } else {
+                    Some(s.started_at)
+                }
+            })
+        };
+        if entrance_started_at.is_some() {
+            window.request_animation_frame();
+        }
 
         // Clear stale hover if the event disappeared (deleted / evicted).
         if let Some(id) = self.hovered_event_id
@@ -188,6 +228,7 @@ impl Render for HistoryView {
                                     on_confirm: Some(Rc::new(move |_w, cx| {
                                         let _ =
                                             AppState::store(cx).lock().clear_connection_history();
+                                        AppState::invalidate_connection_history(cx);
                                         let _ = entity.update(cx, |_, cx| cx.notify());
                                     })),
                                     ..AlertState::default()
@@ -246,12 +287,23 @@ impl Render for HistoryView {
                             "connection-history-list",
                             item_sizes,
                             move |_this, range, _window, _cx| {
+                                let start_idx = range.start;
                                 range
                                     .map(|i| {
+                                        let entrance_p = entrance_started_at.map(|started_at| {
+                                            let slot = i
+                                                .saturating_sub(start_idx)
+                                                .min(MAX_STAGGER_ROWS)
+                                                as u64;
+                                            let row_start =
+                                                started_at + scaled_stagger(slot * ROW_STAGGER_MS);
+                                            SPRING_GROUP_POP.run(row_start, Duration::ZERO)
+                                        });
                                         history_row(
                                             &events[i],
                                             hovered_event_id == Some(events[i].id),
                                             context_menu_event_id == Some(events[i].id),
+                                            entrance_p,
                                             entity.clone(),
                                             context_menu.clone(),
                                         )
@@ -278,6 +330,7 @@ fn history_row(
     event: &ConnectionEvent,
     is_hovered: bool,
     force_highlight: bool,
+    entrance_p: Option<f32>,
     entity: WeakEntity<HistoryView>,
     context_menu: Option<Entity<ContextMenuController>>,
 ) -> impl IntoElement {
@@ -294,8 +347,18 @@ fn history_row(
     let entity_for_hover = entity.clone();
 
     // Outer wrapper owns the fixed row height + inter-row gap so the inner
-    // card can simply fill it.
-    div().h(px(ROW_HEIGHT)).w_full().pb_1().child(
+    // card can simply fill it. Applies the staggered spring pop-in when
+    // entering the History page.
+    div()
+        .h(px(ROW_HEIGHT))
+        .w_full()
+        .pb_1()
+        .when_some(entrance_p, |el, p| {
+            el.relative()
+                .top(px((1.0 - p) * 12.0))
+                .opacity(p.clamp(0.0, 1.0))
+        })
+        .child(
         div()
             .id(row_id.clone())
             .size_full()
@@ -331,6 +394,7 @@ fn history_row(
                                             let _ = AppState::store(cx)
                                                 .lock()
                                                 .remove_connection_event(event_id);
+                                            AppState::invalidate_connection_history(cx);
                                             let _ = entity.update(cx, |_, cx| cx.notify());
                                         }
                                     },

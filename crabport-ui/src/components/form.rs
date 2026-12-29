@@ -250,6 +250,7 @@ pub(crate) fn group_dropdown(
                 app.update(cx, |app, cx| {
                     // Create the group, then immediately select it.
                     if let Ok(gid) = AppState::store(cx).lock().add_group(&name, kind, None) {
+                        AppState::invalidate_groups(cx);
                         if let Some((group_id, dropdown_open)) = fields(app) {
                             *group_id = Some(gid);
                             *dropdown_open = false;

@@ -208,6 +208,8 @@ impl GroupedListView for SessionsView {
     const MENU_NS: &'static str = "hosts";
     const GROUP_KIND: GroupKind = GroupKind::Host;
     const ROW_HEIGHT: f32 = 62.0;
+    const CARD_MIN_WIDTH: f32 = 240.0;
+    const CARD_MAX_WIDTH: f32 = 360.0;
     const SKIP_EMPTY_GROUPS: bool = false;
     const WRAP_SECTIONS: bool = false;
     const TITLE_KEY: &'static str = "sidebar.sessions";
@@ -227,6 +229,11 @@ impl GroupedListView for SessionsView {
     }
     fn item_favorite(item: &ConnectionHost) -> bool {
         item.favorite
+    }
+    fn cmp_ungrouped(a: &ConnectionHost, b: &ConnectionHost) -> std::cmp::Ordering {
+        b.last_login
+            .cmp(&a.last_login)
+            .then_with(|| a.id.cmp(&b.id))
     }
 
     fn context_menu_handle(&self) -> Option<Entity<ContextMenuController>> {
@@ -252,6 +259,10 @@ impl GroupedListView for SessionsView {
                         callback(window, cx);
                     }
                 },
+            )
+            .pop_origin_to(
+                "ssh-import-dialog",
+                gpui_animation::preset::pop::PopTarget::Center,
             )
             .into_any_element(),
         ]
@@ -519,7 +530,6 @@ fn host_row(
 
     interactive_card(
         row_id,
-        px(280.0),
         is_highlighted,
         kind_color,
         entity.clone(),

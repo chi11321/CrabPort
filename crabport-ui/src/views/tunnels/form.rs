@@ -385,11 +385,8 @@ impl TunnelFormView {
         hosts: Vec<ConnectionHost>,
         cx: &mut App,
     ) -> Self {
-        // Load tunnel groups from the store for the group dropdown.
-        let groups = AppState::store(cx)
-            .lock()
-            .groups(GroupKind::Tunnel)
-            .unwrap_or_default();
+        // Read cached tunnel groups (invalidated on group CRUD).
+        let groups = AppState::groups(GroupKind::Tunnel, cx).as_ref().clone();
         Self {
             open: state.open,
             editing: state.editing_id.is_some(),

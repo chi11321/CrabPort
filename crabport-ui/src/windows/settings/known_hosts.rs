@@ -19,9 +19,9 @@ use crate::components::button::Button;
 use crate::components::dialog::{AlertSeverity, AlertState};
 use crate::components::input::StyledInput;
 use crate::components::settings_section::Section;
-use crate::motion::RADIUS_MD;
+use crate::motion::{RADIUS_LG, RADIUS_SM};
 
-use super::{SettingsWindow, open_path};
+use super::{SettingsTab, SettingsWindow, open_path, settings_page_title};
 
 /// Fixed row height for the single-line entry rows.
 const ROW_HEIGHT: f32 = 40.0;
@@ -214,39 +214,18 @@ impl SettingsWindow {
             .size_full()
             .flex()
             .flex_col()
-            .p_6()
+            .px_6()
+            .py_5()
             .gap_4()
+            .child(settings_page_title(SettingsTab::KnownHosts.label()))
             .child(
                 Section::new()
                     .header(t!("window.settings.known_hosts.section"))
                     .desc(t!("window.settings.known_hosts.desc"))
-                    // A bare, full-width row so the path truncates instead of
-                    // forcing the pane wider on a narrow window (the same
-                    // reason the General pane's data-dir row is bare).
-                    .bare(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(rgb(text_muted()))
-                                    .child(t!("window.settings.known_hosts.file").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(text_muted()))
-                                    .child(path.clone()),
-                            )
-                            .child(reveal_btn),
+                    .field_with_path(
+                        t!("window.settings.known_hosts.file").to_string(),
+                        path.clone(),
+                        reveal_btn.icon("icons/folder.svg"),
                     ),
             )
             .child(
@@ -272,6 +251,12 @@ impl SettingsWindow {
                         el.child(
                             div()
                                 .flex_shrink_0()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(RADIUS_SM)
+                                .bg(rgb(surface_hover()))
+                                .border_1()
+                                .border_color(rgb(border()))
                                 .text_xs()
                                 .text_color(rgb(text_muted()))
                                 .child(
@@ -291,10 +276,10 @@ impl SettingsWindow {
                 crate::components::scroll::ScrollView::new("known-hosts-list")
                     .flex_1()
                     .min_h_0()
-                    .rounded(RADIUS_MD)
+                    .rounded(RADIUS_LG)
                     .border_1()
                     .border_color(rgb(border()))
-                    .bg(rgb(bg_base()))
+                    .bg(rgb(surface_hover()))
                     .content_style(move |d| {
                         d.when(is_empty, |el| {
                             el.flex()
@@ -315,12 +300,12 @@ impl SettingsWindow {
                                     .opacity(0.5),
                             )
                             .child(div().text_sm().text_color(rgb(text_muted())).child(
-                                    if total == 0 {
-                                        t!("window.settings.known_hosts.empty").to_string()
-                                    } else {
-                                        t!("window.settings.known_hosts.no_matches").to_string()
-                                    },
-                                ))
+                                if total == 0 {
+                                    t!("window.settings.known_hosts.empty").to_string()
+                                } else {
+                                    t!("window.settings.known_hosts.no_matches").to_string()
+                                },
+                            ))
                         },
                         |el| el.flex().flex_col().children(list_rows),
                     ),
@@ -351,22 +336,19 @@ fn known_host_row(
 ) -> impl IntoElement {
     div()
         .id(ElementId::Name(format!("known-hosts-row-{index}").into()))
-        .h(px(ROW_HEIGHT))
+        .min_h(px(ROW_HEIGHT + 4.0))
         .w_full()
         .flex()
         .flex_row()
         .items_center()
         .gap_3()
-        .px_3()
-        .when(index > 0, |el| {
-            // Extra vertical breathing room between entries; the hairline
-            // still marks where one record ends and the next begins.
-            el.mt_2().border_t_1().border_color(rgb(border()))
-        })
+        .px_3p5()
+        .py_2()
+        .when(index > 0, |el| el.border_t_1().border_color(rgb(border())))
         .child(
             svg()
                 .path("icons/key.svg")
-                .size_4()
+                .size_3p5()
                 .flex_shrink_0()
                 .text_color(rgb(text_muted())),
         )
@@ -375,12 +357,35 @@ fn known_host_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .font_family(crate::components::list_row::mono_font())
+                .text_xs()
                 .text_color(rgb(text_primary()))
                 .child(format!("{}:{}", entry.host, entry.port)),
         )
-        .child(copy_btn)
-        .child(forget_btn)
+        .child(
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py_0p5()
+                .rounded(RADIUS_SM)
+                .bg(rgb(bg_base()))
+                .border_1()
+                .border_color(rgb(border()))
+                .font_family(crate::components::list_row::mono_font())
+                .text_xs()
+                .text_color(rgb(text_muted()))
+                .child(entry.algo.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(copy_btn)
+                .child(forget_btn),
+        )
 }
 
 #[cfg(test)]

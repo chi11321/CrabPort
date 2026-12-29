@@ -105,6 +105,7 @@ impl CrabportApp {
         };
         match result {
             Ok(()) => {
+                AppState::invalidate_groups(cx);
                 self.app_ctx.notifications.update(cx, |c, cx| {
                     c.show(
                         Notification::new(t!("groups.save").to_string())
@@ -167,6 +168,7 @@ impl CrabportApp {
     /// non-favorite groups within the same kind.
     pub fn toggle_group_favorite(&mut self, group_id: i64, cx: &mut Context<Self>) {
         let _ = AppState::store(cx).lock().toggle_group_favorite(group_id);
+        AppState::invalidate_groups(cx);
         cx.notify();
     }
 
@@ -185,6 +187,7 @@ impl CrabportApp {
             tracing::error!("rename_group failed: {e}");
             return;
         }
+        AppState::invalidate_groups(cx);
         cx.notify();
     }
 
@@ -202,14 +205,15 @@ impl CrabportApp {
             tracing::error!("remove_group failed: {e}");
             return;
         }
+        AppState::invalidate_groups(cx);
         match kind {
             GroupKind::Host => {
                 self.reload_hosts(cx);
             }
             GroupKind::Snippet => {
-                // Snippets are re-read from the store on every render via
-                // `set_state`, so no in-memory cache to refresh — a notify
-                // is enough.
+                // `ON DELETE SET NULL` cleared `group_id` on affected snippets;
+                // invalidate the shared snippets cache so SnippetsView reloads.
+                AppState::invalidate_snippets(cx);
             }
             GroupKind::Tunnel => {
                 // Mirror the SQL `SET NULL` into the registry so the running

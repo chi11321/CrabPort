@@ -33,7 +33,7 @@ use crate::components::list_row::mono_font;
 use crate::motion::{EASE_OUT, RADIUS_MD, duration_fast};
 
 /// A single saved snippet, mirroring the Store row.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snippet {
     pub id: i64,
     pub name: String,
@@ -81,25 +81,22 @@ impl SnippetsPanel {
             cx,
         );
 
-        // Re-read snippets from the Store. Cheap (small table) and keeps
-        // the panel in sync with saves from anywhere in the app.
-        let store = crate::app_state::AppState::store(cx);
-        let new_snippets = if let Ok(rows) = store.lock().snippets() {
-            Arc::new(
-                rows.into_iter()
-                    .map(|s| Snippet {
-                        id: s.id,
-                        name: s.name,
-                        command: s.command,
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            Arc::new(Vec::new())
-        };
+        // Read snippets from the shared `AppState` cache (zero SQLite query
+        // per render) and only notify when the snippet list actually changed.
+        let cached = crate::app_state::AppState::snippets(cx);
+        let new_snippets: Vec<Snippet> = cached
+            .iter()
+            .map(|s| Snippet {
+                id: s.id,
+                name: s.name.clone(),
+                command: s.command.clone(),
+            })
+            .collect();
 
-        let changed = !Arc::ptr_eq(&self.snippets, &new_snippets);
-        self.snippets = new_snippets;
+        let changed = *self.snippets != new_snippets;
+        if changed {
+            self.snippets = Arc::new(new_snippets);
+        }
         self.on_run = on_run;
         self.on_paste = on_paste;
         self.tooltip = Some(tooltip);

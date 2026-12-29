@@ -28,12 +28,7 @@ static FONTS: OnceLock<Mutex<Fonts>> = OnceLock::new();
 
 fn fonts_lock() -> &'static Mutex<Fonts> {
     FONTS.get_or_init(|| {
-        Mutex::new(build_fonts(
-            config::snapshot()
-                .appearance
-                .terminal
-                .effective_font_family(),
-        ))
+        config::with(|cfg| Mutex::new(build_fonts(cfg.appearance.terminal.effective_font_family())))
     })
 }
 
@@ -62,51 +57,34 @@ fn build_fonts(family: &str) -> Fonts {
 /// picked up immediately on the next render. An empty configured value
 /// means "use the platform-native default" (`Menlo` / `Consolas` / …).
 pub(crate) fn font_family() -> String {
-    config::snapshot()
-        .appearance
-        .terminal
-        .effective_font_family()
-        .to_string()
+    config::with(|cfg| {
+        cfg.appearance
+            .terminal
+            .effective_font_family()
+            .to_string()
+    })
 }
 
-/// Return the cached `Fonts` for the current config, rebuilding the cache
-/// when the configured family changes.
-fn current_fonts() -> Fonts {
-    let family = font_family();
-    let lock = fonts_lock();
-    {
-        let guard = lock.lock();
-        if guard.family == family {
-            // Cheap clone: `Font` is a small struct of `SharedString` + enums.
-            return Fonts {
-                family: guard.family.clone(),
-                regular: guard.regular.clone(),
-                bold: guard.bold.clone(),
-                italic: guard.italic.clone(),
-                bold_italic: guard.bold_italic.clone(),
-            };
-        }
-    }
-    // Family changed — rebuild under the write lock.
-    let mut guard = lock.lock();
-    *guard = build_fonts(&family);
-    Fonts {
-        family: guard.family.clone(),
-        regular: guard.regular.clone(),
-        bold: guard.bold.clone(),
-        italic: guard.italic.clone(),
-        bold_italic: guard.bold_italic.clone(),
-    }
-}
-
+/// Return the cached `Font` variant for the current config, rebuilding the
+/// cache only when the configured family changes. Reads config via a zero-copy
+/// `config::with` borrow instead of cloning the full `AppConfig` on every text
+/// run.
 pub(crate) fn pick_font(bold: bool, italic: bool) -> Font {
-    let f = current_fonts();
-    match (bold, italic) {
-        (false, false) => f.regular,
-        (true, false) => f.bold,
-        (false, true) => f.italic,
-        (true, true) => f.bold_italic,
-    }
+    let lock = fonts_lock();
+    let pick = |guard: &Fonts| match (bold, italic) {
+        (false, false) => guard.regular.clone(),
+        (true, false) => guard.bold.clone(),
+        (false, true) => guard.italic.clone(),
+        (true, true) => guard.bold_italic.clone(),
+    };
+    config::with(|cfg| {
+        let family = cfg.appearance.terminal.effective_font_family();
+        let mut guard = lock.lock();
+        if guard.family != family {
+            *guard = build_fonts(family);
+        }
+        pick(&guard)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -138,8 +116,12 @@ impl TerminalMetrics {
     /// When measurement fails (e.g. the configured family isn't installed),
     /// we fall back to a platform-specific default ratio.
     pub fn from_config(cx: &gpui::App) -> Self {
-        let family = font_family();
-        let size = config::snapshot().appearance.terminal.effective_font_size();
+        let (family, size) = config::with(|cfg| {
+            (
+                cfg.appearance.terminal.effective_font_family().to_string(),
+                cfg.appearance.terminal.effective_font_size(),
+            )
+        });
         let font_size = px(size);
         let line_height = px((size * 1.3).round());
 

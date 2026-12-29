@@ -117,9 +117,11 @@ impl Button {
     pub fn action(id: impl Into<ElementId>, content: impl IntoElement + 'static) -> Self {
         Self::new(id)
             .child(content)
-            .min_w(px(140.0))
-            .px_3()
+            .min_w(px(88.0))
+            .px_3p5()
             .w_auto()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
             .centered(true)
     }
 
@@ -351,6 +353,7 @@ impl RenderOnce for Button {
             .h_8()
             .overflow_hidden()
             .bg(to_color(bg))
+            .when(!self.disabled.unwrap_or(false), |el| el.cursor_pointer())
             .when(self.occlude_mouse, |el| el.occlude())
             .when_some(self.window_control, |el, area| el.window_control_area(area))
             .when_some(self.pop_origin_target, |el, (id, target)| match target {

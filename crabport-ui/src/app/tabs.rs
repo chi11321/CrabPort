@@ -325,6 +325,7 @@ impl CrabportApp {
                 };
                 event.error = error;
                 let _ = store.lock().add_connection_event(&event);
+                crate::app_state::AppState::invalidate_connection_history(cx);
                 // Repaint so an open History page picks up the new row.
                 history_view.update(cx, |_, cx| cx.notify());
                 let _ = app_handle.update(cx, |_, cx| cx.notify());

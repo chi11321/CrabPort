@@ -107,15 +107,9 @@ pub fn render_terminal_toolbar(
     on_progress_click: Option<std::rc::Rc<dyn Fn(Point<Pixels>, &mut App)>>,
     on_toggle: impl Fn(&str, &mut App) + 'static,
 ) -> impl IntoElement {
-    // Read the current per-slot visibility from config so the ctxmenu
-    // checkmarks match what's actually shown. We snapshot it here (cheap
-    // clone of a small struct) so the closures below don't have to re-read
-    // config on every frame.
-    let vis = crabport_core::config::snapshot()
-        .appearance
-        .terminal
-        .toolbar
-        .clone();
+    // Read the current per-slot visibility from config via zero-copy borrow
+    // (avoids deep-cloning the entire `AppConfig` on every frame).
+    let vis = crabport_core::config::with(|cfg| cfg.appearance.terminal.toolbar.clone());
 
     let mut props = ToolbarProps::new(on_toggle);
     if let Some(cm) = context_menu {

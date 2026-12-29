@@ -120,17 +120,25 @@ impl RenderOnce for Switch {
         // previous implementation) made gpui-animation cache the initial
         // color and ignore subsequent `checked` changes.
         // ------------------------------------------------------------------
+        let is_on = checked && !disabled;
         let knob = div()
             .id(knob_id.clone())
             .absolute()
             .top(KNOB_MARGIN)
+            .left(if is_on { on_left } else { off_left })
             .h(KNOB_SIZE)
             .w(KNOB_SIZE)
             .rounded_full()
-            .bg(rgb(if disabled { knob_disabled } else { knob_off }))
+            .bg(rgb(if disabled {
+                knob_disabled
+            } else if is_on {
+                knob_on
+            } else {
+                knob_off
+            }))
             .with_transition(knob_id)
             .transition_when_else(
-                checked && !disabled,
+                is_on,
                 duration_moderate(),
                 SPRING_TACTILE,
                 move |s| s.left(on_left).bg(rgb(knob_on)),
@@ -149,12 +157,14 @@ impl RenderOnce for Switch {
             .rounded_full()
             .bg(rgb(if disabled {
                 track_bg_disabled
+            } else if is_on {
+                track_bg_on
             } else {
                 track_bg_off
             }))
             .with_transition(track_id)
             .transition_when_else(
-                checked && !disabled,
+                is_on,
                 duration_moderate(),
                 EASE_STANDARD,
                 move |s| s.bg(rgb(track_bg_on)),
@@ -170,6 +180,7 @@ impl RenderOnce for Switch {
             .flex()
             .items_center()
             .h(TRACK_H)
+            .when(!disabled, |el| el.cursor_pointer())
             .when_else(
                 disabled,
                 |el| el.opacity(0.6),

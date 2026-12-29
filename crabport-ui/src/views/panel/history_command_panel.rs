@@ -42,7 +42,7 @@ use crate::motion::RADIUS_SM;
 /// optional display string (e.g. "2 min ago") rendered muted under the
 /// command — kept as a pre-formatted string so this view doesn't need to
 /// know about time formatting.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryCommand {
     pub command: String,
     pub timestamp: Option<String>,
@@ -84,8 +84,9 @@ impl HistoryCommandPanel {
         cx: &mut Context<Self>,
     ) {
         // Lazily init the search InputState on the first call (needs a
-        // Window). Subsequent calls just refresh the history + callback.
-        let history_changed = !Arc::ptr_eq(&self.history, &history);
+        // Window). Subsequent calls only notify when history entries actually
+        // changed (avoiding per-frame notify loops from fresh `Arc::new`).
+        let history_changed = *self.history != *history;
         self.list.ensure_search_input(
             "panel.search",
             |this, query, cx| {
@@ -96,7 +97,9 @@ impl HistoryCommandPanel {
             cx,
         );
 
-        self.history = history;
+        if history_changed {
+            self.history = history;
+        }
         self.on_paste = on_paste;
         self.on_refresh = on_refresh;
         self.notifications = Some(notifications);
@@ -188,6 +191,9 @@ impl Render for HistoryCommandPanel {
                                 let store = crate::app_state::AppState::store(cx);
                                 let result =
                                     store.lock().add_snippet("", &cmd_for_save, false, None);
+                                if result.is_ok() {
+                                    crate::app_state::AppState::invalidate_snippets(cx);
+                                }
                                 if let Some(ref nc) = notifications {
                                     let notif = match result {
                                         Ok(_) => {

@@ -150,6 +150,7 @@ impl SnippetsView {
     fn delete_snippet(&mut self, id: i64, cx: &mut Context<Self>) {
         let store = crate::app_state::AppState::store(cx);
         let _ = store.lock().remove_snippet(id);
+        crate::app_state::AppState::invalidate_snippets(cx);
         cx.notify();
     }
 }
@@ -171,6 +172,8 @@ impl GroupedListView for SnippetsView {
     const MENU_NS: &'static str = "snippets";
     const GROUP_KIND: GroupKind = GroupKind::Snippet;
     const ROW_HEIGHT: f32 = 62.0;
+    const CARD_MIN_WIDTH: f32 = 240.0;
+    const CARD_MAX_WIDTH: f32 = 360.0;
     const SKIP_EMPTY_GROUPS: bool = false;
     const WRAP_SECTIONS: bool = false;
     const TITLE_KEY: &'static str = "sidebar.snippets";
@@ -190,6 +193,9 @@ impl GroupedListView for SnippetsView {
     }
     fn item_favorite(item: &SnippetRow) -> bool {
         item.favorite
+    }
+    fn cmp_ungrouped(a: &SnippetRow, b: &SnippetRow) -> std::cmp::Ordering {
+        b.id.cmp(&a.id)
     }
 
     fn context_menu_handle(&self) -> Option<Entity<ContextMenuController>> {
@@ -251,6 +257,7 @@ impl Render for SnippetsView {
 // Snippet row
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn snippet_row(
     snippet: &SnippetRow,
     is_favorite_copy: bool,
@@ -396,7 +403,6 @@ fn snippet_row(
 
     interactive_card(
         row_id,
-        px(280.0),
         is_highlighted,
         badge_color,
         entity.clone(),

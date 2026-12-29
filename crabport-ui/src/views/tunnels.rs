@@ -181,6 +181,8 @@ impl GroupedListView for TunnelsView {
     const MENU_NS: &'static str = "tunnels";
     const GROUP_KIND: GroupKind = GroupKind::Tunnel;
     const ROW_HEIGHT: f32 = 86.0;
+    const CARD_MIN_WIDTH: f32 = 280.0;
+    const CARD_MAX_WIDTH: f32 = 420.0;
     const SKIP_EMPTY_GROUPS: bool = true;
     const WRAP_SECTIONS: bool = true;
     const TITLE_KEY: &'static str = "sidebar.tunnels";
@@ -200,6 +202,9 @@ impl GroupedListView for TunnelsView {
     }
     fn item_favorite(item: &TunnelView) -> bool {
         item.favorite
+    }
+    fn cmp_ungrouped(a: &TunnelView, b: &TunnelView) -> std::cmp::Ordering {
+        a.id.cmp(&b.id)
     }
 
     fn context_menu_handle(&self) -> Option<Entity<ContextMenuController>> {
@@ -578,7 +583,6 @@ fn tunnel_row(
 
     interactive_card(
         row_id,
-        px(320.0),
         is_highlighted,
         card_glow_accent,
         entity.clone(),

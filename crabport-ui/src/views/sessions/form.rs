@@ -1055,10 +1055,7 @@ fn render_group_selector(
     use crate::app_state::AppState;
     use crabport_core::credential::{GroupEntry, GroupKind};
 
-    let groups: Vec<GroupEntry> = AppState::store(cx)
-        .lock()
-        .groups(GroupKind::Host)
-        .unwrap_or_default();
+    let groups: Vec<GroupEntry> = AppState::groups(GroupKind::Host, cx).as_ref().clone();
 
     label_column(t!("connection_form.group").to_string()).child(group_dropdown(
         "conn-form-group-dropdown",

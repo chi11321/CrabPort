@@ -136,23 +136,24 @@ pub fn render_tab_sidebar(
         .bg(sidebar_bg_color())
         .flex()
         .flex_col()
-        .pt(px(if cfg!(target_os = "macos") { 44.0 } else { 8.0 }))
+        .pt(px(if cfg!(target_os = "macos") { 44.0 } else { 10.0 }))
         .px_2()
-        .gap_2()
+        .gap_1()
         .children(entries.into_iter().enumerate().map(|(i, entry)| {
             let is_selected = i == selected_idx;
             let on_select = on_select.clone();
             let mut btn = Button::new(entry.id)
                 .tab()
                 .bg(tab_btn_bg_color())
+                .bg_selected(surface_active())
                 .selected(is_selected)
                 .child(entry.label)
                 .on_click(move |_e, w, cx| {
                     on_select(i, w, cx);
                 })
-                .h_9()
+                .h_8()
                 .border_0()
-                .px_2()
+                .px_2p5()
                 .text_sm()
                 .justify_start()
                 // Block the top drag strip (see `render_sidebar_window`)

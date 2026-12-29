@@ -496,25 +496,30 @@ impl Render for CrabportApp {
         let handle = cx.entity().clone();
         let show_sidebar = self.is_home_active();
 
-        // Host data for command palette (sorted by favorite desc, last_login desc, limited to 5)
-        let mut sorted_hosts: Vec<ConnectionHost> = self.hosts.clone();
-        sorted_hosts.sort_by(|a, b| {
-            b.favorite
-                .cmp(&a.favorite)
-                .then_with(|| b.last_login.cmp(&a.last_login))
-        });
-        self.app_ctx.command_palette.update(cx, |cmd, _cx| {
-            cmd.set_hosts(sorted_hosts);
-        });
+        // Only clone & sort hosts for the command palette when it is actually
+        // open — avoids per-frame Vec clones + sorts on idle renders.
+        if self.app_ctx.command_palette.read(cx).is_open() {
+            let mut sorted_hosts: Vec<ConnectionHost> = self.hosts.clone();
+            sorted_hosts.sort_by(|a, b| {
+                b.favorite
+                    .cmp(&a.favorite)
+                    .then_with(|| b.last_login.cmp(&a.last_login))
+            });
+            self.app_ctx.command_palette.update(cx, |cmd, _cx| {
+                cmd.set_hosts(sorted_hosts);
+            });
+        }
 
         // ---- Content view ----
-        // Pre-read tunnel state here (in the render method, where `self` is
-        // already borrowed) rather than via `handle.read_with` inside
-        // `render_content` — that would be a nested read of `CrabportApp`
-        // and panic ("cannot read while it is already being updated").
-        // Resolve the active tab's per-tab panel selection here too, so the
-        // panel reflects each terminal connection's own choice.
-        let tunnel_list = self.app_ctx.tunnels.list();
+        // Pre-read tunnel state only on views that actually consume it (the
+        // full-page Tunnels view or a terminal tab's right-hand panel) so
+        // Sessions / Snippets / History renders don't clone every TunnelView.
+        let needs_tunnels = !show_sidebar || self.sidebar_item == SidebarItem::Tunnels;
+        let tunnel_list = if needs_tunnels {
+            self.app_ctx.tunnels.list()
+        } else {
+            Vec::new()
+        };
         let tunnel_form_state = self.tunnel_form.clone();
         let snippet_form_state = self.snippet_form.clone();
         let group_form_state = self.group_form.clone();

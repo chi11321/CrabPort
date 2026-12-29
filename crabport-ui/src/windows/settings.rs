@@ -79,6 +79,18 @@ impl SettingsTab {
         }
     }
 
+    fn icon(self) -> &'static str {
+        match self {
+            SettingsTab::General => "icons/sliders-horizontal.svg",
+            SettingsTab::Appearance => "icons/palette.svg",
+            SettingsTab::Panels => "icons/panel-right.svg",
+            SettingsTab::Connection => "icons/plug.svg",
+            SettingsTab::KnownHosts => "icons/shield-check.svg",
+            SettingsTab::Keybinds => "icons/keyboard.svg",
+            SettingsTab::Ai => "icons/sparkles.svg",
+        }
+    }
+
     fn sidebar_entries() -> Vec<SidebarTabEntry> {
         Self::ALL
             .iter()
@@ -86,7 +98,7 @@ impl SettingsTab {
             .map(|(i, tab)| SidebarTabEntry {
                 id: ElementId::Name(format!("settings-tab-{i}").into()),
                 label: tab.label(),
-                icon: None,
+                icon: Some(tab.icon()),
             })
             .collect()
     }
@@ -571,72 +583,64 @@ impl SettingsWindow {
             })
         };
 
-        div().size_full().flex().flex_col().p_6().gap_6().child(
+        div().size_full().flex().flex_col().child(
             crate::components::scroll::ScrollView::new("settings-general-scroll")
                 .flex_1()
                 .min_h_0()
-                .content_style(|d| d.flex().flex_col().gap_6())
+                .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
+                .child(settings_page_title(SettingsTab::General.label()))
                 // --- Startup page section ---
                 .child(
                     Section::new()
                         .header(t!("window.settings.general.section_startup"))
-                        .desc(t!("window.settings.general.startup_page_desc"))
-                        .field(
+                        .field_with_desc(
                             t!("window.settings.general.startup_page_label").to_string(),
-                            div().w(px(280.0)).child(startup_dropdown),
+                            t!("window.settings.general.startup_page_desc").to_string(),
+                            div().w(px(220.0)).child(startup_dropdown),
                         ),
                 )
-                // --- Data directory section ---
+                // --- Storage & Maintenance section ---
                 .child(
                     Section::new()
                         .header(t!("window.settings.general.section_data"))
                         .desc(t!("window.settings.general.open_data_dir_desc"))
-                        .bare(
-                            // A long path shrinks (rather than pushing the row
-                            // wider) and ellipsizes.
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(text_muted()))
-                                .child(store_path),
-                        )
-                        .bare(
+                        .field_with_path(
+                            t!("window.settings.general.open_data_dir").to_string(),
+                            store_path,
                             Button::action(
                                 "settings-open-data-dir",
                                 t!("window.settings.general.open_data_dir").to_string(),
                             )
+                            .icon("icons/folder.svg")
                             .on_click(move |_e, _w, cx| {
                                 let _ = crabport_core::store::default_data_dir().map(|p| {
                                     let _ = open_path(&p, cx);
                                 });
                             }),
+                        )
+                        .field_with_desc(
+                            t!("window.settings.general.reset_config").to_string(),
+                            t!("window.settings.general.reset_config_desc").to_string(),
+                            {
+                                let h = handle.clone();
+                                Button::action(
+                                    "settings-reset-config",
+                                    t!("window.settings.general.reset_config").to_string(),
+                                )
+                                .on_click(move |_e, _w, cx| {
+                                    let _ = config::update(|cfg| {
+                                        cfg.appearance = Default::default();
+                                    });
+                                    // Resetting appearance also resets the theme,
+                                    // so repaint every window with the default
+                                    // palette.
+                                    crate::refresh_theme_with(cx);
+                                    h.update(cx, |_, cx| {
+                                        cx.notify();
+                                    });
+                                })
+                            },
                         ),
-                )
-                // --- Reset config section ---
-                .child(
-                    Section::new()
-                        .header(t!("window.settings.general.reset_config"))
-                        .desc(t!("window.settings.general.reset_config_desc"))
-                        .bare({
-                            let h = handle.clone();
-                            Button::action(
-                                "settings-reset-config",
-                                t!("window.settings.general.reset_config").to_string(),
-                            )
-                            .on_click(move |_e, _w, cx| {
-                                let _ = config::update(|cfg| {
-                                    cfg.appearance = Default::default();
-                                });
-                                // Resetting appearance also resets the theme,
-                                // so repaint every window with the default
-                                // palette.
-                                crate::refresh_theme_with(cx);
-                                h.update(cx, |_, cx| {
-                                    cx.notify();
-                                });
-                            })
-                        }),
                 ),
         )
     }
@@ -652,31 +656,29 @@ impl SettingsWindow {
         let ai = config::snapshot().ai;
         let handle = cx.entity().clone();
 
-        div().size_full().flex().flex_col().p_6().gap_6().child(
+        div().size_full().flex().flex_col().child(
             crate::components::scroll::ScrollView::new("settings-ai-scroll")
                 .flex_1()
                 .min_h_0()
-                .content_style(|d| d.flex().flex_col().gap_6())
+                .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
+                .child(settings_page_title(SettingsTab::Ai.label()))
                 // --- Enabled section (phrased as a *disable* toggle: AI is
                 // on by default) ---
                 .child(
                     Section::new()
                         .header(t!("window.settings.ai.section_ai"))
-                        .desc(t!("window.settings.ai.disable_desc"))
-                        .field(
+                        .field_with_desc(
                             t!("window.settings.ai.disable").to_string(),
-                            div().w(px(180.0)).flex().justify_end().child(
-                                crate::components::switch::Switch::new("settings-ai-enabled")
-                                    .checked(!ai.enabled)
-                                    .on_change({
-                                        let h = handle.clone();
-                                        move |checked, _w, cx| {
-                                            let _ =
-                                                config::update(|cfg| cfg.ai.enabled = !*checked);
-                                            h.update(cx, |_, cx| cx.notify());
-                                        }
-                                    }),
-                            ),
+                            t!("window.settings.ai.disable_desc").to_string(),
+                            crate::components::switch::Switch::new("settings-ai-enabled")
+                                .checked(!ai.enabled)
+                                .on_change({
+                                    let h = handle.clone();
+                                    move |checked, _w, cx| {
+                                        let _ = config::update(|cfg| cfg.ai.enabled = !*checked);
+                                        h.update(cx, |_, cx| cx.notify());
+                                    }
+                                }),
                         ),
                 )
                 // --- One row per second-level page ---
@@ -744,7 +746,9 @@ impl SettingsWindow {
                     .items_center()
                     .gap_2()
                     .px_6()
-                    .pt_6()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(rgb(border()))
                     .child(back)
                     .child(breadcrumb),
             )
@@ -783,22 +787,22 @@ impl SettingsWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .p_6()
-            .gap_6()
             .child(
                 crate::components::scroll::ScrollView::new("settings-ai-providers-scroll")
                     .flex_1()
                     .min_h_0()
-                    .content_style(|d| d.flex().flex_col().gap_6())
+                    .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
                     .child(
                         Section::new()
                             .header(t!("window.settings.ai.section_providers"))
                             .desc(t!("window.settings.ai.add_desc"))
-                            .bare(
+                            .header_action(
                                 Button::action(
                                     "settings-ai-add",
                                     t!("window.settings.ai.add_provider").to_string(),
                                 )
+                                .primary()
+                                .icon("icons/plus.svg")
                                 .on_click({
                                     let h = handle.clone();
                                     move |_e, w, cx| {
@@ -854,7 +858,7 @@ impl SettingsWindow {
             Section::new()
                 .header(t!("window.settings.ai.section_agent"))
                 .desc(t!("window.settings.ai.agent_desc"))
-                .bare(
+                .header_action(
                     Button::action(
                         "settings-ai-agent-reset",
                         t!("window.settings.ai.agent_reset").to_string(),
@@ -896,7 +900,7 @@ impl SettingsWindow {
                         ),
                     );
                 }
-                section = section.field(agent_tool_label(tool), div().w(px(240.0)).child(control));
+                section = section.field(agent_tool_label(tool), div().w(px(210.0)).child(control));
             }
             sections.push(section.into_any_element());
         }
@@ -906,13 +910,11 @@ impl SettingsWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .p_6()
-            .gap_6()
             .child(
                 crate::components::scroll::ScrollView::new("settings-ai-agent-scroll")
                     .flex_1()
                     .min_h_0()
-                    .content_style(|d| d.flex().flex_col().gap_6())
+                    .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
                     .children(sections),
             )
     }
@@ -961,14 +963,14 @@ impl SettingsWindow {
                 })
                 .unwrap_or_else(|| owner_id.to_string());
             div()
-                .w(px(280.0))
+                .w(px(260.0))
                 .text_xs()
                 .text_color(rgb(text_muted()))
                 .child(t!("window.settings.ai.entry_shared_key", name = owner.as_str()).to_string())
                 .into_any_element()
         } else {
             div()
-                .w(px(280.0))
+                .w(px(260.0))
                 .child(StyledInput::new(
                     format!("settings-ai-api-key-{}", entry.id),
                     inputs.api_key.clone(),
@@ -1035,20 +1037,31 @@ impl SettingsWindow {
         let h = handle.clone();
         Section::new()
             .header(entry_title)
+            .header_action(
+                Button::action(
+                    ElementId::Name(format!("settings-ai-remove-{}", entry.id).into()),
+                    t!("window.settings.ai.remove_provider").to_string(),
+                )
+                .ghost()
+                .icon("icons/trash.svg")
+                .on_click(move |_e, _w, cx| {
+                    h.update(cx, |view, cx| view.ai_remove_provider(&eid, cx));
+                }),
+            )
             .field(
                 t!("window.settings.ai.entry_type").to_string(),
-                div().w(px(280.0)).child(dd),
+                div().w(px(260.0)).child(dd),
             )
             .field(
                 t!("window.settings.ai.entry_name").to_string(),
-                div().w(px(280.0)).child(StyledInput::new(
+                div().w(px(260.0)).child(StyledInput::new(
                     format!("settings-ai-name-{}", entry.id),
                     inputs.name.clone(),
                 )),
             )
             .field(
                 t!("window.settings.ai.entry_base_url").to_string(),
-                div().w(px(280.0)).child(StyledInput::new(
+                div().w(px(260.0)).child(StyledInput::new(
                     format!("settings-ai-base-url-{}", entry.id),
                     inputs.base_url.clone(),
                 )),
@@ -1056,15 +1069,6 @@ impl SettingsWindow {
             .field(
                 t!("window.settings.ai.entry_api_key").to_string(),
                 key_field,
-            )
-            .bare(
-                Button::action(
-                    ElementId::Name(format!("settings-ai-remove-{}", entry.id).into()),
-                    t!("window.settings.ai.remove_provider").to_string(),
-                )
-                .on_click(move |_e, _w, cx| {
-                    h.update(cx, |view, cx| view.ai_remove_provider(&eid, cx));
-                }),
             )
             .into_any_element()
     }
@@ -1405,61 +1409,62 @@ impl SettingsWindow {
             })
         };
 
-        // Build the pane from declarative sections.
-        div().size_full().flex().flex_col().p_6().gap_6().child(
+        // Build the pane from declarative grouped sections.
+        div().size_full().flex().flex_col().child(
             crate::components::scroll::ScrollView::new("settings-appearance-scroll")
                 .flex_1()
                 .min_h_0()
-                .content_style(|d| d.flex().flex_col().gap_6())
-                // --- Language ---
-                .child(
-                    Section::new()
-                        .header(t!("window.settings.appearance.section_language"))
-                        .bare(div().w(px(240.0)).child(locale_dropdown)),
-                )
-                // --- Theme ---
+                .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
+                .child(settings_page_title(SettingsTab::Appearance.label()))
+                // --- Interface: Language, Theme, Animation Speed ---
                 .child(
                     Section::new()
                         .header(t!("window.settings.appearance.section_theme"))
-                        .desc(t!("window.settings.appearance.theme_desc"))
-                        .bare(div().w(px(240.0)).child(theme_dropdown))
-                        // Opens the Theme Editor window seeded from the theme
-                        // that's currently applied.
-                        .bare(
-                            Button::action(
-                                "settings-edit-theme",
-                                t!("window.settings.appearance.edit_theme").to_string(),
-                            )
-                            .on_click(|_e, _w, cx| {
-                                crate::windows::registry::focus_or_open(
-                                    crate::windows::AuxWindowKind::ThemeEditor,
-                                    cx,
-                                );
-                            }),
+                        .field(
+                            t!("window.settings.appearance.section_language").to_string(),
+                            div().w(px(220.0)).child(locale_dropdown),
+                        )
+                        .field_with_desc(
+                            t!("window.settings.appearance.section_theme").to_string(),
+                            t!("window.settings.appearance.theme_desc").to_string(),
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().w(px(176.0)).child(theme_dropdown))
+                                .child(
+                                    Button::action(
+                                        "settings-edit-theme",
+                                        t!("window.settings.appearance.edit_theme").to_string(),
+                                    )
+                                    .min_w(px(64.0))
+                                    .on_click(|_e, _w, cx| {
+                                        crate::windows::registry::focus_or_open(
+                                            crate::windows::AuxWindowKind::ThemeEditor,
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                        )
+                        .field_with_desc(
+                            t!("window.settings.appearance.animation_speed_label").to_string(),
+                            t!("window.settings.appearance.animation_speed_desc").to_string(),
+                            div().w(px(220.0)).child(animation_speed_dropdown),
                         ),
                 )
-                // --- Terminal font ---
+                // --- Terminal typography ---
                 .child(
                     Section::new()
                         .header(t!("window.settings.appearance.section_terminal"))
                         .desc(t!("window.settings.appearance.terminal_desc"))
                         .field(
                             t!("window.settings.appearance.terminal_font_family").to_string(),
-                            div().w(px(240.0)).child(font_family_dropdown),
+                            div().w(px(220.0)).child(font_family_dropdown),
                         )
                         .field(
                             t!("window.settings.appearance.terminal_font_size").to_string(),
-                            div().w(px(180.0)).child(font_size_stepper),
-                        ),
-                )
-                // --- Animation speed ---
-                .child(
-                    Section::new()
-                        .header(t!("window.settings.appearance.section_animation"))
-                        .desc(t!("window.settings.appearance.animation_speed_desc"))
-                        .field(
-                            t!("window.settings.appearance.animation_speed_label").to_string(),
-                            div().w(px(180.0)).child(animation_speed_dropdown),
+                            div().w(px(124.0)).child(font_size_stepper),
                         ),
                 ),
         )
@@ -1503,40 +1508,38 @@ impl SettingsWindow {
             })
         };
 
-        div().size_full().flex().flex_col().p_6().gap_6().child(
+        div().size_full().flex().flex_col().child(
             crate::components::scroll::ScrollView::new("settings-panels-scroll")
                 .flex_1()
                 .min_h_0()
-                .content_style(|d| d.flex().flex_col().gap_6())
+                .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
+                .child(settings_page_title(SettingsTab::Panels.label()))
                 .child(
                     Section::new()
                         .header(t!("window.settings.panels.section"))
                         .desc(t!("window.settings.panels.desc"))
                         .field(
                             t!("window.settings.panels.expand_panel").to_string(),
-                            div().w(px(180.0)).flex().justify_end().child(
-                                crate::components::switch::Switch::new(
-                                    "settings-panel-expand-on-connect",
-                                )
-                                .checked(term_cfg.expand_panel_on_connect)
-                                .on_change({
-                                    let h = handle.clone();
-                                    move |checked, _w, cx| {
-                                        let _ = config::update(|cfg| {
-                                            cfg.appearance.terminal.expand_panel_on_connect =
-                                                *checked;
-                                        });
-                                        // Repaint every window so open terminal
-                                        // tabs pick up the new default on
-                                        // their next render.
-                                        let _ = h.update(cx, |_, cx| cx.notify());
-                                    }
-                                }),
-                            ),
+                            crate::components::switch::Switch::new(
+                                "settings-panel-expand-on-connect",
+                            )
+                            .checked(term_cfg.expand_panel_on_connect)
+                            .on_change({
+                                let h = handle.clone();
+                                move |checked, _w, cx| {
+                                    let _ = config::update(|cfg| {
+                                        cfg.appearance.terminal.expand_panel_on_connect = *checked;
+                                    });
+                                    // Repaint every window so open terminal
+                                    // tabs pick up the new default on
+                                    // their next render.
+                                    h.update(cx, |_, cx| cx.notify());
+                                }
+                            }),
                         )
                         .field(
                             t!("window.settings.panels.page").to_string(),
-                            div().w(px(180.0)).child(panel_page_dropdown),
+                            div().w(px(220.0)).child(panel_page_dropdown),
                         ),
                 ),
         )
@@ -1561,34 +1564,33 @@ impl SettingsWindow {
                 .max(3600)
                 .step(1);
 
-        div().size_full().flex().flex_col().p_6().gap_6().child(
+        div().size_full().flex().flex_col().child(
             crate::components::scroll::ScrollView::new("settings-connection-scroll")
                 .flex_1()
                 .min_h_0()
-                .content_style(|d| d.flex().flex_col().gap_6())
+                .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
+                .child(settings_page_title(SettingsTab::Connection.label()))
                 .child(
                     Section::new()
                         .header(t!("window.settings.connection.section"))
                         .desc(t!("window.settings.connection.desc"))
                         .field(
                             t!("window.settings.connection.keepalive").to_string(),
-                            div().w(px(180.0)).child(keepalive_stepper),
+                            div().w(px(124.0)).child(keepalive_stepper),
                         )
                         .field(
                             t!("window.settings.connection.auto_reconnect").to_string(),
-                            div().w(px(180.0)).flex().justify_end().child(
-                                crate::components::switch::Switch::new("settings-auto-reconnect")
-                                    .checked(term_cfg.auto_reconnect)
-                                    .on_change({
-                                        let h = handle.clone();
-                                        move |checked, _w, cx| {
-                                            let _ = config::update(|cfg| {
-                                                cfg.appearance.terminal.auto_reconnect = *checked;
-                                            });
-                                            let _ = h.update(cx, |_, cx| cx.notify());
-                                        }
-                                    }),
-                            ),
+                            crate::components::switch::Switch::new("settings-auto-reconnect")
+                                .checked(term_cfg.auto_reconnect)
+                                .on_change({
+                                    let h = handle.clone();
+                                    move |checked, _w, cx| {
+                                        let _ = config::update(|cfg| {
+                                            cfg.appearance.terminal.auto_reconnect = *checked;
+                                        });
+                                        h.update(cx, |_, cx| cx.notify());
+                                    }
+                                }),
                         ),
                 ),
         )
@@ -1724,32 +1726,32 @@ impl SettingsWindow {
             section = section.bare(row);
         }
 
-        let reset_all = Section::new()
-            .header(t!("window.settings.keybinds.reset_all"))
-            .desc(t!("window.settings.keybinds.reset_all_desc"))
-            .bare(
-                Button::action(
-                    "settings-reset-all-keybinds",
-                    t!("window.settings.keybinds.reset_all").to_string(),
-                )
-                .on_click({
-                    let h = handle.clone();
-                    move |_e, _w, cx| {
-                        h.update(cx, |view, cx| {
-                            crate::keybinds::reset_all_bindings(cx);
-                            view.recording_action = None;
-                            view.keybind_error = None;
-                            cx.notify();
-                        });
-                    }
-                }),
-            );
+        let reset_all = Section::new().field_with_desc(
+            t!("window.settings.keybinds.reset_all").to_string(),
+            t!("window.settings.keybinds.reset_all_desc").to_string(),
+            Button::action(
+                "settings-reset-all-keybinds",
+                t!("window.settings.keybinds.reset_all").to_string(),
+            )
+            .on_click({
+                let h = handle.clone();
+                move |_e, _w, cx| {
+                    h.update(cx, |view, cx| {
+                        crate::keybinds::reset_all_bindings(cx);
+                        view.recording_action = None;
+                        view.keybind_error = None;
+                        cx.notify();
+                    });
+                }
+            }),
+        );
 
-        div().size_full().flex().flex_col().p_6().gap_6().child(
+        div().size_full().flex().flex_col().child(
             crate::components::scroll::ScrollView::new("keybinds-scroll")
                 .flex_1()
                 .min_h_0()
-                .content_style(|d| d.flex().flex_col().gap_6())
+                .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
+                .child(settings_page_title(SettingsTab::Keybinds.label()))
                 .child(section)
                 .child(reset_all),
         )
@@ -1927,6 +1929,16 @@ fn collect_monospace_fonts(cx: &mut App) -> Vec<String> {
     }
 
     result
+}
+
+/// Page-level title at the top of each settings tab pane.
+pub(super) fn settings_page_title(title: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .pb_1()
+        .text_lg()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(text_primary()))
+        .child(title.into())
 }
 
 fn open_path(path: &std::path::Path, _cx: &mut App) -> Result<(), ()> {

@@ -165,9 +165,10 @@ impl TunnelsPanel {
             cx.notify();
         }
 
-        let new_tunnels = Arc::new(tunnels);
-        let changed = !Arc::ptr_eq(&self.tunnels, &new_tunnels);
-        self.tunnels = new_tunnels;
+        let changed = *self.tunnels != tunnels;
+        if changed {
+            self.tunnels = Arc::new(tunnels);
+        }
         self.on_start = on_start;
         self.on_stop = on_stop;
         self.context_menu = Some(context_menu);

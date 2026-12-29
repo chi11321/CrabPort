@@ -296,24 +296,40 @@ impl RenderOnce for Dropdown {
                 },
             );
 
+        let trigger_border = if is_open {
+            input_border_focused()
+        } else {
+            input_border()
+        };
         let trigger = div()
-            .id(trigger_id)
+            .id(trigger_id.clone())
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
+            .gap_2()
             .w_full()
-            .when_else(compact, |el| el.h_6(), |el| el.h_9())
-            .px_3()
+            .when_else(compact, |el| el.h_6().px_2(), |el| el.h_8().px_3())
             .rounded(RADIUS_MD)
             .bg(rgb(if disabled {
                 input_bg_disabled()
             } else {
-                bg_base()
+                input_bg()
             }))
             .border_1()
-            .border_color(rgb(border()))
+            .border_color(rgb(trigger_border))
+            .when(!disabled, |el| el.cursor_pointer())
             .when(disabled, |el| el.opacity(0.5))
+            .with_transition(trigger_id)
+            .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+                if disabled || is_open {
+                    el
+                } else if *hovered {
+                    el.border_color(rgb(input_border_hover()))
+                } else {
+                    el.border_color(rgb(input_border()))
+                }
+            })
             .child(
                 div()
                     .flex_1()

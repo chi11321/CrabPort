@@ -209,22 +209,19 @@ pub fn render_content(
                     tunnels_view.clone().into_any_element()
                 }
                 SidebarItem::Snippets => {
-                    // Load snippets from the Store and push into the view.
-                    let store = crate::app_state::AppState::store(cx);
-                    let rows = if let Ok(snippets) = store.lock().snippets() {
-                        snippets
-                            .into_iter()
+                    // Read snippets from the shared `AppState` cache so renders
+                    // never hit SQLite on every frame.
+                    let rows: Vec<crate::views::snippets::SnippetRow> =
+                        crate::app_state::AppState::snippets(cx)
+                            .iter()
                             .map(|s| crate::views::snippets::SnippetRow {
                                 id: s.id,
-                                name: s.name,
-                                command: s.command,
+                                name: s.name.clone(),
+                                command: s.command.clone(),
                                 favorite: s.favorite,
                                 group_id: s.group_id,
                             })
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
+                            .collect();
                     snippets_view.update(cx, |view, cx| {
                         view.set_state(
                             rows,
@@ -622,138 +619,117 @@ pub fn render_content(
     // available on any terminal tab while AI is enabled in settings. A pane
     // must exist too: panels are per terminal session, so the Home page (and
     // any tab without a terminal) has none.
-    let cap_ai = crabport_core::config::snapshot().ai.enabled && ai_panel.is_some();
-    // SFTP panel visibility follows the backend's capability (`cap_sftp`),
-    // used directly below — no separate `has_sftp` alias needed.
-    sftp_panel.update(cx, |panel, cx| {
-        panel.set_state(
-            sftp_entries,
-            sftp_cwd,
-            sftp_navigate,
-            sftp_download,
-            sftp_upload,
-            sftp_delete,
-            sftp_rename,
-            sftp_edit,
-            sftp_mkdir,
-            active_tab_id,
-            context_menu.clone(),
-            alert_controller.clone(),
-            ctx.tooltip.clone(),
-            window,
-            cx,
-        );
-    });
+    let cap_ai =
+        crabport_core::config::with(|cfg| cfg.ai.enabled) && ai_panel.is_some();
+    // Only push state into right-hand panel views whose capability is active
+    // for the current tab; on Home / Sessions / Snippets / Tunnels / History
+    // tabs all `cap_*` flags are false so zero hidden panel updates run.
+    if cap_sftp {
+        sftp_panel.update(cx, |panel, cx| {
+            panel.set_state(
+                sftp_entries,
+                sftp_cwd,
+                sftp_navigate,
+                sftp_download,
+                sftp_upload,
+                sftp_delete,
+                sftp_rename,
+                sftp_edit,
+                sftp_mkdir,
+                active_tab_id,
+                context_menu.clone(),
+                alert_controller.clone(),
+                ctx.tooltip.clone(),
+                window,
+                cx,
+            );
+        });
+    }
 
     // ---- Tunnels panel ----
-    //
-    // Wire the tunnel list + start/stop callbacks. Start routes to
-    // `app.start_tunnel_borrowed(tunnel_id, tab_id, cx)` so the tunnel
-    // reuses the active tab's SSH connection. Stop routes to
-    // `app.stop_tunnel`. Only wire `on_start` for backends that can lend
-    // their connection (`cap_tunnels`) — a local PTY or Telnet backend
-    // exposes no tunnel source, so borrowed tunnels can't start.
-    let tunnels_on_start: Option<Rc<dyn Fn(i64, &mut App)>> = if cap_tunnels {
+    if cap_tunnels {
         let handle_for_start = handle.clone();
         let tab_id = active_tab_id;
-        Some(Rc::new(move |tunnel_id: i64, cx: &mut App| {
-            handle_for_start.update(cx, |app, cx| {
-                app.start_tunnel_borrowed(tunnel_id, tab_id, cx);
-            });
-        }) as Rc<dyn Fn(i64, &mut App)>)
-    } else {
-        None
-    };
-    let tunnels_on_stop: Option<Rc<dyn Fn(i64, &mut App)>> = if sftp_term.is_some() {
+        let tunnels_on_start: Option<Rc<dyn Fn(i64, &mut App)>> =
+            Some(Rc::new(move |tunnel_id: i64, cx: &mut App| {
+                handle_for_start.update(cx, |app, cx| {
+                    app.start_tunnel_borrowed(tunnel_id, tab_id, cx);
+                });
+            }) as Rc<dyn Fn(i64, &mut App)>);
         let handle_for_stop = handle.clone();
-        Some(Rc::new(move |tunnel_id: i64, cx: &mut App| {
-            handle_for_stop.update(cx, |app, cx| {
-                app.stop_tunnel(tunnel_id, cx);
-            });
-        }) as Rc<dyn Fn(i64, &mut App)>)
-    } else {
-        None
-    };
-    tunnels_panel.update(cx, |panel, cx| {
-        panel.set_state(
-            tunnel_list_for_panel,
-            tunnels_on_start,
-            tunnels_on_stop,
-            context_menu.clone(),
-            active_tab_id,
-            window,
-            cx,
-        );
-    });
+        let tunnels_on_stop: Option<Rc<dyn Fn(i64, &mut App)>> =
+            Some(Rc::new(move |tunnel_id: i64, cx: &mut App| {
+                handle_for_stop.update(cx, |app, cx| {
+                    app.stop_tunnel(tunnel_id, cx);
+                });
+            }) as Rc<dyn Fn(i64, &mut App)>);
+        tunnels_panel.update(cx, |panel, cx| {
+            panel.set_state(
+                tunnel_list_for_panel,
+                tunnels_on_start,
+                tunnels_on_stop,
+                context_menu.clone(),
+                active_tab_id,
+                window,
+                cx,
+            );
+        });
+    }
 
     // ---- History-command panel ----
-    //
-    // Read the active terminal's command history + wire a paste callback
-    // that writes a selected command back into the terminal's input line
-    // (via `write_raw`, which bypasses history capture so the pasted
-    // command isn't re-recorded).
-    //
-    // `on_refresh` asks the backend to re-read the TTY history file
-    // (~/.bash_history / ~/.zsh_history) and broadcast a
-    // `HistoryLoaded` event, which the session forwards into
-    // `command_history` and the panel picks up on the next render.
-    let history_commands: std::sync::Arc<
-        Vec<crate::views::panel::history_command_panel::HistoryCommand>,
-    > = match &sftp_term {
-        Some(entity) => std::sync::Arc::new(entity.read_with(cx, |view, _cx| {
-            view.command_history()
-                .into_iter()
-                .map(
-                    |c| crate::views::panel::history_command_panel::HistoryCommand {
-                        command: c,
-                        timestamp: None,
-                    },
-                )
-                .collect::<Vec<_>>()
-        })),
-        None => std::sync::Arc::new(Vec::new()),
-    };
-    let history_on_paste =
-        term_cb!(sftp_term, (cmd: String), view => view.write_raw(cmd.as_bytes()));
-    let history_on_refresh = term_cb!(sftp_term, (), view => view.refresh_history());
-    history_panel.update(cx, |panel, cx| {
-        panel.set_state(
-            history_commands,
-            history_on_paste,
-            history_on_refresh,
-            ctx.notifications.clone(),
-            ctx.tooltip.clone(),
-            window,
-            cx,
-        );
-    });
+    if cap_history {
+        let history_commands: std::sync::Arc<
+            Vec<crate::views::panel::history_command_panel::HistoryCommand>,
+        > = match &sftp_term {
+            Some(entity) => std::sync::Arc::new(entity.read_with(cx, |view, _cx| {
+                view.command_history()
+                    .into_iter()
+                    .map(
+                        |c| crate::views::panel::history_command_panel::HistoryCommand {
+                            command: c,
+                            timestamp: None,
+                        },
+                    )
+                    .collect::<Vec<_>>()
+            })),
+            None => std::sync::Arc::new(Vec::new()),
+        };
+        let history_on_paste =
+            term_cb!(sftp_term, (cmd: String), view => view.write_raw(cmd.as_bytes()));
+        let history_on_refresh = term_cb!(sftp_term, (), view => view.refresh_history());
+        history_panel.update(cx, |panel, cx| {
+            panel.set_state(
+                history_commands,
+                history_on_paste,
+                history_on_refresh,
+                ctx.notifications.clone(),
+                ctx.tooltip.clone(),
+                window,
+                cx,
+            );
+        });
+    }
 
     // ---- Snippets panel ----
-    //
-    // Snippets are global (Store-backed), so we only need to wire the
-    // run + paste callbacks to the active terminal. The panel reloads
-    // its list from the Store inside `set_state`.
-    let snippets_on_run =
-        term_cb!(sftp_term, (cmd: String), view => view.write_raw(format!("{}\r", cmd).as_bytes()));
-    let snippets_on_paste =
-        term_cb!(sftp_term, (cmd: String), view => view.write_raw(cmd.as_bytes()));
-    snippets_panel.update(cx, |panel, cx| {
-        panel.set_state(
-            snippets_on_run,
-            snippets_on_paste,
-            ctx.tooltip.clone(),
-            window,
-            cx,
-        );
-    });
+    if cap_snippets {
+        let snippets_on_run = term_cb!(sftp_term, (cmd: String), view => view.write_raw(format!("{}\r", cmd).as_bytes()));
+        let snippets_on_paste =
+            term_cb!(sftp_term, (cmd: String), view => view.write_raw(cmd.as_bytes()));
+        snippets_panel.update(cx, |panel, cx| {
+            panel.set_state(
+                snippets_on_run,
+                snippets_on_paste,
+                ctx.tooltip.clone(),
+                window,
+                cx,
+            );
+        });
+    }
 
     // ---- AI assistant panel ----
-    //
-    // The panel reads config/store directly; `set_state` only ensures the
-    // lazily-created input exists, clears the box after a send, and
-    // triggers the once-per-endpoint model-list fetch. Each terminal pane
-    // owns its own panel, so this only touches the active pane's.
-    if let Some(ai_panel) = &ai_panel {
+    if cap_ai
+        && let Some(ai_panel) = &ai_panel
+    {
         ai_panel.update(cx, |panel, cx| {
             panel.set_state(window, cx);
         });
