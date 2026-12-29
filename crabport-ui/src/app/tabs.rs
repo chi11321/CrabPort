@@ -1503,9 +1503,55 @@ impl CrabportApp {
         self.focus_pane_next_frame(focus_pane, cx);
     }
 
+    /// Move a non-Home tab (`tab_id`) to `target_non_home_index` among the
+    /// non-Home tabs, keeping Home pinned at the front of `self.tabs`.
+    pub fn reorder_tab(
+        &mut self,
+        tab_id: u64,
+        target_non_home_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        if self.tabs[from_idx].kind == TabKind::Home {
+            return;
+        }
+        let moved = self.tabs.remove(from_idx);
+        let mut non_home_seen = 0usize;
+        let mut insert_at = self.tabs.len();
+        for (idx, t) in self.tabs.iter().enumerate() {
+            if t.kind == TabKind::Home {
+                continue;
+            }
+            if non_home_seen == target_non_home_index {
+                insert_at = idx;
+                break;
+            }
+            non_home_seen += 1;
+        }
+        self.tabs.insert(insert_at, moved);
+        if insert_at != from_idx {
+            cx.notify();
+        }
+    }
+
     /// Detach `pane_id` from a multi-pane tab (`tab_id`) into its own
     /// standalone terminal tab, keeping the live terminal session intact.
     pub fn detach_pane_to_tab(&mut self, tab_id: u64, pane_id: u64, cx: &mut Context<Self>) {
+        self.detach_pane_to_tab_at(tab_id, pane_id, None, cx);
+    }
+
+    /// Like [`Self::detach_pane_to_tab`], optionally placing the newly detached
+    /// tab at `target_non_home_index` among the non-Home tabs (e.g. when a
+    /// pane's drag handle is dropped onto a specific slot in the top tab bar).
+    pub fn detach_pane_to_tab_at(
+        &mut self,
+        tab_id: u64,
+        pane_id: u64,
+        target_non_home_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         let can_detach = self
             .split_trees
             .get(&tab_id)
@@ -1534,6 +1580,9 @@ impl CrabportApp {
             t!("terminal.local_label").to_string()
         };
         let new_tab_id = self.push_tab(title, is_remote);
+        if let Some(idx) = target_non_home_index {
+            self.reorder_tab(new_tab_id, idx, cx);
+        }
         self.split_trees
             .insert(new_tab_id, SplitTree::single(pane_id));
         self.terminal_views.insert(new_tab_id, view.clone());

@@ -211,6 +211,17 @@ pub fn duration_slower() -> Duration {
     scale(DURATION_SLOWER)
 }
 
+/// Baseline 220 ms ("Standard" tier) — floating popover surfaces (SFTP
+/// transfer center, color picker, toolbar disk-usage popover) fading and
+/// sliding into place with [`EASE_FLUID`] so open/close feels deliberate and
+/// smooth rather than abrupt.
+pub const DURATION_POPOVER: Duration = Duration::from_millis(220);
+/// Live version of [`DURATION_POPOVER`] — apply the current speed
+/// multiplier.
+pub fn duration_popover() -> Duration {
+    scale(DURATION_POPOVER)
+}
+
 /// Baseline 280 ms ("Standard" tier) — large spatial chrome drawers (right
 /// side panel, left sidebar, bottom status bar). Paired with [`EASE_FLUID`]
 /// so wide panels launch responsively and glide to a feather-soft landing

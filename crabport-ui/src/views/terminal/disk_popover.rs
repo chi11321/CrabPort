@@ -13,6 +13,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::presence::Presence;
+use gpui_animation::preset::popover::{Popover, PopoverAlign, PopoverConfig, PopoverExt};
 use rust_i18n::t;
 
 use crabport_terminal::terminal::{DiskEntry, DiskStats};
@@ -23,8 +24,7 @@ use crate::components::list_row::mono_font;
 use crate::components::scroll::ScrollbarOverlay;
 use crate::layouts::toolbar::human_bytes;
 use crate::motion::{
-    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_SM, SPRING_TACTILE, duration_base,
-    duration_moderate,
+    EASE_FLUID, RADIUS_LG, RADIUS_SM, SPRING_TACTILE, duration_moderate, duration_popover,
 };
 use crate::views::terminal::toolbar::disk_pressure_color;
 
@@ -380,15 +380,41 @@ fn secondary_for_disk(entry: &DiskEntry) -> Option<String> {
 
 impl Render for DiskPopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let presence =
-            Presence::new(POPOVER_ID, self.open, duration_base(), EASE_STANDARD).sample(window, cx);
-        if !presence.is_mounted() {
+        let win_h = f32::from(window.viewport_size().height);
+        let panel_h = self
+            .disk
+            .as_ref()
+            .map(|disk| {
+                let multi_disk = disk.disks.len() > 1;
+                let disk_count = disk.disks.len().max(1);
+                let natural_h = if multi_disk {
+                    HEADER_H + LIST_PAD_Y + ROW_H + DIVIDER_H + (disk_count as f32) * ROW_H
+                } else {
+                    HEADER_H + LIST_PAD_Y + ROW_H
+                };
+                natural_h
+                    .min(MAX_PANEL_H)
+                    .min((win_h - 64.0).max(HEADER_H + ROW_H + LIST_PAD_Y))
+            })
+            .unwrap_or(HEADER_H + ROW_H + LIST_PAD_Y);
+
+        let popover = Popover::new(
+            POPOVER_ID,
+            self.open && self.disk.is_some(),
+            self.anchor,
+            PopoverConfig::above(size(px(PANEL_W), px(panel_h)))
+                .align(PopoverAlign::Center)
+                .viewport_margin(px(10.0))
+                .gap_above(px(14.0))
+                .gap_below(px(18.0))
+                .duration(duration_popover())
+                .transition(EASE_FLUID),
+        )
+        .sample(window, cx);
+        if !popover.is_mounted() {
             self.anchor = None;
             return div().into_any_element();
         }
-        let Some(anchor) = self.anchor else {
-            return div().into_any_element();
-        };
         let Some(disk) = self.disk.clone() else {
             return div().into_any_element();
         };
@@ -402,30 +428,6 @@ impl Render for DiskPopover {
             .and_then(|m| m.as_deref())
             .filter(|mp| disk.find_mount(mp).is_some())
             .map(str::to_string);
-
-        // Compute natural popover height capped to viewport & MAX_PANEL_H.
-        let viewport = window.viewport_size();
-        let margin = 10.0_f32;
-        let win_w = f32::from(viewport.width);
-        let win_h = f32::from(viewport.height);
-
-        let disk_count = disk.disks.len().max(1);
-        let natural_h = if multi_disk {
-            HEADER_H + LIST_PAD_Y + ROW_H + DIVIDER_H + (disk_count as f32) * ROW_H
-        } else {
-            HEADER_H + LIST_PAD_Y + ROW_H
-        };
-        let panel_h = natural_h
-            .min(MAX_PANEL_H)
-            .min((win_h - 64.0).max(HEADER_H + ROW_H + LIST_PAD_Y));
-
-        // Center horizontally above the clicked disk chip, clamped inside window.
-        let x = (f32::from(anchor.x) - PANEL_W * 0.5)
-            .clamp(margin, (win_w - PANEL_W - margin).max(margin));
-        let mut y = f32::from(anchor.y) - panel_h - 14.0;
-        if y < margin {
-            y = (f32::from(anchor.y) + 18.0).clamp(margin, (win_h - panel_h - margin).max(margin));
-        }
 
         let overlay_id = ElementId::Name("toolbar-disk-popover-overlay".into());
         let panel_id = ElementId::Name(POPOVER_ID.into());
@@ -509,11 +511,7 @@ impl Render for DiskPopover {
             .child(
                 div()
                     .id(panel_id)
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(PANEL_W))
-                    .h(px(panel_h))
+                    .with_popover(popover)
                     .flex()
                     .flex_col()
                     .bg(rgb(command_bg()))
@@ -521,7 +519,6 @@ impl Render for DiskPopover {
                     .border_color(rgb(command_border()))
                     .rounded(RADIUS_LG)
                     .shadow_lg()
-                    .opacity(presence.progress)
                     .overflow_hidden()
                     .when(open, |el| {
                         el.on_click(|_e, _w, cx| {

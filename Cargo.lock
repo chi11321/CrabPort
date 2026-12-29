@@ -2758,7 +2758,7 @@ dependencies = [
 [[package]]
 name = "gpui-animation"
 version = "0.3.1"
-source = "git+https://github.com/chi11321/gpui-animation?branch=gpui-0.3#1b7da5b205ffc8059b101fca93ffe8fae04d7cc2"
+source = "git+https://github.com/chi11321/gpui-animation?branch=gpui-0.3#c61290578fff23a7206742aa371a3a90ca6b5645"
 dependencies = [
  "gpui",
 ]

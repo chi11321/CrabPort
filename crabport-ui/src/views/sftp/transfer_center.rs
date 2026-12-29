@@ -32,7 +32,9 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_animation::presence::Presence;
+use gpui_animation::preset::popover::{
+    Popover, PopoverAlign, PopoverConfig, PopoverExt, PopoverSample,
+};
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
@@ -40,7 +42,9 @@ use crate::components::scroll::ScrollbarOverlay;
 use crate::color::*;
 use crate::components::list_row::mono_font;
 use crate::layouts::toolbar::color_accent;
-use crate::motion::{EASE_STANDARD, RADIUS_LG, RADIUS_SM, duration_base, duration_fast};
+use crate::motion::{
+    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_SM, duration_fast, duration_popover,
+};
 use crabport_sftp::TransferControl;
 use crabport_terminal::terminal::SftpTransferKind;
 
@@ -265,16 +269,24 @@ impl Render for TransferCenter {
         // filed into history even while the panel is closed.
         self.retire_finished();
 
-        let presence =
-            Presence::new("sftp-transfer-panel", self.open, duration_base(), EASE_STANDARD)
-                .sample(window, cx);
-        if !presence.is_mounted() {
+        let popover = Popover::new(
+            "sftp-transfer-panel",
+            self.open,
+            self.anchor,
+            PopoverConfig::below(size(px(PANEL_W), px(PANEL_H)))
+                .align(PopoverAlign::Start)
+                .align_offset(px(12.0))
+                .viewport_margin(px(10.0))
+                .gap_below(px(20.0))
+                .gap_above(px(14.0))
+                .duration(duration_popover())
+                .transition(EASE_FLUID),
+        )
+        .sample(window, cx);
+        if !popover.is_mounted() {
             self.anchor = None;
             return div().into_any_element();
         }
-        let Some(anchor) = self.anchor else {
-            return div().into_any_element();
-        };
         let open = self.open;
         let entity = cx.entity().downgrade();
         let active = self.jobs.len();
@@ -341,42 +353,22 @@ impl Render for TransferCenter {
                 .into_any_element()
         };
 
-        render_panel(anchor, open, presence.progress, body, active, window, entity)
-            .into_any_element()
+        render_panel(popover, open, body, active, entity).into_any_element()
     }
 }
 
-/// Render the transfer panel anchored near the clicked trigger with a plain
-/// opacity fade-in / fade-out, clamped cleanly inside the window.
+/// Render the transfer panel anchored near the clicked trigger using
+/// `gpui_animation::preset::popover` (opacity fade + directional vertical
+/// slide without scaling).
 fn render_panel(
-    anchor: Point<Pixels>,
+    popover: PopoverSample,
     open: bool,
-    opacity: f32,
     body: AnyElement,
     active: usize,
-    window: &mut Window,
     entity: WeakEntity<TransferCenter>,
 ) -> impl IntoElement {
     let overlay_id = ElementId::Name("sftp-transfer-overlay".into());
     let panel_id = ElementId::Name("sftp-transfer-panel".into());
-    let viewport = window.viewport_size();
-    let margin = 10.0_f32;
-    let win_w = f32::from(viewport.width);
-    let win_h = f32::from(viewport.height);
-
-    // Align the panel's right edge near the trigger when on the right side
-    // (typical bottom-right toolbar button) and open above the bottom bar.
-    let mut x = f32::from(anchor.x);
-    if x + PANEL_W + margin > win_w {
-        x = (f32::from(anchor.x) - PANEL_W + 12.0).max(margin);
-    }
-    x = x.clamp(margin, (win_w - PANEL_W - margin).max(margin));
-
-    let mut y = f32::from(anchor.y) + 20.0;
-    if y + PANEL_H + margin > win_h {
-        y = (f32::from(anchor.y) - PANEL_H - 14.0).max(margin);
-    }
-    y = y.clamp(margin, (win_h - PANEL_H - margin).max(margin));
 
     div()
         .id(overlay_id)
@@ -395,11 +387,7 @@ fn render_panel(
         .child(
             div()
                 .id(panel_id)
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(PANEL_W))
-                .h(px(PANEL_H))
+                .with_popover(popover)
                 .flex()
                 .flex_col()
                 .bg(rgb(command_bg()))
@@ -407,7 +395,6 @@ fn render_panel(
                 .border_color(rgb(command_border()))
                 .rounded(RADIUS_LG)
                 .shadow_lg()
-                .opacity(opacity)
                 .overflow_hidden()
                 .when(open, |el| {
                     el.on_click(|_e, _w, cx| {

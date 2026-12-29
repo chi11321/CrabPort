@@ -14,7 +14,7 @@ use crate::color::*;
 use crate::components::button::Button;
 use crate::components::dialog::{AlertSeverity, AlertState};
 use crate::layouts::panel::{render_panel, render_panel_divider, render_panel_drag_canvas};
-use crate::layouts::tabbar::TabDragValue;
+use crate::layouts::tabbar::{SessionDrag, SessionDragSource};
 use crate::layouts::toolbar::ToolbarSlideItem;
 use crate::motion::{
     EASE_FLUID, EASE_STANDARD, RADIUS_MD, RADIUS_SM, duration_fast, duration_moderate,
@@ -1843,9 +1843,9 @@ fn render_pane_pill_button(
 }
 
 /// Baseline duration (ms) for the multi-pane hover action pill to glide in.
-const PANE_PILL_ENTER_MS: f32 = 240.0;
+const PANE_PILL_ENTER_MS: f32 = 320.0;
 /// Baseline duration (ms) for the multi-pane hover action pill to fade out.
-const PANE_PILL_EXIT_MS: f32 = 170.0;
+const PANE_PILL_EXIT_MS: f32 = 240.0;
 
 struct PanePillAnimState {
     visible: bool,
@@ -1896,45 +1896,6 @@ impl PanePillAnimState {
         // EaseOutCubic: crisp entrance, silky decelerating settle.
         let eased = 1.0 - (1.0 - t).powi(3);
         self.cur = self.from + (self.to - self.from) * eased;
-    }
-}
-
-/// Drag payload for grabbing a pane's top-right drag handle and dropping it
-/// onto any edge (top/bottom/left/right) of another pane to rearrange splits.
-#[derive(Clone, Debug)]
-struct PaneDragValue {
-    tab_id: u64,
-    pane_id: u64,
-    label: SharedString,
-}
-
-impl Render for PaneDragValue {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .px_2p5()
-            .py_1()
-            .rounded(RADIUS_MD)
-            .bg(rgb(surface_active()))
-            .border_1()
-            .border_color(rgb(input_border_focused()))
-            .shadow_md()
-            .child(
-                svg()
-                    .path("icons/grip-vertical.svg")
-                    .size(px(12.5))
-                    .text_color(rgb(text_muted())),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(text_primary()))
-                    .child(self.label.clone()),
-            )
     }
 }
 
@@ -2021,11 +1982,7 @@ impl RenderOnce for PaneFloatingPill {
 
         let drag_id = ElementId::Name(format!("pane-drag-handle-{}-{}", tab_id, pane_id).into());
         let drag_group: SharedString = format!("pane-drag-group-{}-{}", tab_id, pane_id).into();
-        let drag_payload = PaneDragValue {
-            tab_id,
-            pane_id,
-            label: self.label,
-        };
+        let drag_payload = SessionDrag::pane(tab_id, pane_id, self.label);
         let drag_tooltip = self.tooltip.clone();
         let drag_tooltip_text = t!("terminal.drag_pane").to_string();
 
@@ -2476,14 +2433,14 @@ impl RenderOnce for SplitPaneFrame {
             // single click to fire `on_mouse_down` on *every* pane, re-focusing
             // the wrong one.
             .occlude()
-            .on_drag_move::<TabDragValue>({
+            .on_drag_move::<SessionDrag>({
                 let drop_side_state = drop_side_state.clone();
-                move |event: &DragMoveEvent<TabDragValue>, _w, cx| {
+                move |event: &DragMoveEvent<SessionDrag>, _w, cx| {
                     let drag = event.drag(cx);
-                    let next = if drag.tab_id == tab_id {
-                        None
-                    } else {
+                    let next = if drag.can_drop_on_pane(tab_id, pane_id) {
                         compute_drop_side(event.bounds, event.event.position)
+                    } else {
+                        None
                     };
                     let changed = drop_side_state.update(cx, |s, _| {
                         if *s != next {
@@ -2498,53 +2455,32 @@ impl RenderOnce for SplitPaneFrame {
                     }
                 }
             })
-            .on_drop::<TabDragValue>({
+            .on_drop::<SessionDrag>({
                 let drop_side_state = drop_side_state.clone();
                 let handle = self.handle.clone();
                 move |drag, _w, cx| {
                     let side = drop_side_state
                         .update(cx, |s, _| s.take())
                         .unwrap_or(SplitSide::Right);
-                    if drag.tab_id != tab_id {
-                        handle.update(cx, |app, cx| {
-                            app.merge_tab_into_pane_at(drag.tab_id, tab_id, pane_id, side, cx);
-                        });
+                    if !drag.can_drop_on_pane(tab_id, pane_id) {
+                        return;
                     }
-                }
-            })
-            .on_drag_move::<PaneDragValue>({
-                let drop_side_state = drop_side_state.clone();
-                move |event: &DragMoveEvent<PaneDragValue>, _w, cx| {
-                    let drag = event.drag(cx);
-                    let next = if drag.tab_id == tab_id && drag.pane_id == pane_id {
-                        None
-                    } else {
-                        compute_drop_side(event.bounds, event.event.position)
-                    };
-                    let changed = drop_side_state.update(cx, |s, _| {
-                        if *s != next {
-                            *s = next;
-                            true
-                        } else {
-                            false
+                    match drag.source {
+                        SessionDragSource::Tab {
+                            tab_id: src_tab, ..
+                        } => {
+                            handle.update(cx, |app, cx| {
+                                app.merge_tab_into_pane_at(src_tab, tab_id, pane_id, side, cx);
+                            });
                         }
-                    });
-                    if changed {
-                        cx.notify(view_id);
-                    }
-                }
-            })
-            .on_drop::<PaneDragValue>({
-                let drop_side_state = drop_side_state.clone();
-                let handle = self.handle.clone();
-                move |drag, _w, cx| {
-                    let side = drop_side_state
-                        .update(cx, |s, _| s.take())
-                        .unwrap_or(SplitSide::Right);
-                    if !(drag.tab_id == tab_id && drag.pane_id == pane_id) {
-                        handle.update(cx, |app, cx| {
-                            app.move_pane_to(drag.tab_id, drag.pane_id, tab_id, pane_id, side, cx);
-                        });
+                        SessionDragSource::Pane {
+                            tab_id: src_tab,
+                            pane_id: src_pane,
+                        } => {
+                            handle.update(cx, |app, cx| {
+                                app.move_pane_to(src_tab, src_pane, tab_id, pane_id, side, cx);
+                            });
+                        }
                     }
                 }
             })

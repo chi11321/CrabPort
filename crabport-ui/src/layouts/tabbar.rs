@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -9,20 +11,103 @@ use crate::app::{CrabportApp, Tab, TabKind};
 use crate::color::*;
 use crate::components::button::Button;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
-use crate::motion::{EASE_OUT, RADIUS_MD, SPRING_TACTILE, duration_base, duration_moderate};
-use crate::views::terminal::split::SplitDir;
+use crate::motion::{
+    EASE_OUT, RADIUS_MD, SPRING_TACTILE, duration_base, duration_moderate, speed_multiplier,
+};
 
-/// Drag payload for dragging a terminal tab chip onto another terminal tab
-/// chip or onto any edge (top/bottom/left/right) of a terminal pane to merge
-/// them into a single split window.
-#[derive(Clone, Debug)]
-pub(crate) struct TabDragValue {
-    pub tab_id: u64,
+/// Baseline duration (ms) for tabs gliding horizontally into their new slots
+/// during drag-reorder or pane-detach preview (mirrors the pane FLIP glide).
+const TAB_REORDER_FLIP_MS: f32 = 240.0;
+
+/// Horizontal margin between adjacent tabs in `#tabbar-scroll`.
+const TAB_SLOT_GAP: f32 = 4.0;
+
+/// High-bit tag reserving synthetic slot IDs for a split pane previewed in the
+/// tab bar before drop (never collides with monotonic `CrabportApp::next_tab_id`).
+const DETACH_PREVIEW_ID_BIT: u64 = 1 << 63;
+
+/// Origin of a workspace session drag: either a whole non-Home tab dragged
+/// from the top tab bar, or a single split pane dragged from its top-right
+/// handle. Both share one drag payload, one ghost chip, one FLIP tab-bar
+/// pipeline, and one set of drop handlers across the tab bar and split panes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SessionDragSource {
+    Tab { tab_id: u64, kind: TabKind },
+    Pane { tab_id: u64, pane_id: u64 },
+}
+
+/// Unified drag payload for both tab-bar chips and split-pane drag handles.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct SessionDrag {
+    pub source: SessionDragSource,
     pub title: SharedString,
 }
 
-impl Render for TabDragValue {
+impl SessionDrag {
+    pub(crate) fn tab(tab_id: u64, kind: TabKind, title: impl Into<SharedString>) -> Self {
+        Self {
+            source: SessionDragSource::Tab { tab_id, kind },
+            title: title.into(),
+        }
+    }
+
+    pub(crate) fn pane(tab_id: u64, pane_id: u64, title: impl Into<SharedString>) -> Self {
+        Self {
+            source: SessionDragSource::Pane { tab_id, pane_id },
+            title: title.into(),
+        }
+    }
+
+    /// Stable slot ID inside `AnimatedTabStripState`: existing tab ID for a
+    /// tab drag, or a tagged synthetic ID for a split pane previewed in the
+    /// tab bar.
+    pub(crate) fn slot_id(&self) -> u64 {
+        match self.source {
+            SessionDragSource::Tab { tab_id, .. } => tab_id,
+            SessionDragSource::Pane { pane_id, .. } => DETACH_PREVIEW_ID_BIT | pane_id,
+        }
+    }
+
+    /// Exclude-id passed to `compute_tab_insert_index` (`Some(tab_id)` when
+    /// reordering an existing tab; `None` when inserting a detached pane).
+    fn exclude_tab_id(&self) -> Option<u64> {
+        match self.source {
+            SessionDragSource::Tab { tab_id, .. } => Some(tab_id),
+            SessionDragSource::Pane { .. } => None,
+        }
+    }
+
+    /// Whether dropping this payload onto `(target_tab_id, target_pane_id)` is
+    /// a valid split/merge/rearrange operation.
+    pub(crate) fn can_drop_on_pane(&self, target_tab_id: u64, target_pane_id: u64) -> bool {
+        match self.source {
+            SessionDragSource::Tab { tab_id, kind } => {
+                kind == TabKind::Terminal && tab_id != target_tab_id
+            }
+            SessionDragSource::Pane { tab_id, pane_id } => {
+                !(tab_id == target_tab_id && pane_id == target_pane_id)
+            }
+        }
+    }
+}
+
+impl Render for SessionDrag {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let (icon, icon_color) = match self.source {
+            SessionDragSource::Tab {
+                kind: TabKind::Home,
+                ..
+            } => ("icons/house.svg", text_primary()),
+            SessionDragSource::Tab {
+                kind: TabKind::Sftp,
+                ..
+            } => ("icons/folder.svg", text_primary()),
+            SessionDragSource::Tab {
+                kind: TabKind::Terminal,
+                ..
+            } => ("icons/square-terminal.svg", text_primary()),
+            SessionDragSource::Pane { .. } => ("icons/grip-vertical.svg", text_muted()),
+        };
         div()
             .flex()
             .flex_row()
@@ -35,12 +120,7 @@ impl Render for TabDragValue {
             .border_1()
             .border_color(rgb(input_border_focused()))
             .shadow_md()
-            .child(
-                svg()
-                    .path("icons/square-terminal.svg")
-                    .size(px(13.0))
-                    .text_color(rgb(text_primary())),
-            )
+            .child(svg().path(icon).size(px(13.0)).text_color(rgb(icon_color)))
             .child(
                 div()
                     .text_xs()
@@ -49,6 +129,14 @@ impl Render for TabDragValue {
                     .child(self.title.clone()),
             )
     }
+}
+
+/// Active drag preview inside the top tab bar (unified for both tab reorder
+/// and split-pane detach).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TabBarDragPreview {
+    drag: SessionDrag,
+    insert_index: usize,
 }
 
 #[derive(Clone)]
@@ -63,32 +151,107 @@ struct TabSlot {
     start_at: Instant,
     duration: Duration,
     running: bool,
+    // Horizontal FLIP glide offset (relative to the slot's current layout X).
+    x_offset_from: f32,
+    x_offset_cur: f32,
+    /// Latched on the first VSync tick after a layout shift so heavy frames
+    /// never skip the start of the glide.
+    x_start_at: Option<Instant>,
+    x_duration: Duration,
+    x_running: bool,
 }
 
 #[derive(Default)]
 struct AnimatedTabStripState {
     initialized: bool,
     slots: Vec<TabSlot>,
+    /// Previous frame's steady-state layout X per slot (excluding FLIP offset),
+    /// used to detect discrete slot swaps without re-triggering mid-glide.
+    last_layout_x: HashMap<u64, f32>,
+    /// When a split pane is dropped onto its live synthetic preview slot,
+    /// rekey that slot to the newly detached real tab ID in place so there is
+    /// zero exit collapse or enter bounce.
+    pending_detach_handoff: Option<(u64, usize)>,
+}
+
+/// Compute the 0-based insertion index among non-Home tabs for a scroll-content
+/// local horizontal coordinate `content_x`.
+///
+/// Uses steady-state slot widths (unaffected by FLIP offsets) so midpoints
+/// never jitter while neighboring tabs are gliding aside.
+fn compute_tab_insert_index(
+    slot_widths: &[(u64, f32)],
+    exclude_tab_id: Option<u64>,
+    content_x: f32,
+) -> usize {
+    let mut cursor = 0.0_f32;
+    let mut index = 0usize;
+    for &(id, width) in slot_widths {
+        if exclude_tab_id == Some(id) {
+            continue;
+        }
+        if content_x < cursor + width * 0.5 {
+            return index;
+        }
+        cursor += width + TAB_SLOT_GAP;
+        index += 1;
+    }
+    index
+}
+
+fn tab_base_width(kind: TabKind) -> f32 {
+    match kind {
+        TabKind::Home => 98.0,
+        TabKind::Sftp => 100.0,
+        TabKind::Terminal => 168.0,
+    }
 }
 
 impl AnimatedTabStripState {
-    /// Reconcile the live scrollable tabs against the animated slot list and
-    /// advance any running enter/exit transitions.
-    ///
-    /// Returns `true` if at least one tab is still animating and needs another
-    /// animation frame.
+    /// Reconcile the live scrollable tabs + any active [`TabBarDragPreview`]
+    /// through a single unified slot & FLIP pipeline, returning the ordered
+    /// `(slot, is_drag_placeholder)` list and whether another frame is needed.
     fn sync_and_step(
         &mut self,
         live_tabs: &[Tab],
+        drag_preview: Option<&TabBarDragPreview>,
         now: Instant,
         enter_duration: Duration,
         exit_duration: Duration,
-    ) -> bool {
+        flip_duration: Duration,
+    ) -> (Vec<(TabSlot, bool)>, bool) {
         let animate = !enter_duration.is_zero() && !exit_duration.is_zero();
+
+        // Build the single effective tab order for this frame:
+        // - Reordering an existing tab moves it to `insert_index`.
+        // - Dragging a split pane inserts a synthetic `Tab` at `insert_index`.
+        // Both then run the exact same enter, exit, and FLIP X-glide logic.
+        let mut effective_tabs: Vec<Tab> = live_tabs.to_vec();
+        let mut placeholder_id: Option<u64> = None;
+        if let Some(preview) = drag_preview {
+            let pid = preview.drag.slot_id();
+            placeholder_id = Some(pid);
+            if let Some(pos) = effective_tabs.iter().position(|t| t.id == pid) {
+                let moved = effective_tabs.remove(pos);
+                let at = preview.insert_index.min(effective_tabs.len());
+                effective_tabs.insert(at, moved);
+            } else {
+                let at = preview.insert_index.min(effective_tabs.len());
+                effective_tabs.insert(
+                    at,
+                    Tab {
+                        id: pid,
+                        title: preview.drag.title.to_string(),
+                        kind: TabKind::Terminal,
+                        is_remote: false,
+                    },
+                );
+            }
+        }
 
         if !self.initialized {
             self.initialized = true;
-            self.slots = live_tabs
+            self.slots = effective_tabs
                 .iter()
                 .map(|tab| TabSlot {
                     id: tab.id,
@@ -101,40 +264,101 @@ impl AnimatedTabStripState {
                     start_at: now,
                     duration: Duration::ZERO,
                     running: false,
+                    x_offset_from: 0.0,
+                    x_offset_cur: 0.0,
+                    x_start_at: None,
+                    x_duration: Duration::ZERO,
+                    x_running: false,
                 })
                 .collect();
-            return false;
+            self.seed_steady_layout_x();
+            let display = self
+                .slots
+                .iter()
+                .cloned()
+                .map(|slot| {
+                    let is_ph = placeholder_id == Some(slot.id);
+                    (slot, is_ph)
+                })
+                .collect();
+            return (display, false);
         }
 
-        // 1. Advance existing transitions first so reversals capture exact `cur`.
-        for slot in &mut self.slots {
-            if !slot.running {
-                continue;
-            }
-            if !animate || slot.duration.is_zero() {
-                slot.cur = slot.to;
-                slot.running = false;
-                continue;
-            }
-            let elapsed = now.saturating_duration_since(slot.start_at);
-            let (raw, finished) = if slot.exiting {
-                let r = EASE_OUT.run(slot.start_at, slot.duration);
-                (r, EASE_OUT.is_finished(slot.start_at, slot.duration) || elapsed >= slot.duration)
-            } else {
-                let r = SPRING_TACTILE.run(slot.start_at, slot.duration);
-                (r, SPRING_TACTILE.is_finished(slot.start_at, slot.duration))
-            };
-            if finished {
-                slot.cur = slot.to;
-                slot.running = false;
-            } else {
-                slot.cur = slot.from + (slot.to - slot.from) * raw;
+        // Seamless drop handoff: if a dragged pane just detached into a brand
+        // new real tab at `handoff_idx`, rename its existing synthetic preview
+        // slot in place so it keeps its live geometry without bouncing.
+        if let Some((preview_id, handoff_idx)) = self.pending_detach_handoff.take()
+            && let Some(new_tab) = effective_tabs.get(handoff_idx)
+            && !self.slots.iter().any(|s| s.id == new_tab.id)
+            && let Some(slot) = self.slots.iter_mut().find(|s| s.id == preview_id)
+        {
+            slot.id = new_tab.id;
+            slot.title = new_tab.title.clone().into();
+            slot.kind = new_tab.kind;
+            if let Some(prev_x) = self.last_layout_x.remove(&preview_id) {
+                self.last_layout_x.insert(new_tab.id, prev_x);
             }
         }
 
-        // 2. Mark removed tabs as exiting (or drop immediately when animations are off).
+        // 1. Advance existing enter/exit & FLIP X transitions first so any
+        //    mid-flight reversal captures the exact live visual coordinate.
         for slot in &mut self.slots {
-            if let Some(live) = live_tabs.iter().find(|t| t.id == slot.id) {
+            if slot.running {
+                if !animate || slot.duration.is_zero() {
+                    slot.cur = slot.to;
+                    slot.running = false;
+                } else {
+                    let elapsed = now.saturating_duration_since(slot.start_at);
+                    let (raw, finished) = if slot.exiting {
+                        let r = EASE_OUT.run(slot.start_at, slot.duration);
+                        (
+                            r,
+                            EASE_OUT.is_finished(slot.start_at, slot.duration)
+                                || elapsed >= slot.duration,
+                        )
+                    } else {
+                        let r = SPRING_TACTILE.run(slot.start_at, slot.duration);
+                        (r, SPRING_TACTILE.is_finished(slot.start_at, slot.duration))
+                    };
+                    if finished {
+                        slot.cur = slot.to;
+                        slot.running = false;
+                    } else {
+                        slot.cur = slot.from + (slot.to - slot.from) * raw;
+                    }
+                }
+            }
+
+            if slot.x_running {
+                if flip_duration.is_zero() || slot.x_duration.is_zero() {
+                    slot.x_offset_cur = 0.0;
+                    slot.x_running = false;
+                    slot.x_start_at = None;
+                } else if let Some(started_at) = slot.x_start_at {
+                    let elapsed = now.saturating_duration_since(started_at);
+                    if elapsed >= slot.x_duration {
+                        slot.x_offset_cur = 0.0;
+                        slot.x_running = false;
+                        slot.x_start_at = None;
+                    } else {
+                        let t = (elapsed.as_secs_f32() / slot.x_duration.as_secs_f32())
+                            .clamp(0.0, 1.0);
+                        // EaseOutCubic: matches the split-pane FLIP layout glide.
+                        let eased = 1.0 - (1.0 - t).powi(3);
+                        slot.x_offset_cur = slot.x_offset_from * (1.0 - eased);
+                    }
+                } else {
+                    // Latch start time on the first VSync tick after the shift.
+                    slot.x_start_at = Some(now);
+                    slot.x_offset_cur = slot.x_offset_from;
+                }
+            }
+        }
+
+        // 2. Mark removed tabs (or departed pane preview) as exiting, or
+        //    reverse back to entering if re-added mid-collapse.
+        for slot in &mut self.slots {
+            if let Some(live) = effective_tabs.iter().find(|t| t.id == slot.id) {
                 slot.title = live.title.clone().into();
                 slot.kind = live.kind;
                 if slot.exiting {
@@ -161,134 +385,212 @@ impl AnimatedTabStripState {
             }
         }
 
-        // 3. Insert newly created tabs at their live order position.
-        for (live_idx, tab) in live_tabs.iter().enumerate() {
-            if self.slots.iter().any(|s| s.id == tab.id) {
-                continue;
-            }
-            let insert_at = if live_idx == 0 {
-                0
+        // 3. Reconcile slot order to `effective_tabs` and insert new slots.
+        let mut live_by_id: HashMap<u64, TabSlot> = HashMap::new();
+        let mut exiting_slots: Vec<(usize, TabSlot)> = Vec::new();
+        for (idx, slot) in self.slots.drain(..).enumerate() {
+            if slot.exiting {
+                exiting_slots.push((idx, slot));
             } else {
-                let prev_id = live_tabs[live_idx - 1].id;
-                self.slots
-                    .iter()
-                    .position(|s| s.id == prev_id)
-                    .map(|p| p + 1)
-                    .unwrap_or(self.slots.len())
-            };
-            self.slots.insert(
-                insert_at,
-                TabSlot {
+                live_by_id.insert(slot.id, slot);
+            }
+        }
+
+        let mut next_slots: Vec<TabSlot> =
+            Vec::with_capacity(effective_tabs.len() + exiting_slots.len());
+        for tab in &effective_tabs {
+            if let Some(existing) = live_by_id.remove(&tab.id) {
+                next_slots.push(existing);
+            } else {
+                next_slots.push(TabSlot {
                     id: tab.id,
                     kind: tab.kind,
                     title: tab.title.clone().into(),
                     exiting: false,
-                    from: 0.0,
+                    from: if animate { 0.0 } else { 1.0 },
                     to: 1.0,
                     cur: if animate { 0.0 } else { 1.0 },
                     start_at: now,
-                    duration: enter_duration,
+                    duration: if animate {
+                        enter_duration
+                    } else {
+                        Duration::ZERO
+                    },
                     running: animate,
-                },
-            );
+                    x_offset_from: 0.0,
+                    x_offset_cur: 0.0,
+                    x_start_at: None,
+                    x_duration: Duration::ZERO,
+                    x_running: false,
+                });
+            }
         }
+
+        for (old_idx, slot) in exiting_slots {
+            let at = old_idx.min(next_slots.len());
+            next_slots.insert(at, slot);
+        }
+        self.slots = next_slots;
 
         // 4. Prune tabs whose exit animation has finished.
         self.slots.retain(|slot| !(slot.exiting && !slot.running));
 
-        self.slots.iter().any(|s| s.running)
-    }
-}
-
-#[derive(IntoElement)]
-struct AnimatedScrollTabs {
-    tabs: Vec<Tab>,
-    active_tab_id: u64,
-    handle: Entity<CrabportApp>,
-    on_close: Rc<dyn Fn(u64, &mut Window, &mut App) + 'static>,
-}
-
-impl RenderOnce for AnimatedScrollTabs {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(
-            ElementId::Name("tabbar-animated-slots".into()),
-            cx,
-            |_, _| AnimatedTabStripState::default(),
-        );
-        let now = Instant::now();
-        let enter_dur = duration_moderate();
-        let exit_dur = duration_base();
-        let (slots, animating) = state.update(cx, |s, _| {
-            let anim = s.sync_and_step(&self.tabs, now, enter_dur, exit_dur);
-            (s.slots.clone(), anim)
-        });
-        if animating {
-            window.request_animation_frame();
+        // 5. Unified FLIP X-glide for every non-exiting slot (both real tabs
+        //    and any dragged pane preview slot).
+        let mut cursor_x = 0.0_f32;
+        let mut new_layout_x: HashMap<u64, f32> = HashMap::with_capacity(self.slots.len());
+        for slot in &mut self.slots {
+            if slot.exiting {
+                continue;
+            }
+            let new_x = cursor_x;
+            if let Some(&prev_x) = self.last_layout_x.get(&slot.id) {
+                if (prev_x - new_x).abs() > 0.5 {
+                    let prev_visual_x = prev_x + slot.x_offset_cur;
+                    let jump = prev_visual_x - new_x;
+                    if jump.abs() > 0.5 && !flip_duration.is_zero() {
+                        slot.x_offset_from = jump;
+                        slot.x_offset_cur = jump;
+                        slot.x_start_at = None;
+                        slot.x_duration = flip_duration;
+                        slot.x_running = true;
+                    } else {
+                        slot.x_offset_cur = 0.0;
+                        slot.x_running = false;
+                        slot.x_start_at = None;
+                    }
+                }
+            }
+            new_layout_x.insert(slot.id, new_x);
+            cursor_x += tab_base_width(slot.kind) + TAB_SLOT_GAP;
         }
+        self.last_layout_x = new_layout_x;
 
-        div()
-            .id("tabbar-scroll")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .pr_2()
-            .overflow_x_scroll()
-            .overflow_y_hidden()
-            .children(slots.into_iter().map(|slot| {
-                let is_active = !slot.exiting && slot.id == self.active_tab_id;
-                render_animated_tab_slot(&slot, is_active, &self.handle, &self.on_close)
-            }))
-            // Empty trailing drag strip inside the tab bar so the user
-            // can drag / double-click-maximize from the blank space after
-            // the tabs without sitting behind the tab chips themselves.
-            .child(
-                div()
-                    .id("tabbar-drag-spacer")
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .window_control_area(WindowControlArea::Drag)
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        move |_: &MouseDownEvent, window, cx| {
-                            crate::components::window_controls::start_window_move(window);
-                            cx.stop_propagation();
-                        },
-                    )
-                    .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, cx| {
-                        if event.click_count == 2 {
-                            crate::components::window_controls::toggle_maximize(window);
-                        }
-                        cx.stop_propagation();
-                    }),
-            )
+        let display: Vec<(TabSlot, bool)> = self
+            .slots
+            .iter()
+            .cloned()
+            .map(|slot| {
+                let is_ph = !slot.exiting && placeholder_id == Some(slot.id);
+                (slot, is_ph)
+            })
+            .collect();
+        let animating = self.slots.iter().any(|s| s.running || s.x_running);
+        (display, animating)
+    }
+
+    fn seed_steady_layout_x(&mut self) {
+        self.last_layout_x.clear();
+        let mut cursor_x = 0.0_f32;
+        for slot in &self.slots {
+            if !slot.exiting {
+                self.last_layout_x.insert(slot.id, cursor_x);
+                cursor_x += tab_base_width(slot.kind) + TAB_SLOT_GAP;
+            }
+        }
     }
 }
 
-fn tab_base_width(kind: TabKind) -> f32 {
-    match kind {
-        TabKind::Home => 98.0,
-        TabKind::Sftp => 100.0,
-        TabKind::Terminal => 168.0,
+/// Shared tab-bar drag/drop context cloned into the titlebar backdrop, Home
+/// tab, scroll viewport, and every tab slot.
+#[derive(Clone)]
+struct TabBarDropCtx {
+    handle: Entity<CrabportApp>,
+    strip_state: Entity<AnimatedTabStripState>,
+    drag_preview: Entity<Option<TabBarDragPreview>>,
+    scroll_bounds: Rc<Cell<Bounds<Pixels>>>,
+    scroll_handle: ScrollHandle,
+    slot_widths: Rc<Vec<(u64, f32)>>,
+    view_id: EntityId,
+}
+
+impl TabBarDropCtx {
+    fn insert_index_for(&self, drag: &SessionDrag, window_x: Pixels) -> usize {
+        let bounds = self.scroll_bounds.get();
+        let content_x =
+            f32::from(window_x - bounds.origin.x) - f32::from(self.scroll_handle.offset().x);
+        compute_tab_insert_index(&self.slot_widths, drag.exclude_tab_id(), content_x)
     }
+
+    fn update_drag(&self, drag: &SessionDrag, window_x: Pixels, cx: &mut App) {
+        let insert_index = self.insert_index_for(drag, window_x);
+        let next = Some(TabBarDragPreview {
+            drag: drag.clone(),
+            insert_index,
+        });
+        let changed = self.drag_preview.update(cx, |cur, _| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            cx.notify(self.view_id);
+        }
+    }
+
+    fn commit_drop(&self, drag: &SessionDrag, fallback_x: Pixels, cx: &mut App) {
+        let preview = self.drag_preview.update(cx, |cur, _| cur.take());
+        let insert_index = match preview {
+            Some(p) if p.drag.source == drag.source => p.insert_index,
+            _ => self.insert_index_for(drag, fallback_x),
+        };
+        match drag.source {
+            SessionDragSource::Tab { tab_id, .. } => {
+                self.handle.update(cx, |app, cx| {
+                    app.reorder_tab(tab_id, insert_index, cx);
+                });
+            }
+            SessionDragSource::Pane { tab_id, pane_id } => {
+                let preview_id = drag.slot_id();
+                self.strip_state.update(cx, |s, _| {
+                    s.pending_detach_handoff = Some((preview_id, insert_index));
+                });
+                self.handle.update(cx, |app, cx| {
+                    app.detach_pane_to_tab_at(tab_id, pane_id, Some(insert_index), cx);
+                });
+            }
+        }
+        cx.notify(self.view_id);
+    }
+}
+
+/// Wire unified [`SessionDrag`] move & drop handlers onto any interactive
+/// tab-bar element.
+fn attach_tabbar_drop_handlers<E: StatefulInteractiveElement>(
+    el: E,
+    drop_ctx: &TabBarDropCtx,
+) -> E {
+    let ctx_move = drop_ctx.clone();
+    let ctx_drop = drop_ctx.clone();
+    el.on_drag_move::<SessionDrag>(move |event: &DragMoveEvent<SessionDrag>, _w, cx| {
+        let drag = event.drag(cx).clone();
+        ctx_move.update_drag(&drag, event.event.position.x, cx);
+    })
+    .on_drop::<SessionDrag>(move |drag, window, cx| {
+        ctx_drop.commit_drop(drag, window.mouse_position().x, cx);
+    })
 }
 
 fn render_animated_tab_slot(
     slot: &TabSlot,
     is_active: bool,
+    is_drag_placeholder: bool,
     handle: &Entity<CrabportApp>,
     on_close: &Rc<dyn Fn(u64, &mut Window, &mut App) + 'static>,
+    drop_ctx: &TabBarDropCtx,
 ) -> impl IntoElement + use<> {
     let base_w = tab_base_width(slot.kind);
     let p = slot.cur;
     let p_clamped = p.clamp(0.0, 1.0);
     // Allow subtle spring overshoot on width while clamping opacity & gap.
     let anim_w = (base_w * p.clamp(0.0, 1.04)).max(0.0);
-    let anim_mr = 4.0 * p_clamped;
+    let anim_mr = TAB_SLOT_GAP * p_clamped;
     let y_offset = (1.0 - p_clamped) * 3.0;
+    let x_offset = slot.x_offset_cur;
+    let is_synthetic_pane = (slot.id & DETACH_PREVIEW_ID_BIT) != 0;
 
     let tab_icon = match slot.kind {
         TabKind::Home => "icons/house.svg",
@@ -299,74 +601,113 @@ fn render_animated_tab_slot(
     let tab_id = slot.id;
     let wrapper_id = ElementId::Name(format!("tab-wrapper-{tab_id}").into());
     let inactive_border = ((bg_tab_bar() & 0x00FF_FFFF) << 8) | 0x00;
-    let mut btn = Button::new(ElementId::Name(format!("tab-{tab_id}").into()))
-        .tab()
-        .selected(is_active)
-        .icon(tab_icon)
-        .bg_selected(surface_active())
-        .child(slot.title.clone())
-        .h_8()
-        .w(px(base_w))
-        .border_1()
-        .border_color(if is_active {
-            input_border_hover()
-        } else {
-            inactive_border
-        })
-        .when(is_active, |b| b.font_weight(FontWeight::MEDIUM))
-        .px_2p5()
-        .text_xs();
 
-    if !slot.exiting {
-        let h2 = handle.clone();
-        btn = btn.on_click(move |_e, _w, cx| {
-            h2.update(cx, |app, _| {
-                app.activate_tab(tab_id);
-            });
-        });
-        if slot.kind != TabKind::Home && slot.kind != TabKind::Sftp {
-            let on_close = on_close.clone();
-            btn = btn.on_close(move |w, cx| {
-                on_close(tab_id, w, cx);
-            });
-        }
-    }
-
-    let drag_id = ElementId::Name(format!("tab-drag-{tab_id}").into());
-    let mut inner = div().id(drag_id).flex().items_center().child(btn);
-
-    if !slot.exiting && slot.kind == TabKind::Terminal {
-        let drag_val = TabDragValue {
-            tab_id,
-            title: slot.title.clone(),
-        };
-        let handle_for_drop = handle.clone();
-        let handle_for_menu = handle.clone();
-        inner = inner
-            .on_drag(drag_val, |v, _offset, _w, cx| cx.new(|_| v.clone()))
-            .on_drop::<TabDragValue>(move |drag, _w, cx| {
-                if drag.tab_id != tab_id {
-                    handle_for_drop.update(cx, |app, cx| {
-                        app.merge_tab_into(drag.tab_id, tab_id, SplitDir::Vertical, cx);
-                    });
-                }
+    let inner: AnyElement = if is_synthetic_pane {
+        let accent = input_border_focused();
+        div()
+            .id(ElementId::Name(format!("tab-detach-{tab_id}").into()))
+            .flex()
+            .items_center()
+            .w(px(base_w))
+            .h_8()
+            .px_2p5()
+            .gap_1p5()
+            .rounded(RADIUS_MD)
+            .bg(rgba((accent << 8) | 0x24))
+            .border_1()
+            .border_color(rgba((accent << 8) | 0xCC))
+            .child(
+                svg()
+                    .path(tab_icon)
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(rgb(accent)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(text_primary()))
+                    .truncate()
+                    .child(slot.title.clone()),
+            )
+            .into_any_element()
+    } else {
+        let mut btn = Button::new(ElementId::Name(format!("tab-{tab_id}").into()))
+            .tab()
+            .selected(is_active)
+            .icon(tab_icon)
+            .bg_selected(surface_active())
+            .child(slot.title.clone())
+            .h_8()
+            .w(px(base_w))
+            .border_1()
+            .border_color(if is_drag_placeholder {
+                input_border_focused()
+            } else if is_active {
+                input_border_hover()
+            } else {
+                inactive_border
             })
-            .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _w, cx| {
+            .when(is_active, |b| b.font_weight(FontWeight::MEDIUM))
+            .px_2p5()
+            .text_xs();
+
+        if !slot.exiting {
+            let h2 = handle.clone();
+            btn = btn.on_click(move |_e, _w, cx| {
+                h2.update(cx, |app, _| {
+                    app.activate_tab(tab_id);
+                });
+            });
+            if slot.kind != TabKind::Home && slot.kind != TabKind::Sftp {
+                let on_close = on_close.clone();
+                btn = btn.on_close(move |w, cx| {
+                    on_close(tab_id, w, cx);
+                });
+            }
+        }
+
+        let drag_id = ElementId::Name(format!("tab-drag-{tab_id}").into());
+        let mut chip = div().id(drag_id).flex().items_center().child(btn);
+
+        if !slot.exiting && slot.kind != TabKind::Home {
+            let drag_val = SessionDrag::tab(tab_id, slot.kind, slot.title.clone());
+            chip = chip.on_drag(drag_val, |v, _offset, _w, cx| cx.new(|_| v.clone()));
+        }
+
+        if !slot.exiting && slot.kind == TabKind::Terminal {
+            let handle_for_menu = handle.clone();
+            chip = chip.on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _w, cx| {
                 let pos = event.position;
                 handle_for_menu.update(cx, |app, cx| {
                     app.show_tab_context_menu(tab_id, pos, cx);
                 });
                 cx.stop_propagation();
             });
-    }
+        }
+        chip.into_any_element()
+    };
 
-    // Outer wrapper stops Left mouse-down/up propagation AFTER the child's
-    // `Button` click and `on_drag` listeners have run in Bubble phase, so
-    // clicking, double-clicking, or dragging a tab chip never bubbles up to
-    // `#tabbar` to trigger a window drag or titlebar maximize.
-    div()
+    let scroll_handle = drop_ctx.scroll_handle.clone();
+    let view_id = drop_ctx.view_id;
+    let display_opacity = if is_drag_placeholder && !is_synthetic_pane {
+        p_clamped * 0.34
+    } else {
+        p_clamped
+    };
+
+    // Outer wrapper uses `.occlude()` so ONLY the rendered tab chip blocks
+    // the full-width titlebar drag backdrop beneath it (`WM_NCHITTEST` returns
+    // `HTCLIENT` over tabs and `HTCAPTION` everywhere else). Because `.occlude()`
+    // also stops hit-testing before `#tabbar-scroll`, we forward wheel deltas
+    // into `scroll_handle` and attach tab-bar drag/drop handlers directly here.
+    let wrapper = div()
         .id(wrapper_id)
         .relative()
+        .left(px(x_offset))
         .top(px(y_offset))
         .flex()
         .items_center()
@@ -374,47 +715,54 @@ fn render_animated_tab_slot(
         .w(px(anim_w))
         .mr(px(anim_mr))
         .overflow_hidden()
-        .opacity(p_clamped)
+        .opacity(display_opacity)
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
         .on_mouse_up(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
-        .child(inner)
+        .on_scroll(move |event: &ScrollEvent, window, cx| {
+            let max_x: f32 = scroll_handle.max_offset().x.into();
+            if max_x <= 0.5 {
+                return;
+            }
+            let delta = event.delta.pixel_delta(window.line_height());
+            let dx: f32 = delta.x.into();
+            let dy: f32 = delta.y.into();
+            let step = if dx.abs() > 0.01 { dx } else { dy };
+            if step.abs() <= 0.01 {
+                return;
+            }
+            let offset = scroll_handle.offset();
+            let next_x = (f32::from(offset.x) + step).clamp(-max_x, 0.0);
+            if (next_x - f32::from(offset.x)).abs() > 0.01 {
+                scroll_handle.set_offset(point(px(next_x), offset.y));
+                cx.stop_propagation();
+                cx.notify(view_id);
+            }
+        })
+        .child(inner);
+
+    attach_tabbar_drop_handlers(wrapper, drop_ctx)
 }
 
-/// Render one tab chip with clear, restrained active-vs-inactive contrast:
-/// - Active: elevated `surface_active()` fill, bright `text_primary()` label &
-///   icon, and a crisp hairline border.
-/// - Inactive: sits flush on `bg_tab_bar()` with muted text/icon so the active
-///   tab stands out cleanly without loud accents.
-fn render_tab_chip(
+/// Render the pinned Home tab chip on the far left of the tab bar.
+fn render_home_tab_chip(
     tab: &Tab,
     is_active: bool,
     handle: &Entity<CrabportApp>,
-    on_close: &Rc<dyn Fn(u64, &mut Window, &mut App) + 'static>,
+    drop_ctx: &TabBarDropCtx,
 ) -> impl IntoElement {
-    let is_home_tab = tab.kind == TabKind::Home;
     let h2 = handle.clone();
     let tab_id = tab.id;
     let wrapper_id = ElementId::Name(format!("tab-wrapper-{}", tab.id).into());
-    let tab_icon = match tab.kind {
-        TabKind::Home => "icons/house.svg",
-        TabKind::Sftp => "icons/folder.svg",
-        TabKind::Terminal => "icons/square-terminal.svg",
-    };
-    let tab_width = match tab.kind {
-        TabKind::Home => px(98.0),
-        TabKind::Sftp => px(100.0),
-        TabKind::Terminal => px(168.0),
-    };
-
     let inactive_border = ((bg_tab_bar() & 0x00FF_FFFF) << 8) | 0x00;
-    let mut btn = Button::new(ElementId::Name(format!("tab-{}", tab.id).into()))
+    let btn = Button::new(ElementId::Name(format!("tab-{}", tab.id).into()))
         .tab()
         .selected(is_active)
-        .icon(tab_icon)
+        .icon("icons/house.svg")
         .bg_selected(surface_active())
         .child(tab.title.clone())
         .h_8()
@@ -434,27 +782,313 @@ fn render_tab_chip(
             });
         });
 
-    if !is_home_tab && tab.kind != TabKind::Sftp {
-        let on_close = on_close.clone();
-        btn = btn.on_close(move |w, cx| {
-            on_close(tab_id, w, cx);
-        });
-    }
-
-    div()
+    let wrapper = div()
         .id(wrapper_id)
         .relative()
         .flex()
         .items_center()
         .flex_shrink_0()
-        .w(tab_width)
+        .w(px(tab_base_width(TabKind::Home)))
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
         .on_mouse_up(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
-        .child(btn)
+        .child(btn);
+
+    attach_tabbar_drop_handlers(wrapper, drop_ctx)
+}
+
+#[derive(IntoElement)]
+struct TabBarElement {
+    handle: Entity<CrabportApp>,
+    tabs: Vec<Tab>,
+    active_tab_id: u64,
+    on_close: Rc<dyn Fn(u64, &mut Window, &mut App) + 'static>,
+}
+
+impl RenderOnce for TabBarElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = self.handle;
+        let h = handle.clone();
+        let active_tab_id = self.active_tab_id;
+        let on_close = self.on_close;
+
+        let strip_state = window.use_keyed_state(
+            ElementId::Name("tabbar-animated-slots".into()),
+            cx,
+            |_, _| AnimatedTabStripState::default(),
+        );
+        let drag_preview_state = window.use_keyed_state(
+            ElementId::Name("tabbar-drag-preview".into()),
+            cx,
+            |_, _| Option::<TabBarDragPreview>::None,
+        );
+        let scroll_handle = window
+            .use_keyed_state(
+                ElementId::Name("tabbar-scroll-handle".into()),
+                cx,
+                |_, _| ScrollHandle::default(),
+            )
+            .read(cx)
+            .clone();
+        let tabbar_bounds_cell = window
+            .use_keyed_state(
+                ElementId::Name("tabbar-bounds".into()),
+                cx,
+                |_, _| Rc::new(Cell::new(Bounds::<Pixels>::default())),
+            )
+            .read(cx)
+            .clone();
+        let scroll_bounds_cell = window
+            .use_keyed_state(
+                ElementId::Name("tabbar-scroll-bounds".into()),
+                cx,
+                |_, _| Rc::new(Cell::new(Bounds::<Pixels>::default())),
+            )
+            .read(cx)
+            .clone();
+
+        // Clear stale drag preview when no drag is active OR when the pointer
+        // leaves the top tab bar (e.g. dragging a terminal tab downward into a
+        // pane to split-merge it).
+        let bar_bounds = tabbar_bounds_cell.get();
+        let pointer_in_bar = f32::from(bar_bounds.size.width) > 1.0
+            && bar_bounds.contains(&window.mouse_position());
+        if (!cx.has_active_drag() || !pointer_in_bar) && drag_preview_state.read(cx).is_some() {
+            drag_preview_state.update(cx, |s, _| *s = None);
+        }
+        let active_preview = drag_preview_state.read(cx).clone();
+
+        let home_tab = self.tabs.iter().find(|t| t.kind == TabKind::Home).cloned();
+        let scroll_tabs: Vec<Tab> = self
+            .tabs
+            .iter()
+            .filter(|t| t.kind != TabKind::Home)
+            .cloned()
+            .collect();
+
+        let now = Instant::now();
+        let enter_dur = duration_moderate();
+        let exit_dur = duration_base();
+        let flip_dur =
+            Duration::from_secs_f32((TAB_REORDER_FLIP_MS * speed_multiplier() / 1000.0).max(0.0));
+        let (display_slots, animating) = strip_state.update(cx, |s, _| {
+            s.sync_and_step(
+                &scroll_tabs,
+                active_preview.as_ref(),
+                now,
+                enter_dur,
+                exit_dur,
+                flip_dur,
+            )
+        });
+        if animating {
+            window.request_animation_frame();
+        }
+
+        let slot_widths: Rc<Vec<(u64, f32)>> = Rc::new(
+            scroll_tabs
+                .iter()
+                .map(|t| (t.id, tab_base_width(t.kind)))
+                .collect(),
+        );
+        let view_id = window.current_view();
+        let drop_ctx = TabBarDropCtx {
+            handle: handle.clone(),
+            strip_state,
+            drag_preview: drag_preview_state,
+            scroll_bounds: scroll_bounds_cell.clone(),
+            scroll_handle: scroll_handle.clone(),
+            slot_widths,
+            view_id,
+        };
+
+        let left_inset = if cfg!(target_os = "macos") {
+            px(78.0)
+        } else {
+            px(0.0)
+        };
+
+        let right_reserve = if HAS_CLIENT_CONTROLS {
+            px(36.0 * 4.0 + 4.0 * 3.0 + 8.0)
+        } else {
+            px(36.0 + 4.0 + 8.0)
+        };
+
+        let backdrop = attach_tabbar_drop_handlers(
+            div()
+                .id("tabbar-drag-backdrop")
+                .absolute()
+                .inset_0()
+                .when(cfg!(not(target_os = "macos")), |el| {
+                    el.window_control_area(WindowControlArea::Drag).occlude()
+                })
+                .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, _cx| {
+                    crate::components::window_controls::start_window_move(window);
+                })
+                .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, _| {
+                    if event.click_count == 2 {
+                        crate::components::window_controls::toggle_maximize(window);
+                    }
+                }),
+            &drop_ctx,
+        );
+
+        let scroll_strip = attach_tabbar_drop_handlers(
+            div()
+                .id("tabbar-scroll")
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .pr_2()
+                .overflow_x_scroll()
+                .overflow_y_hidden()
+                .track_scroll(&scroll_handle)
+                .child(
+                    canvas(
+                        move |bounds, _window, _cx| {
+                            scroll_bounds_cell.set(bounds);
+                        },
+                        |_bounds, (), _window, _cx| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .children(display_slots.into_iter().map(|(slot, is_drag_placeholder)| {
+                    let is_active = !slot.exiting && slot.id == active_tab_id;
+                    render_animated_tab_slot(
+                        &slot,
+                        is_active,
+                        is_drag_placeholder,
+                        &handle,
+                        &on_close,
+                        &drop_ctx,
+                    )
+                })),
+            &drop_ctx,
+        );
+
+        div()
+            .id("tabbar")
+            .w_full()
+            .h_11()
+            .flex_shrink_0()
+            .bg(bg_tab_bar_rgba())
+            .border_b_1()
+            .border_color(border_rgba())
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, _window, _cx| {
+                        tabbar_bounds_cell.set(bounds);
+                    },
+                    |_bounds, (), _window, _cx| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(backdrop)
+            .child(
+                div()
+                    .id("tabbar-strip")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(left_inset)
+                    .right(right_reserve)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .py_1()
+                    .pl_1()
+                    .when(cfg!(not(target_os = "macos")), |el| {
+                        el.child(
+                            div()
+                                .id("tabbar-brand-logo")
+                                .h_full()
+                                .pl_2()
+                                .pr_1p5()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    img("app-icon.png")
+                                        .size(px(20.0))
+                                        .rounded(px(5.0))
+                                        .flex_shrink_0(),
+                                ),
+                        )
+                    })
+                    .when_some(home_tab, |el, tab| {
+                        let is_active = tab.id == active_tab_id;
+                        el.child(render_home_tab_chip(&tab, is_active, &handle, &drop_ctx))
+                            .child(
+                                div()
+                                    .w_px()
+                                    .h(px(16.0))
+                                    .mx_0p5()
+                                    .flex_shrink_0()
+                                    .bg(rgb(border())),
+                            )
+                    })
+                    .child(scroll_strip),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pr_1()
+                    .py_1()
+                    .bg(rgb(bg_tab_bar()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        Button::new("tab-add")
+                            .tab()
+                            .centered(true)
+                            .child(
+                                svg()
+                                    .path("icons/plus.svg")
+                                    .size_4()
+                                    .text_color(rgb(text_muted())),
+                            )
+                            .h_9()
+                            .w_9()
+                            .border_0()
+                            .px_0()
+                            .text_sm()
+                            .occlude_mouse()
+                            .on_click(move |_e, w, cx| {
+                                h.update(cx, |app, cx| {
+                                    let cmd = app.app_ctx.command_palette.clone();
+                                    cmd.update(cx, |cmd, cx| {
+                                        cmd.open(w, cx);
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .when(HAS_CLIENT_CONTROLS, |el| {
+                        el.child(WindowControls::new("main"))
+                    }),
+            )
+    }
 }
 
 pub fn render_tab_bar(
@@ -463,212 +1097,118 @@ pub fn render_tab_bar(
     active_tab_id: u64,
     on_close: Rc<dyn Fn(u64, &mut Window, &mut App) + 'static>,
 ) -> impl IntoElement {
-    let h = handle.clone();
+    TabBarElement {
+        handle: handle.clone(),
+        tabs: tabs.to_vec(),
+        active_tab_id,
+        on_close,
+    }
+}
 
-    // The tab bar spans the full window width at the top of the app chrome:
-    // - On macOS, Home sits statically right next to the native traffic lights
-    //   (`left = 78px`) so switching between Home and Terminal/SFTP tabs never
-    //   slides the tab strip.
-    // - On Windows/Linux, a compact CrabPort brand icon sits flush at the far
-    //   left with Home directly beside it, also completely stationary.
-    let left_inset = if cfg!(target_os = "macos") {
-        px(78.0)
-    } else {
-        px(0.0)
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Width reserved on the right edge for the `+` button (and, on non-macOS,
-    // the 5 window control buttons: About, Settings, Min, Max, Close).
-    let right_reserve = if HAS_CLIENT_CONTROLS {
-        // 6 buttons (w_9 = 36px each) + 5 gaps (4px) + right padding (8px)
-        px(36.0 * 6.0 + 4.0 * 5.0 + 8.0)
-    } else {
-        // + button (w_9 = 36px) + gap + right padding
-        px(36.0 + 4.0 + 8.0)
-    };
+    fn mk_tab(id: u64, kind: TabKind) -> Tab {
+        Tab {
+            id,
+            title: format!("Tab-{id}"),
+            kind,
+            is_remote: false,
+        }
+    }
 
-    div()
-        .id("tabbar")
-        .w_full()
-        .h_11()
-        .flex_shrink_0()
-        .bg(bg_tab_bar_rgba())
-        .border_b_1()
-        .border_color(border_rgba())
-        .relative()
-        .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, _cx| {
-            // Cross-platform: on Linux this fires `_NET_WM_MOVERESIZE` /
-            // `xdg_toplevel._move`; on macOS/Windows it's a no-op (those
-            // platforms handle drag natively — see the doc comment in
-            // `window_controls::start_window_move`).
-            crate::components::window_controls::start_window_move(window);
-        })
-        .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, _| {
-            if event.click_count == 2 {
-                // Cross-platform: macOS delegates to `titlebar_double_click`
-                // (respects `AppleActionOnDoubleClick`), Windows/Linux use
-                // our explicit maximize/restore toggle. See the doc comment
-                // in `window_controls::toggle_maximize`.
-                crate::components::window_controls::toggle_maximize(window);
-            }
-        })
-        // Note: on Windows/Linux we do NOT register `WindowControlArea::Drag`
-        // on the outer `#tabbar` container itself. In GPUI 0.3,
-        // `on_hit_test_window_control` scans `window_control_hitboxes` in
-        // paint order (parent first) against `mouse_hit_test.ids`; placing
-        // `Drag` on the parent would either swallow tab clicks (if tabs use
-        // `block_mouse_except_scroll`) or block wheel scrolling over tabs (if
-        // tabs use `occlude`). Instead, the trailing `flex_1` spacer inside
-        // `#tabbar-scroll` registers `WindowControlArea::Drag` + `.occlude()`,
-        // so empty tab-bar space drags natively while tabs stay both
-        // clickable and wheel-scrollable.
-        // --- Scrollable tabs layer -----------------------------------------
-        // Occupies the full tab-bar width but is inset on the right by
-        // `right_reserve` so its scrollable content never slides under the
-        // pinned `+` / window-control buttons. On macOS it is also inset on
-        // the left (animated) to clear the traffic lights.
-        //
-        // `overflow_x_scroll` enables horizontal scrolling; GPUI's default
-        // `restrict_scroll_to_axis: false` means a vertical mouse-wheel delta
-        // is automatically translated into horizontal scroll when only the x
-        // axis is scrollable, so the user gets horizontal scrolling without
-        // holding Shift. `overflow_y_hidden` clips any vertical overflow
-        // (e.g. tab close-button hit areas) without enabling y-axis scroll.
-        // --- Tabs strip: pinned Home on the far left + scrollable tabs ------
-        // Outer strip animates left inset on macOS to clear traffic lights and
-        // is inset on the right by `right_reserve` to clear `+` and window
-        // controls. Inside it, the Home tab is pinned flush-left outside the
-        // horizontal scroll viewport so it stays reachable no matter how many
-        // terminal tabs are open.
-        .child({
-            let home_tab = tabs.iter().find(|t| t.kind == TabKind::Home);
-            let scroll_tabs: Vec<Tab> = tabs
-                .iter()
-                .filter(|t| t.kind != TabKind::Home)
-                .cloned()
-                .collect();
+    #[core::prelude::v1::test]
+    fn compute_tab_insert_index_uses_static_midpoints() {
+        let widths = [(1, 168.0), (2, 168.0), (3, 168.0)];
 
-            div()
-                .id("tabbar-strip")
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(left_inset)
-                .right(right_reserve)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .py_1()
-                .pl_1()
-                // Compact brand logo on Windows/Linux pinned right before Home.
-                .when(cfg!(not(target_os = "macos")), |el| {
-                    el.child(
-                        div()
-                            .id("tabbar-brand-logo")
-                            .h_full()
-                            .pl_2()
-                            .pr_1p5()
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .window_control_area(WindowControlArea::Drag)
-                            .occlude()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_: &MouseDownEvent, window, _cx| {
-                                    crate::components::window_controls::start_window_move(window);
-                                },
-                            )
-                            .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, _| {
-                                if event.click_count == 2 {
-                                    crate::components::window_controls::toggle_maximize(window);
-                                }
-                            })
-                            .child(
-                                img("app-icon.png")
-                                    .size(px(20.0))
-                                    .rounded(px(5.0))
-                                    .flex_shrink_0(),
-                            ),
-                    )
-                })
-                // Always-left pinned Home tab + subtle vertical separator.
-                .when_some(home_tab, |el, tab| {
-                    let is_active = tab.id == active_tab_id;
-                    el.child(render_tab_chip(tab, is_active, handle, &on_close))
-                        .child(
-                            div()
-                                .w_px()
-                                .h(px(16.0))
-                                .mx_0p5()
-                                .flex_shrink_0()
-                                .bg(rgb(border())),
-                        )
-                })
-                // Horizontally scrollable non-Home tabs with spring enter /
-                // smooth collapse-out close animations + trailing drag strip.
-                .child(AnimatedScrollTabs {
-                    tabs: scroll_tabs,
-                    active_tab_id,
-                    handle: handle.clone(),
-                    on_close: on_close.clone(),
-                })
-        })
-        // --- Pinned right layer --------------------------------------------
-        // `+` button and (on Windows/Linux) window controls, absolutely
-        // positioned at the right edge on a higher paint layer than the
-        // scrollable tabs, so they are always visible regardless of scroll
-        // position.
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .right_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .gap_1()
-                .pr_1()
-                .py_1()
-                .bg(rgb(bg_tab_bar()))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_mouse_up(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(
-                    Button::new("tab-add")
-                        .tab()
-                        .centered(true)
-                        .child(
-                            svg()
-                                .path("icons/plus.svg")
-                                .size_4()
-                                .text_color(rgb(text_muted())),
-                        )
-                        .h_9()
-                        .w_9()
-                        .border_0()
-                        .px_0()
-                        .text_sm()
-                        // Block the tab-bar drag region beneath the `+`
-                        // button so clicking it opens the command palette
-                        // instead of starting a window drag on Windows/Linux.
-                        .occlude_mouse()
-                        .on_click(move |_e, w, cx| {
-                            h.update(cx, |app, cx| {
-                                let cmd = app.app_ctx.command_palette.clone();
-                                cmd.update(cx, |cmd, cx| {
-                                    cmd.open(w, cx);
-                                });
-                                cx.notify();
-                            });
-                        }),
-                )
-                .when(HAS_CLIENT_CONTROLS, |el| {
-                    el.child(WindowControls::new("main").with_aux_buttons(true))
-                }),
-        )
+        assert_eq!(compute_tab_insert_index(&widths, None, -10.0), 0);
+        assert_eq!(compute_tab_insert_index(&widths, None, 80.0), 0);
+        assert_eq!(compute_tab_insert_index(&widths, None, 90.0), 1);
+        assert_eq!(compute_tab_insert_index(&widths, None, 260.0), 2);
+        assert_eq!(compute_tab_insert_index(&widths, None, 500.0), 3);
+
+        assert_eq!(compute_tab_insert_index(&widths, Some(1), 50.0), 0);
+        assert_eq!(compute_tab_insert_index(&widths, Some(1), 100.0), 1);
+        assert_eq!(compute_tab_insert_index(&widths, Some(1), 300.0), 2);
+    }
+
+    #[core::prelude::v1::test]
+    fn unified_flip_glide_animates_both_tab_reorder_and_pane_detach() {
+        let mut state = AnimatedTabStripState::default();
+        let tabs = vec![mk_tab(1, TabKind::Terminal), mk_tab(2, TabKind::Terminal)];
+        // Place test timestamps in the past so `SPRING_TACTILE.run(start_at, ...)`
+        // sees positive wall-clock elapsed time when settling the preview slot.
+        let t0 = Instant::now() - Duration::from_secs(2);
+        let dur = Duration::from_millis(200);
+
+        let (_, anim) = state.sync_and_step(&tabs, None, t0, dur, dur, dur);
+        assert!(!anim);
+
+        // 1) Tab reorder: drag tab 1 past tab 2 -> tab 2 glides left (+172 -> 0).
+        let reorder = TabBarDragPreview {
+            drag: SessionDrag::tab(1, TabKind::Terminal, "Tab-1"),
+            insert_index: 1,
+        };
+        let (d, anim) = state.sync_and_step(&tabs, Some(&reorder), t0, dur, dur, dur);
+        assert!(anim);
+        let tab2 = d.iter().find(|(s, _)| s.id == 2).unwrap().0.x_offset_cur;
+        assert!((tab2 - 172.0).abs() < 1e-3);
+
+        // Settle back to steady.
+        let t1 = t0 + Duration::from_millis(300);
+        let _ = state.sync_and_step(&tabs, None, t1, dur, dur, dur);
+        let t2 = t1 + Duration::from_millis(300);
+        let _ = state.sync_and_step(&tabs, None, t2, dur, dur, dur);
+
+        // 2) Pane detach enters on the right (index 2 -> x = 344px), then moves
+        //    to the left (index 0 -> x = 0px): the synthetic pane slot itself
+        //    runs the exact same FLIP X-glide (+344 -> 0) and hands off cleanly
+        //    to the newly detached real tab id on drop.
+        let pane_drag = SessionDrag::pane(1, 99, "host-a");
+        let preview_id = pane_drag.slot_id();
+        let right = TabBarDragPreview {
+            drag: pane_drag.clone(),
+            insert_index: 2,
+        };
+        let _ = state.sync_and_step(&tabs, Some(&right), t2, dur, dur, dur);
+
+        let left = TabBarDragPreview {
+            drag: pane_drag,
+            insert_index: 0,
+        };
+        let t3 = t2 + Duration::from_millis(16);
+        let (d_left, anim_left) = state.sync_and_step(&tabs, Some(&left), t3, dur, dur, dur);
+        assert!(anim_left);
+        let px_off = d_left
+            .iter()
+            .find(|(s, _)| s.id == preview_id)
+            .unwrap()
+            .0
+            .x_offset_cur;
+        assert!((px_off - 344.0).abs() < 1e-3);
+
+        // Latch + finish glide, then verify seamless drop handoff to real tab id 42.
+        let t4 = t3 + Duration::from_millis(16);
+        let _ = state.sync_and_step(&tabs, Some(&left), t4, dur, dur, dur);
+        let t5 = t4 + Duration::from_millis(250);
+        let _ = state.sync_and_step(&tabs, Some(&left), t5, dur, dur, dur);
+
+        state.pending_detach_handoff = Some((preview_id, 0));
+        let tabs_after = vec![
+            mk_tab(42, TabKind::Terminal),
+            mk_tab(1, TabKind::Terminal),
+            mk_tab(2, TabKind::Terminal),
+        ];
+        let (d_after, _) = state.sync_and_step(&tabs_after, None, t5, dur, dur, dur);
+        let real_slot = &d_after.iter().find(|(s, _)| s.id == 42).unwrap().0;
+        assert!(
+            (real_slot.cur - 1.0).abs() < 1e-3,
+            "handoff tab must stay at full width without re-entering from 0"
+        );
+        assert!(
+            !d_after.iter().any(|(s, _)| s.id == preview_id),
+            "synthetic preview slot must be rekeyed cleanly"
+        );
+    }
 }

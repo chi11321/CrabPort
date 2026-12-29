@@ -17,7 +17,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_animation::presence::Presence;
+use gpui_animation::preset::popover::{Popover, PopoverAlign, PopoverConfig, PopoverExt};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Sizable, Size as ComponentSize};
 
@@ -25,7 +25,7 @@ use crate::color::*;
 use crate::components::list_row::mono_font;
 use crate::components::tabs::{TabPane, Tabs};
 use crate::motion::{
-    EASE_LINEAR, EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, duration_base, duration_fast,
+    EASE_FLUID, EASE_LINEAR, RADIUS_LG, RADIUS_MD, RADIUS_SM, duration_fast, duration_popover,
 };
 
 const POPOVER_ID: &str = "color-picker-popover";
@@ -526,32 +526,6 @@ impl ColorPickerPopover {
         self.emit_from_controls(window, cx);
         cx.notify();
     }
-
-    fn compute_position(anchor: Point<Pixels>, viewport: Size<Pixels>) -> Point<Pixels> {
-        let vw = f32::from(viewport.width);
-        let vh = f32::from(viewport.height);
-        let margin = 12.0;
-        let ax = f32::from(anchor.x);
-        let ay = f32::from(anchor.y);
-
-        // Open neatly aligned below-left of the right-anchored swatch, flipping
-        // above when close to the bottom edge.
-        let mut x = ax - POPOVER_W + 24.0;
-        let mut y = ay + 18.0;
-        if x + POPOVER_W + margin > vw {
-            x = (vw - POPOVER_W - margin).max(margin);
-        }
-        if x < margin {
-            x = margin;
-        }
-        if y + POPOVER_H + margin > vh {
-            y = (ay - POPOVER_H - 14.0).max(margin);
-        }
-        if y < margin {
-            y = margin;
-        }
-        Point::new(px(x), px(y))
-    }
 }
 
 impl Default for ColorPickerPopover {
@@ -625,21 +599,29 @@ fn render_picker_input_shell(
 
 impl Render for ColorPickerPopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let presence =
-            Presence::new(POPOVER_ID, self.open, duration_base(), EASE_STANDARD).sample(window, cx);
-        if !presence.is_mounted() {
+        let popover = Popover::new(
+            POPOVER_ID,
+            self.open,
+            self.anchor,
+            PopoverConfig::below(size(px(POPOVER_W), px(POPOVER_H)))
+                .align(PopoverAlign::End)
+                .align_offset(px(24.0))
+                .viewport_margin(px(12.0))
+                .gap_below(px(18.0))
+                .gap_above(px(14.0))
+                .duration(duration_popover())
+                .transition(EASE_FLUID),
+        )
+        .sample(window, cx);
+        if !popover.is_mounted() {
             if self.anchor.take().is_some() {
                 Tabs::cleanup_animation(&ElementId::Name(FORMAT_TABS_ID.into()), 2);
             }
             return div().absolute().size_0().into_any_element();
         }
-        let Some(anchor) = self.anchor else {
-            return div().absolute().size_0().into_any_element();
-        };
 
         let open = self.open;
         let inputs = self.ensure_inputs(window, cx);
-        let pos = Self::compute_position(anchor, window.viewport_size());
 
         let (r, g, b, a) = self.current_rgba();
         let current_col = parts_to_rgba(r, g, b, a);
@@ -818,22 +800,17 @@ impl Render for ColorPickerPopover {
                 .absolute()
                 .size_0(),
             )
-            // Floating color picker card (plain opacity fade)
+            // Floating color picker card (non-scaling directional-slide popover)
             .child(
                 div()
                     .id(panel_id)
-                    .absolute()
-                    .left(pos.x)
-                    .top(pos.y)
-                    .w(px(POPOVER_W))
-                    .h(px(POPOVER_H))
+                    .with_popover(popover)
                     .p_3()
                     .rounded(RADIUS_LG)
                     .bg(command_bg_rgba())
                     .border_1()
                     .border_color(command_border_rgba())
                     .shadow_lg()
-                    .opacity(presence.progress)
                     .overflow_hidden()
                     .flex()
                     .flex_col()
