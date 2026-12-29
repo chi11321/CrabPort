@@ -32,13 +32,19 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_component::scroll::{Scrollbar, ScrollbarShow};
+use gpui_animation::preset::popover::{
+    Popover, PopoverAlign, PopoverConfig, PopoverExt, PopoverSample,
+};
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
+use crate::components::scroll::ScrollbarOverlay;
 use crate::color::*;
+use crate::components::list_row::mono_font;
 use crate::layouts::toolbar::color_accent;
-use crate::motion::{EASE_STANDARD, RADIUS_LG, RADIUS_SM, duration_base, duration_fast};
+use crate::motion::{
+    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_SM, duration_fast, duration_popover,
+};
 use crabport_sftp::TransferControl;
 use crabport_terminal::terminal::SftpTransferKind;
 
@@ -47,10 +53,6 @@ const MAX_RECORDS: usize = 200;
 /// Hard cap on simultaneous job rows — a runaway caller can't grow the panel
 /// without bound. Transfers past the cap still run; they just aren't listed.
 const MAX_JOBS: usize = 32;
-/// Pop-in/out animation duration. Must match the `transition_when_else`
-/// duration in `render_panel` so the dismiss timer clears state at the right
-/// moment.
-const DISMISS_MS: u64 = 180;
 
 /// Panel width in px. Wide enough for a two-line job row with two trailing
 /// buttons, narrow enough to read as a popover anchored to the toolbar.
@@ -118,9 +120,6 @@ pub struct TransferCenter {
     /// Where to anchor the panel (button's window-relative position).
     anchor: Option<Point<Pixels>>,
     open: bool,
-    /// Monotonic counter bumped on every show/hide so stale dismiss tasks
-    /// don't clobber a freshly-shown panel.
-    generation: u64,
     /// Id source for [`TransferJob`]s.
     next_id: u64,
 }
@@ -133,7 +132,6 @@ impl TransferCenter {
             scroll_handle: VirtualListScrollHandle::new(),
             anchor: None,
             open: false,
-            generation: 0,
             next_id: 1,
         }
     }
@@ -229,39 +227,29 @@ impl TransferCenter {
 
     /// Show the panel at `anchor`, replacing any currently-showing one.
     pub fn show(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
         self.anchor = Some(anchor);
         self.open = true;
-        gpui_animation::reset_transition(&ElementId::Name("sftp-transfer-panel".into()));
         cx.notify();
     }
 
-    /// Begin the dismiss animation. After [`DISMISS_MS`] the anchor is
-    /// dropped so the panel no longer captures renders.
+    /// Begin the fade-out dismiss animation.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         if !self.open {
             return;
         }
-        self.generation = self.generation.wrapping_add(1);
-        let dismiss_gen = self.generation;
         self.open = false;
         cx.notify();
-
-        let entity = cx.entity().downgrade();
-        cx.spawn(async move |_this, cx| {
-            smol::Timer::after(std::time::Duration::from_millis(DISMISS_MS)).await;
-            let _ = entity.update(cx, |this, cx| {
-                if this.generation == dismiss_gen {
-                    this.anchor = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Dismiss any open popover anchor immediately when the macOS main window
+    /// closes to the Dock while keeping active transfer jobs & history intact.
+    pub fn prepare_for_background(&mut self) {
+        self.open = false;
+        self.anchor = None;
     }
 
     /// Number of records currently held.
@@ -276,16 +264,30 @@ impl TransferCenter {
 }
 
 impl Render for TransferCenter {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Retire completed jobs before the anchor check so a finished job is
         // filed into history even while the panel is closed.
         self.retire_finished();
 
-        let Some(anchor) = self.anchor else {
+        let popover = Popover::new(
+            "sftp-transfer-panel",
+            self.open,
+            self.anchor,
+            PopoverConfig::below(size(px(PANEL_W), px(PANEL_H)))
+                .align(PopoverAlign::Start)
+                .align_offset(px(12.0))
+                .viewport_margin(px(10.0))
+                .gap_below(px(20.0))
+                .gap_above(px(14.0))
+                .duration(duration_popover())
+                .transition(EASE_FLUID),
+        )
+        .sample(window, cx);
+        if !popover.is_mounted() {
+            self.anchor = None;
             return div().into_any_element();
-        };
+        }
         let open = self.open;
-        let viewport = _window.viewport_size();
         let entity = cx.entity().downgrade();
         let active = self.jobs.len();
 
@@ -340,54 +342,36 @@ impl Render for TransferCenter {
             .track_scroll(&scroll_handle);
             div()
                 .relative()
+                .w_full()
                 .flex_1()
                 .min_h_0()
                 .child(list)
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .bottom_0()
-                        .w(px(10.0))
-                        .child(
-                            Scrollbar::vertical(&scroll_handle)
-                                .scrollbar_show(ScrollbarShow::Hover),
-                        ),
-                )
+                .child(ScrollbarOverlay::vertical(
+                    "sftp-transfer-center-scrollbar",
+                    scroll_handle.clone(),
+                ))
                 .into_any_element()
         };
 
-        render_panel(anchor, open, body, active, viewport, entity).into_any_element()
+        render_panel(popover, open, body, active, entity).into_any_element()
     }
 }
 
-/// Render the panel. Anchored to `anchor` (the trigger's position), clamped
-/// to stay inside the window.
+/// Render the transfer panel anchored near the clicked trigger using
+/// `gpui_animation::preset::popover` (opacity fade + directional vertical
+/// slide without scaling).
 fn render_panel(
-    anchor: Point<Pixels>,
+    popover: PopoverSample,
     open: bool,
     body: AnyElement,
     active: usize,
-    viewport: Size<Pixels>,
     entity: WeakEntity<TransferCenter>,
 ) -> impl IntoElement {
     let overlay_id = ElementId::Name("sftp-transfer-overlay".into());
     let panel_id = ElementId::Name("sftp-transfer-panel".into());
 
-    let mut x = f32::from(anchor.x);
-    let mut y = f32::from(anchor.y) + 28.0; // below the trigger
-    // Flip left when the panel would overflow the right edge.
-    if x + PANEL_W > f32::from(viewport.width) {
-        x = (f32::from(anchor.x) - PANEL_W).max(0.0);
-    }
-    // Flip up when it would overflow the bottom edge.
-    if y + PANEL_H > f32::from(viewport.height) {
-        y = (f32::from(anchor.y) - PANEL_H - 4.0).max(0.0);
-    }
-
     div()
-        .id(overlay_id.clone())
+        .id(overlay_id)
         .absolute()
         .top_0()
         .left_0()
@@ -400,40 +384,18 @@ fn render_panel(
                 })
             }
         })
-        .with_transition(overlay_id)
-        .transition_when_else(
-            open,
-            duration_base(),
-            EASE_STANDARD,
-            |el| el.bg(rgba(0x00000000)),
-            |el| el.bg(rgba(0x00000000)),
-        )
         .child(
             div()
-                .id(panel_id.clone())
-                .absolute()
-                .top(px(y))
-                .left(px(x))
-                .w(px(PANEL_W))
-                .h(px(PANEL_H))
+                .id(panel_id)
+                .with_popover(popover)
                 .flex()
                 .flex_col()
-                .bg(rgb(bg_base()))
+                .bg(rgb(command_bg()))
                 .border_1()
-                .border_color(rgb(border()))
+                .border_color(rgb(command_border()))
                 .rounded(RADIUS_LG)
                 .shadow_lg()
                 .overflow_hidden()
-                .opacity(0.0)
-                .mt(px(-4.0))
-                .with_transition(panel_id)
-                .transition_when_else(
-                    open,
-                    duration_base(),
-                    EASE_STANDARD,
-                    |el| el.opacity(1.0).mt_0(),
-                    |el| el.opacity(0.0).mt(px(-4.0)),
-                )
                 .when(open, |el| {
                     el.on_click(|_e, _w, cx| {
                         cx.stop_propagation();
@@ -539,6 +501,7 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
 
     div()
         .relative()
+        .w_full()
         .h(px(JOB_ROW_HEIGHT))
         .px_3()
         .border_b_1()
@@ -548,6 +511,7 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
         .justify_center()
         .child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -690,6 +654,7 @@ fn render_history_row(idx: usize, record: TransferRecord) -> impl IntoElement {
 
     div()
         .id(ElementId::Name(format!("history-row-{}", idx).into()))
+        .w_full()
         .h(px(RECORD_ROW_HEIGHT))
         .flex()
         .flex_row()
@@ -713,23 +678,34 @@ fn render_history_row(idx: usize, record: TransferRecord) -> impl IntoElement {
                 .text_color(rgb(text_muted()))
                 .min_w_0()
                 .flex_1()
-                .truncate()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
                 .child(message),
         )
+        // Right-aligned timestamp + success/failure icon cluster.
         .child(
             div()
-                .text_xs()
                 .flex_shrink_0()
-                .text_color(rgb(text_muted()))
-                .child(time_label),
-        )
-        // Trailing status: check / cross icon instead of "Success" / "Failed".
-        .child(
-            svg()
-                .path(status_icon)
-                .size(px(13.0))
-                .flex_shrink_0()
-                .text_color(rgb(status_color)),
+                .ml_auto()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_xs()
+                        .text_color(rgb(text_muted()))
+                        .child(time_label),
+                )
+                .child(
+                    svg()
+                        .path(status_icon)
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(status_color)),
+                ),
         )
 }
 
@@ -743,6 +719,7 @@ fn kind_icon(kind: SftpTransferKind) -> (&'static str, u32) {
         SftpTransferKind::Edit => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_green()),
         SftpTransferKind::Delete => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_red()),
         SftpTransferKind::Mkdir => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_yellow()),
+        SftpTransferKind::Navigate => ("icons/folder.svg", term_red()),
     }
 }
 

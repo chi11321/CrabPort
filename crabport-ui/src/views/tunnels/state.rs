@@ -275,7 +275,7 @@ impl TunnelRegistry {
 
 /// A snapshot of a tunnel for UI rendering. Owned by the view, not the
 /// registry, so it can be passed around without holding the lock.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TunnelView {
     pub id: i64,
     pub name: String,

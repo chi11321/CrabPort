@@ -18,8 +18,8 @@ use crate::app::CrabportApp;
 pub trait GroupRenameView: Sized {
     /// Borrow the shared rename state.
     fn group_rename(&mut self) -> &mut GroupRenameState;
-    /// Borrow the app entity (for persisting the rename).
-    fn app_entity(&self) -> &Entity<CrabportApp>;
+    /// Upgrade the weak handle to the owning app entity (for persisting the rename).
+    fn app_entity(&self) -> Option<Entity<CrabportApp>>;
 }
 
 /// Shared inline-rename state. Embedded in each collection view to avoid
@@ -56,8 +56,9 @@ impl GroupRenameState {
             cx.subscribe(
                 &entity,
                 |this, _input, event: &gpui_component::input::InputEvent, cx| {
-                    if let gpui_component::input::InputEvent::PressEnter { .. } = event {
-                        let app = this.app_entity().clone();
+                    if let gpui_component::input::InputEvent::PressEnter { .. } = event
+                        && let Some(app) = this.app_entity()
+                    {
                         this.group_rename().commit(&app, cx);
                     }
                 },

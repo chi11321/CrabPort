@@ -46,6 +46,7 @@ use crate::views::terminal::runs::build_runs;
 use crate::views::terminal::selection::*;
 
 pub mod connection_overlay;
+pub mod disk_popover;
 pub mod search;
 pub mod split;
 pub mod toolbar;
@@ -64,6 +65,7 @@ mod selection;
 /// shared `Arc`s, so a snapshot taken with [`TerminalView::agent_handles`]
 /// keeps working without an entity read, and keeps pointing at the session
 /// that was current when it was taken.
+#[derive(Clone)]
 pub struct AgentTerminalHandles {
     /// The session's grid + input/output plumbing (dump, write, exec,
     /// SFTP).
@@ -130,6 +132,9 @@ pub struct TerminalView {
     render_cache: SharedRenderCache,
     /// Set by data/status; consumed by the ~120Hz frame pump.
     needs_repaint: Arc<AtomicBool>,
+    /// True while the main macOS window is closed (app parked in background).
+    /// Suppresses frame-pump UI notifications until a new window re-attaches.
+    in_background: Arc<AtomicBool>,
     bindings: Vec<keybind::Binding>,
     pending_paste: bool,
     pending_copy: bool,
@@ -197,6 +202,10 @@ pub struct TerminalView {
     /// `close_pane`, which collapses the split — or closes the tab when this
     /// was the last pane (#89).
     on_close_request: Option<Rc<dyn Fn(&mut App)>>,
+    /// Invoked whenever the user directly types, commits IME text, or pastes
+    /// bytes into this pane. Used by `CrabportApp` to broadcast input to
+    /// sibling panes when tab-scoped sync input is enabled.
+    on_user_input: Option<Rc<dyn Fn(&[u8], &mut App)>>,
     /// Invoked when the user right-clicks inside the terminal pane.
     /// Receives the click position (window-relative pixels) and the pane
     /// id, so the app can show a context menu with Copy/Paste/etc. actions
@@ -581,6 +590,7 @@ impl TerminalView {
         }
 
         let needs_repaint = Arc::new(AtomicBool::new(true));
+        let in_background = Arc::new(AtomicBool::new(false));
         // `is_focused` is created here (rather than only in the struct
         // literal) so it can be captured by the paint closure. Read to render
         // a solid cursor when focused vs. a hollow outline when not focused.
@@ -591,7 +601,7 @@ impl TerminalView {
         // the constructor-only ~120 Hz frame pump, which survives
         // reconnects and is therefore spawned exactly once here.
         Self::spawn_backend_listeners(&session, &overlay, &needs_repaint, cx);
-        Self::spawn_frame_pump(&overlay, &needs_repaint, cx);
+        Self::spawn_frame_pump(&overlay, &needs_repaint, &in_background, cx);
 
         // Shared atomics for the terminal grid scroll state. These are kept
         // fresh by the prepaint loop (`display_offset_atomic`, …) and are also
@@ -621,6 +631,7 @@ impl TerminalView {
             selection: Arc::new(Mutex::new(None)),
             render_cache: Arc::new(Mutex::new(RenderCache::default())),
             needs_repaint,
+            in_background,
             bindings: keybind::default_bindings(),
             pending_paste: false,
             pending_copy: false,
@@ -648,6 +659,7 @@ impl TerminalView {
             on_focused: None,
             on_split_request: None,
             on_close_request: None,
+            on_user_input: None,
             on_context_menu: None,
             sftp_progress: None,
             on_sftp_progress_changed: None,
@@ -814,6 +826,7 @@ impl TerminalView {
                             crabport_terminal::terminal::SftpTransferKind::Edit => "Edit",
                             crabport_terminal::terminal::SftpTransferKind::Delete => "Delete",
                             crabport_terminal::terminal::SftpTransferKind::Mkdir => "Mkdir",
+                            crabport_terminal::terminal::SftpTransferKind::Navigate => "Navigate",
                         };
                         overlay_c.lock().log(level, format!("{prefix}: {message}"));
                         // Clear the live progress indicator — the transfer
@@ -1020,16 +1033,51 @@ impl TerminalView {
             // kept waking every terminal tab forever.
             let mut fade_rx = session_wakeup;
             cx.spawn(async move |_this, cx| {
-                while !overlay_fade.lock().fade_out_started {
+                loop {
+                    let (is_connected, is_local, already_fading, is_hidden) = {
+                        let ov = overlay_fade.lock();
+                        (
+                            ov.status == RemoteStatus::Connected,
+                            ov.status == RemoteStatus::Local,
+                            ov.fade_out_started,
+                            ov.hidden,
+                        )
+                    };
+                    if is_hidden {
+                        return;
+                    }
+                    if is_connected || is_local || already_fading {
+                        // Remote sessions dwell briefly on "✓ Connected" so the
+                        // user sees the confirmation before the 360ms dissolve
+                        // and right-panel glide-in start together in lockstep.
+                        // Local terminals fade out right away.
+                        if is_connected && !already_fading {
+                            smol::Timer::after(std::time::Duration::from_millis(180)).await;
+                            let mut ov = overlay_fade.lock();
+                            if ov.status != RemoteStatus::Connected || ov.hidden {
+                                continue;
+                            }
+                            ov.fade_out_started = true;
+                            drop(ov);
+                            dirty_fade.store(true, Ordering::Release);
+                            let _ = fade_entity.update(cx, |_, cx| cx.notify());
+                        }
+                        smol::Timer::after(std::time::Duration::from_millis(380)).await;
+                        let mut ov = overlay_fade.lock();
+                        if !ov.fade_out_started {
+                            continue;
+                        }
+                        ov.mark_hidden();
+                        drop(ov);
+                        dirty_fade.store(true, Ordering::Release);
+                        let _ = fade_entity.update(cx, |_, cx| cx.notify());
+                        return;
+                    }
                     if fade_rx.recv().await.is_err() {
                         // Backend gone; nothing left to fade.
                         return;
                     }
                 }
-                smol::Timer::after(std::time::Duration::from_millis(600)).await;
-                overlay_fade.lock().mark_hidden();
-                dirty_fade.store(true, Ordering::Release);
-                let _ = fade_entity.update(cx, |_, cx| cx.notify());
             })
             .detach();
         }
@@ -1044,23 +1092,25 @@ impl TerminalView {
     fn spawn_frame_pump(
         overlay: &SharedOverlayState,
         needs_repaint: &Arc<AtomicBool>,
+        in_background: &Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
         // Frame pump: at most ~120Hz, notify only when dirty.
         let dirty_pump = needs_repaint.clone();
+        let bg_pump = in_background.clone();
         let overlay_dirty_pump = overlay.clone();
         let pump_entity = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| {
-            // One full revolution per ~900ms feels close to typical web
-            // loaders. At 120Hz that's ~2π/108 rad per tick, encoded as
-            // milliradians to keep the atomic integer-friendly.
+            // One full revolution per ~1.4s feels calm and unhurried on the
+            // SSH connecting screen. At 120Hz that's ~2π/168 rad per tick,
+            // encoded as milliradians to keep the atomic integer-friendly.
             const TWO_PI_MRAD: u32 = (std::f32::consts::TAU * 1000.0) as u32;
-            const TICKS_PER_REV: u32 = 108;
+            const TICKS_PER_REV: u32 = 168;
             const STEP_MRAD: u32 = TWO_PI_MRAD / TICKS_PER_REV;
-            // Log row fade-in duration. Must match the value used in
-            // `connection_overlay::render_connection_overlay` so the repaint
-            // loop keeps ticking for exactly as long as the transition runs.
-            const LOG_FADE_MS: u128 = 320;
+            // Log row fade-in duration. Must match `LOG_ROW_FADE_IN` in
+            // `connection_overlay::render_connection_overlay` (with a little
+            // slack) so the repaint loop keeps ticking for the full transition.
+            const LOG_FADE_MS: u128 = 460;
             // The 120 Hz cadence exists for animations (the spinner, log
             // fades). Once nothing is animating the pump drops to a slow tick:
             // it no longer needs to catch anything quickly, because every
@@ -1070,9 +1120,24 @@ impl TerminalView {
             // task wakeups and overlay locks per second, forever.
             const ANIM_TICK: std::time::Duration = std::time::Duration::from_micros(8333);
             const IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+            const BACKGROUND_TICK: std::time::Duration = std::time::Duration::from_millis(500);
             let mut fast_tick = true;
             loop {
-                smol::Timer::after(if fast_tick { ANIM_TICK } else { IDLE_TICK }).await;
+                let is_bg = bg_pump.load(Ordering::Relaxed);
+                let tick = if is_bg {
+                    BACKGROUND_TICK
+                } else if fast_tick {
+                    ANIM_TICK
+                } else {
+                    IDLE_TICK
+                };
+                smol::Timer::after(tick).await;
+                if bg_pump.load(Ordering::Relaxed) {
+                    if pump_entity.upgrade().is_none() {
+                        break;
+                    }
+                    continue;
+                }
                 let ov = overlay_dirty_pump.lock();
                 // Fold the overlay-side dirty flag (set from non-gpui threads,
                 // e.g. the SSH backend pushing a host-key prompt) into the
@@ -1096,6 +1161,7 @@ impl TerminalView {
                     .logs
                     .iter()
                     .any(|e| now.duration_since(e.added_at).as_millis() < LOG_FADE_MS);
+                let fading_out = ov.is_fading_out();
                 let spinner_rotation = ov.spinner_rotation.clone();
                 drop(ov);
                 if spin {
@@ -1104,10 +1170,10 @@ impl TerminalView {
                     spinner_rotation.store(next, Ordering::Relaxed);
                     dirty_pump.store(true, Ordering::Release);
                 }
-                if logs_animating {
+                if logs_animating || fading_out {
                     dirty_pump.store(true, Ordering::Release);
                 }
-                fast_tick = spin || logs_animating;
+                fast_tick = spin || logs_animating || fading_out;
                 if dirty_pump.swap(false, Ordering::AcqRel) {
                     if pump_entity.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
@@ -1122,8 +1188,43 @@ impl TerminalView {
         self.session.monitor()
     }
 
+    /// Returns `true` once the connection overlay has either begun fading out
+    /// or is already hidden. Used by `layouts::content` to synchronize the
+    /// right-hand panel's glide-in with the overlay dissolve so the centered
+    /// "Connected" screen doesn't jump sideways while still opaque.
+    pub fn is_overlay_fading_or_hidden(&self) -> bool {
+        let ov = self.overlay.lock();
+        ov.fade_out_started || ov.hidden
+    }
+
     pub fn allow_sftp(&self) -> bool {
         self.session.allow_sftp()
+    }
+
+    /// Release all UI-only caches and window-bound subscriptions before the
+    /// macOS main window closes to the Dock, while keeping the live PTY/SSH
+    /// session intact.
+    pub fn prepare_for_background(&mut self) {
+        self.in_background.store(true, Ordering::Release);
+        self.is_focused.store(false, Ordering::Relaxed);
+        self.focus_sub = None;
+        self.applied_font_signature = None;
+        self.render_cache.lock().clear_all();
+        self.last_bounds.lock().take();
+        self.selection.lock().take();
+        self.marked_text.lock().take();
+        self.search_state = None;
+        self.search_visible = false;
+        self.search_matches.clear();
+        self.search_matches.shrink_to_fit();
+        self.search_active = None;
+    }
+
+    /// Resume UI rendering after a fresh macOS window re-attaches this live
+    /// terminal view.
+    pub fn resume_from_background(&mut self) {
+        self.in_background.store(false, Ordering::Release);
+        self.needs_repaint.store(true, Ordering::Release);
     }
 
     pub fn allow_history(&self) -> bool {
@@ -1519,6 +1620,32 @@ impl TerminalView {
         self.on_close_request = Some(Rc::new(f));
     }
 
+    /// Set the callback invoked when the user types or pastes into this pane.
+    /// Used for tab-scoped sync input broadcast across split panes.
+    pub fn set_on_user_input(&mut self, f: impl Fn(&[u8], &mut App) + 'static) {
+        self.on_user_input = Some(Rc::new(f));
+    }
+
+    /// Write bytes received from a sibling pane's sync-input broadcast.
+    /// Deliberately does NOT fire `on_user_input` so broadcasts cannot loop.
+    pub fn write_synced_bytes(&mut self, data: &[u8], cx: &mut Context<Self>) {
+        if data.is_empty() {
+            return;
+        }
+        self.session.write(data);
+        self.session.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Write user-originated input bytes to the PTY and notify the sync-input
+    /// broadcast hook (if wired).
+    fn write_user_bytes(&self, data: &[u8], cx: &mut App) {
+        self.session.write(data);
+        if let Some(cb) = self.on_user_input.clone() {
+            cb(data, cx);
+        }
+    }
+
     /// Set the callback invoked when the user right-clicks inside this
     /// terminal pane. The app uses it to show a context menu with
     /// Copy/Paste/Select-All actions scoped to this pane. The callback
@@ -1773,38 +1900,12 @@ impl TerminalView {
 
     fn copy_selected_text(session: &Arc<TerminalSession>, sel: &Selection) -> String {
         session.with_term(|term| {
-            let grid = term.grid();
-            let num_cols = grid.columns();
             // Selection rows are stored as absolute grid lines, so they stay
             // anchored to the text regardless of the current display_offset.
-            // We must NOT clamp them to the visible viewport: a selection that
-            // spans into scrollback (or that the user scrolled away from after
-            // selecting) still refers to valid grid rows and must be copied in
-            // full. The grid's ring-buffer storage covers the entire scrollback,
-            // so indexing by absolute line is always valid.
-            let (sr, er, sc, ec) = sel.range();
-            let mut result = String::new();
-            for row in sr..=er {
-                if row > sr {
-                    result.push('\n');
-                }
-                let li = alacritty_terminal::index::Line(row);
-                // `range()` normalizes sr<=er and returns (sc, ec) such that
-                // the first grid row (sr) starts at column `sc` and the last
-                // grid row (er) ends at column `ec` (inclusive), matching the
-                // visual highlight painted in the render loop. This holds for
-                // both top-down and bottom-up selections, so the column
-                // trimming logic is the same in both cases.
-                let cs = if row == sr { sc } else { 0 };
-                let ce = if row == er { ec + 1 } else { num_cols };
-                let mut line_text = String::new();
-                for col in cs..ce.min(num_cols) {
-                    let cell = &grid[li][alacritty_terminal::index::Column(col)];
-                    line_text.push(cell.c);
-                }
-                result.push_str(line_text.trim_end());
-            }
-            result
+            // `extract_selection_text` skips `WIDE_CHAR_SPACER` /
+            // `LEADING_WIDE_CHAR_SPACER` cells so CJK characters don't copy
+            // with phantom spaces between them.
+            crate::views::terminal::selection::extract_selection_text(term.grid(), sel)
         })
     }
 
@@ -1880,7 +1981,7 @@ impl TerminalView {
                         let new_query = input.read(cx).value().to_string();
                         this.on_search_query_changed(&new_query, cx);
                     }
-                    gpui_component::input::InputEvent::PressEnter { secondary } => {
+                    gpui_component::input::InputEvent::PressEnter { secondary, .. } => {
                         let dir = if *secondary {
                             search::SearchDirection::Prev
                         } else {
@@ -1899,7 +2000,7 @@ impl TerminalView {
         *self.selection.lock() = None;
         if let Some(state) = &self.search_state {
             // Focus the search input so typing goes straight into the query.
-            state.focus_handle(cx).focus(window);
+            state.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
@@ -1912,7 +2013,7 @@ impl TerminalView {
         self.search_query.clear();
         // Return keyboard focus to the terminal pane so the user can
         // resume typing immediately after closing the search.
-        self.focus_handle.focus(window);
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -2067,7 +2168,13 @@ impl Render for TerminalView {
         if self.pending_paste {
             self.pending_paste = false;
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.session.write(text.as_bytes());
+                let bytes = text.into_bytes();
+                self.session.write(&bytes);
+                if let Some(cb) = self.on_user_input.clone() {
+                    cx.defer(move |cx| {
+                        cb(&bytes, cx);
+                    });
+                }
             }
         }
         if self.pending_copy {
@@ -2082,13 +2189,10 @@ impl Render for TerminalView {
                     let num_lines = grid.screen_lines();
                     let mut result = String::new();
                     for row in 0..num_lines {
-                        let li =
-                            alacritty_terminal::index::Line(row as i32 - display_offset as i32);
-                        let mut line_text = String::new();
-                        for col in 0..num_cols {
-                            let cell = &grid[li][alacritty_terminal::index::Column(col)];
-                            line_text.push(cell.c);
-                        }
+                        let grid_row = row as i32 - display_offset as i32;
+                        let line_text = crate::views::terminal::selection::extract_row_text(
+                            grid, grid_row, 0, num_cols,
+                        );
                         let trimmed = line_text.trim_end();
                         if !trimmed.is_empty() || row + 1 < num_lines {
                             result.push_str(trimmed);
@@ -2249,12 +2353,12 @@ impl Render for TerminalView {
             .track_focus(&focus_handle)
             .key_context("CrabPortTerminal")
             .on_action(cx.listener(|this, _: &TerminalTab, _window, cx| {
-                this.session.write(b"	");
+                this.write_user_bytes(b"	", cx);
                 this.session.scroll_to_bottom();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TerminalShiftTab, _window, cx| {
-                this.session.write(b"\x1b[Z");
+                this.write_user_bytes(b"\x1b[Z", cx);
                 this.session.scroll_to_bottom();
                 cx.notify();
             }))
@@ -2321,7 +2425,7 @@ impl Render for TerminalView {
                     // opencode) is active.
                     if !event.keystroke.modifiers.platform {
                         if let Some(bytes) = encode_kitty_key(&event.keystroke) {
-                            this.session.write(&bytes);
+                            this.write_user_bytes(&bytes, cx);
                             this.session.scroll_to_bottom();
                             cx.notify();
                             cx.stop_propagation();
@@ -2355,7 +2459,7 @@ impl Render for TerminalView {
                     && let Some(ch) = event.keystroke.key_char.as_deref()
                     && !ch.is_empty()
                 {
-                    this.session.write(ch.as_bytes());
+                    this.write_user_bytes(ch.as_bytes(), cx);
                     this.session.scroll_to_bottom();
                     cx.notify();
                     cx.stop_propagation();
@@ -2396,7 +2500,7 @@ impl Render for TerminalView {
                         if composing && is_editing_key {
                             return;
                         }
-                        this.session.write(&bytes);
+                        this.write_user_bytes(&bytes, cx);
                         this.session.scroll_to_bottom();
                         cx.notify();
                         // Stop propagation so the platform's IME input context
@@ -2442,7 +2546,7 @@ impl Render for TerminalView {
                                     )
                                 });
                             if let Some(bytes) = bytes {
-                                this.session.write(&bytes);
+                                this.write_user_bytes(&bytes, cx);
                                 this.session.scroll_to_bottom();
                                 cx.notify();
                                 // Stop propagation so the platform's IME input
@@ -2817,6 +2921,8 @@ impl Render for TerminalView {
                                 let _ = shaped.paint(
                                     point(bounds.origin.x, y),
                                     line_height,
+                                    TextAlign::Left,
+                                    None,
                                     window,
                                     cx,
                                 );
@@ -2880,6 +2986,8 @@ impl Render for TerminalView {
                             let _ = shaped.paint(
                                 point(cb.origin.x, cb.origin.y),
                                 line_height,
+                                TextAlign::Left,
+                                None,
                                 window,
                                 cx,
                             );
@@ -2908,7 +3016,7 @@ impl Render for TerminalView {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .on_scroll_wheel({
+                    .on_scroll({
                         let session = session_c.clone();
                         let needs_repaint = needs_repaint.clone();
                         let entity = entity.clone();
@@ -3255,17 +3363,11 @@ impl Render for TerminalView {
                 // `content_size()` math agrees with the latest font metrics.
                 scrollbar_handle.set_line_height(line_height);
                 el.child(
-                    div()
-                        .id("terminal-scrollbar-overlay")
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .bottom_0()
-                        .w(px(16.0))
-                        .child(
-                            gpui_component::scroll::Scrollbar::vertical(&scrollbar_handle)
-                                .scrollbar_show(gpui_component::scroll::ScrollbarShow::Hover),
-                        ),
+                    crate::components::scroll::ScrollbarOverlay::vertical(
+                        "terminal-scrollbar-overlay",
+                        scrollbar_handle.clone(),
+                    )
+                    .smooth(false),
                 )
             })
             // Connection overlay — shown for remote sessions (SSH / Telnet)
@@ -3398,7 +3500,7 @@ impl EntityInputHandler for TerminalView {
         // The range is ignored — the terminal has no editable buffer, so we
         // always insert at the cursor regardless of what the platform passes.
         if !text.is_empty() {
-            self.session.write(text.as_bytes());
+            self.write_user_bytes(text.as_bytes(), cx);
             self.session.scroll_to_bottom();
         }
         let had_marked = self.marked_text.lock().take().is_some();

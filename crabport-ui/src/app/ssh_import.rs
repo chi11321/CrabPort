@@ -101,6 +101,7 @@ impl CrabportApp {
         let result = AppState::store(cx).lock().import_ssh_hosts(&output.records);
         match result {
             Ok(summary) => {
+                AppState::invalidate_groups(cx);
                 // Refresh from SQLite so ordering and all preserved fields match
                 // the committed transaction exactly; importing never connects.
                 if let Ok(hosts) = AppState::store(cx).lock().hosts() {

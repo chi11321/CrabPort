@@ -313,7 +313,7 @@ impl CrabPortMonitor for SerialBackend {
     }
 
     fn metrics(&self) -> RemoteMetrics {
-        self.monitor.read().metrics
+        self.monitor.read().metrics.clone()
     }
 }
 

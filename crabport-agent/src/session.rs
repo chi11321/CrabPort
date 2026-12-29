@@ -18,6 +18,24 @@ use crabport_sftp::FileEntry;
 use crabport_ssh::{TunnelKind, TunnelManager};
 use crabport_terminal::terminal::{BackendEvent, ExecCallback, ExecCancel, ExecOutput};
 
+/// Metadata for one terminal pane attached to the current tab/window.
+/// Exposed to the model via `terminal_list` and injected into the system
+/// prompt when multiple panes are open in the same tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalDescriptor {
+    /// Stable pane id string (e.g. `"1"`, `"2"`).
+    pub id: String,
+    /// Human-readable label (e.g. `"root@10.0.0.2"` or `"Local"`).
+    pub label: String,
+    /// Last-reported shell working directory, if known.
+    pub cwd: Option<String>,
+    /// Whether this pane currently has focus in the tab.
+    pub is_active: bool,
+    pub allow_exec_capture: bool,
+    pub allow_sftp: bool,
+    pub allow_tunnels: bool,
+}
+
 /// Snapshot of one Tunnels-page config, scoped by the UI to the session's
 /// host. The agent reports these and may start/stop/delete them; it never
 /// sees another host's (let alone another terminal's) tunnels.
@@ -155,4 +173,25 @@ pub trait AgentSession: Send + Sync {
     fn registry_open(&self, _config_id: i64) {}
     fn registry_close(&self, _config_id: i64) {}
     fn registry_delete(&self, _config_id: i64) {}
+
+    /// All terminal panes currently open in this window/tab, in layout order.
+    /// Single-pane or non-UI sessions may return an empty vec.
+    fn list_terminals(&self) -> Vec<TerminalDescriptor> {
+        Vec::new()
+    }
+
+    /// Resolve an optional `terminal` target argument (pane id or host label)
+    /// into the corresponding [`AgentSession`].
+    ///
+    /// - `Ok(None)` means "use `self` (the active/default terminal)".
+    /// - `Ok(Some(session))` routes the tool call to that specific pane.
+    /// - `Err(message)` refuses the call with an actionable explanation.
+    fn target_session(&self, target: Option<&str>) -> Result<Option<Arc<dyn AgentSession>>, String> {
+        match target.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(t) => Err(format!(
+                "Unknown terminal '{t}': only one terminal is attached to this session."
+            )),
+        }
+    }
 }

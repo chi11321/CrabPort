@@ -28,11 +28,7 @@ use crate::components::button::Button;
 pub fn render_sidebar_window(sidebar: impl IntoElement, content: impl IntoElement) -> Div {
     div()
         .size_full()
-        // macOS: leave the root transparent so the window's vibrancy layer
-        // reads through the sidebar (which paints a translucent tint). The
-        // content pane caller supplies an opaque background to mask vibrancy
-        // outside the sidebar.
-        .when(cfg!(not(target_os = "macos")), |el| el.bg(rgb(bg_base())))
+        .bg(bg_base_rgba())
         .flex()
         .flex_row()
         .relative()
@@ -44,7 +40,6 @@ pub fn render_sidebar_window(sidebar: impl IntoElement, content: impl IntoElemen
                 .h_full()
                 .overflow_hidden()
                 .relative()
-                .when(cfg!(target_os = "macos"), |el| el.bg(opaque_base_bg()))
                 .child(content)
                 // Top drag strip (Windows/Linux only), scoped to the
                 // content pane so the sidebar stays fully interactive.
@@ -132,27 +127,28 @@ pub fn render_tab_sidebar(
         .w(width)
         .flex_shrink_0()
         .border_r_1()
-        .border_color(rgb(border()))
-        .bg(sidebar_bg_color())
+        .border_color(border_rgba())
+        .bg(bg_sidebar_rgba())
         .flex()
         .flex_col()
-        .pt(px(if cfg!(target_os = "macos") { 44.0 } else { 8.0 }))
+        .pt(px(if cfg!(target_os = "macos") { 44.0 } else { 10.0 }))
         .px_2()
-        .gap_2()
+        .gap_1()
         .children(entries.into_iter().enumerate().map(|(i, entry)| {
             let is_selected = i == selected_idx;
             let on_select = on_select.clone();
             let mut btn = Button::new(entry.id)
                 .tab()
-                .bg(tab_btn_bg_color())
+                .bg(tab_btn_bg())
+                .bg_selected(surface_active())
                 .selected(is_selected)
                 .child(entry.label)
                 .on_click(move |_e, w, cx| {
                     on_select(i, w, cx);
                 })
-                .h_9()
+                .h_8()
                 .border_0()
-                .px_2()
+                .px_2p5()
                 .text_sm()
                 .justify_start()
                 // Block the top drag strip (see `render_sidebar_window`)

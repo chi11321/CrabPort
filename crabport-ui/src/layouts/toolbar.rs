@@ -34,6 +34,7 @@
 //! each prefixed with a checkmark when the slot is currently visible.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
@@ -42,11 +43,170 @@ use rust_i18n::t;
 
 use crate::color::*;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
-use crate::motion::{EASE_OUT, duration_slow};
+use crate::components::list_row::mono_font;
+use crate::motion::{SPRING_SMOOTH, duration_drawer, speed_multiplier};
 
-pub const TOOLBAR_HEIGHT: f32 = 36.0;
-pub const BAR_WIDTH: f32 = 80.0;
-pub const BAR_HEIGHT: f32 = 6.0;
+pub const TOOLBAR_HEIGHT: f32 = 28.0;
+pub const BAR_WIDTH: f32 = 64.0;
+pub const BAR_HEIGHT: f32 = 4.0;
+
+const TOOLBAR_ITEM_ENTER_MS: f32 = 220.0;
+const TOOLBAR_ITEM_EXIT_MS: f32 = 170.0;
+const TOOLBAR_ITEM_SLIDE_PX: f32 = 20.0;
+
+struct ToolbarSlideState {
+    present: bool,
+    from: f32,
+    to: f32,
+    cur: f32,
+    started_at: Option<Instant>,
+    duration: Duration,
+    running: bool,
+}
+
+impl ToolbarSlideState {
+    fn new(present: bool) -> Self {
+        let v = if present { 1.0 } else { 0.0 };
+        Self {
+            present,
+            from: v,
+            to: v,
+            cur: v,
+            started_at: None,
+            duration: Duration::ZERO,
+            running: false,
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        if !self.running {
+            return;
+        }
+        let Some(started_at) = self.started_at else {
+            self.started_at = Some(now);
+            self.cur = self.from;
+            return;
+        };
+        let elapsed = now.saturating_duration_since(started_at);
+        if self.duration.is_zero() || elapsed >= self.duration {
+            self.cur = self.to;
+            self.running = false;
+            return;
+        }
+        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        // EaseOutCubic: responsive lift-in / smooth slide-out.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.cur = self.from + (self.to - self.from) * eased;
+    }
+}
+
+/// Animated presence wrapper for any toolbar item: slides strictly along the
+/// Y-axis — UP from below the bottom bar (`+20px → 0px`, `opacity 0 → 1`) when
+/// appearing, and DOWN out the bottom (`0px → +20px`, `opacity 1 → 0`) when
+/// disappearing, with no X-axis motion or horizontal width animation.
+#[derive(IntoElement)]
+pub struct ToolbarSlideItem {
+    id: ElementId,
+    present: bool,
+    gap_right: f32,
+    child: Option<AnyElement>,
+}
+
+impl ToolbarSlideItem {
+    pub fn new(
+        id: impl Into<ElementId>,
+        present: bool,
+        gap_right: f32,
+        child: Option<AnyElement>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            present,
+            gap_right,
+            child,
+        }
+    }
+}
+
+impl RenderOnce for ToolbarSlideItem {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let init_present = self.present;
+        let state = window.use_keyed_state(self.id, cx, |_, _| ToolbarSlideState::new(init_present));
+
+        let (p, running) = {
+            let idle = {
+                let r = state.read(cx);
+                (!r.running && r.present == self.present).then_some(r.cur)
+            };
+            if let Some(cur) = idle {
+                (cur, false)
+            } else {
+                state.update(cx, |s, _| {
+                    let now = Instant::now();
+                    s.advance(now);
+                    if s.present != self.present {
+                        s.present = self.present;
+                        s.from = s.cur;
+                        s.to = if self.present { 1.0 } else { 0.0 };
+                        let mult = speed_multiplier();
+                        let frac = (s.to - s.from).abs().clamp(0.0, 1.0);
+                        let base_ms = if self.present {
+                            TOOLBAR_ITEM_ENTER_MS
+                        } else {
+                            TOOLBAR_ITEM_EXIT_MS
+                        };
+                        s.duration = Duration::from_secs_f32(
+                            (base_ms * mult * frac.max(0.08) / 1000.0).max(0.0),
+                        );
+                        s.started_at = if self.present && s.cur <= 0.01 {
+                            None
+                        } else {
+                            Some(now)
+                        };
+                        s.running = frac > f32::EPSILON && !s.duration.is_zero();
+                        if !s.running {
+                            s.cur = s.to;
+                        }
+                    }
+                    (s.cur.clamp(0.0, 1.0), s.running)
+                })
+            }
+        };
+
+        if running {
+            window.request_animation_frame();
+        }
+        if !self.present && p <= 0.001 && !running {
+            return div().w_0().overflow_hidden().into_any_element();
+        }
+        let Some(child) = self.child else {
+            return div().w_0().overflow_hidden().into_any_element();
+        };
+
+        let slide_y = (1.0 - p) * TOOLBAR_ITEM_SLIDE_PX;
+
+        div()
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .when(self.gap_right > 0.0, |el| el.mr(px(self.gap_right)))
+            .child(
+                div()
+                    .relative()
+                    .top(px(slide_y))
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .opacity(p)
+                    .child(child),
+            )
+            .into_any_element()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Status colors (used by the terminal concrete toolbar below)
@@ -179,22 +339,29 @@ impl ToolbarProps {
 /// (250ms EaseOutQuad), so the bar appears to react immediately instead of
 /// dawdling through the first half of the travel.
 pub fn render_toolbar(props: ToolbarProps) -> impl IntoElement {
-    // Compute the visible-element list up front so we can decide whether
-    // the toolbar should be open at all. We materialize the elements
-    // (rather than deferring to a lazy iterator) because gpui's `.children()`
-    // takes a concrete `IntoIterator` and we need a stable count for the
-    // show/hide decision anyway.
-    let mut visible: Vec<AnyElement> = Vec::new();
+    // Evaluate every slot so toggling a slot OFF in the context menu still
+    // hands its live element to `ToolbarSlideItem` while it slides smoothly
+    // down out of the toolbar.
+    let mut any_visible_slot = false;
+    let mut slot_items: Vec<AnyElement> = Vec::with_capacity(props.slots.len());
     for slot in &props.slots {
-        if !slot.visible {
-            continue;
+        let rendered = (slot.render)();
+        let is_present = slot.visible && rendered.is_some();
+        if is_present {
+            any_visible_slot = true;
         }
-        if let Some(el) = (slot.render)() {
-            visible.push(el);
-        }
+        slot_items.push(
+            ToolbarSlideItem::new(
+                ElementId::Name(format!("toolbar-slot-slide-{}", slot.id).into()),
+                is_present,
+                16.0,
+                rendered,
+            )
+            .into_any_element(),
+        );
     }
     let has_trailing = !props.trailing.is_empty();
-    let show_toolbar = !visible.is_empty() || has_trailing;
+    let show_toolbar = any_visible_slot || has_trailing;
 
     let on_toggle = props.on_toggle.clone();
     let context_menu = props.context_menu.clone();
@@ -211,31 +378,73 @@ pub fn render_toolbar(props: ToolbarProps) -> impl IntoElement {
         .with_transition("terminal-toolbar-height")
         .transition_when_else(
             show_toolbar,
-            duration_slow(),
-            EASE_OUT,
+            duration_drawer(),
+            SPRING_SMOOTH,
             |el| el.h(px(TOOLBAR_HEIGHT)),
             |el| el.h_0(),
         )
-        .bg(rgb(bg_tab_bar()))
+        .bg(bg_tab_bar_rgba())
         .border_b_1()
-        .border_color(rgb(border()))
+        .border_color(border_rgba())
         .when(show_toolbar, |el| {
+            let bar_bg = bg_tab_bar();
             el.child(
                 div()
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .h(px(TOOLBAR_HEIGHT))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px_3()
-                    .gap_4()
+                    .overflow_hidden()
+                    .font_family(mono_font())
                     .text_color(rgb(text_muted()))
-                    .children(visible)
-                    // Flexible spacer pushes the trailing cluster to the
-                    // far right edge of the toolbar.
-                    .child(div().flex_1())
-                    .children(trailing)
+                    // Base layer: left-aligned metric & progress slots (each
+                    // manages its own slide-up/down presence + trailing gap).
+                    .child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .px_3()
+                            .overflow_hidden()
+                            .children(slot_items),
+                    )
+                    // Top overlay layer: right-aligned trailing action buttons.
+                    // Pinned to the right edge above the base layer so when
+                    // horizontal space is tight, the action buttons stay fully
+                    // visible and cleanly cover the overflowing left content
+                    // instead of getting pushed off-screen.
+                    .when(has_trailing, |el| {
+                        let fade_mask = linear_gradient(
+                            90.0,
+                            linear_color_stop(rgba((bar_bg << 8) | 0x00), 0.0),
+                            linear_color_stop(rgb(bar_bg), 1.0),
+                        );
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(div().w(px(16.0)).h_full().bg(fade_mask))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .pl_1()
+                                        .pr_3()
+                                        .bg(rgb(bar_bg))
+                                        .occlude()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_3()
+                                        .children(trailing),
+                                ),
+                        )
+                    })
                     // Right-click anywhere on the toolbar opens the
                     // slot-visibility context menu. This replaces the
                     // earlier gear button — same menu, but discoverable

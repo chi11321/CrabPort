@@ -2,6 +2,7 @@
 name = "crabport-serial"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 crabport-terminal = { path = "../crabport-terminal" }

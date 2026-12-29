@@ -130,14 +130,46 @@ impl Agent {
     /// it, and the card says so without offering a decision that would do
     /// nothing.
     pub fn blocked_reason(&self, session: &dyn AgentSession, name: &str) -> Option<String> {
+        self.blocked_reason_for_args(session, name, None)
+    }
+
+    /// Like [`Self::blocked_reason`], but resolves any `terminal` argument
+    /// first so capability checks run against the *targeted* split pane rather
+    /// than only the currently focused pane.
+    pub fn blocked_reason_for_args(
+        &self,
+        session: &dyn AgentSession,
+        name: &str,
+        args: Option<&Value>,
+    ) -> Option<String> {
+        if name == "terminal_list" {
+            return None;
+        }
+        let target = args
+            .and_then(|a| a.get("terminal"))
+            .and_then(|v| v.as_str());
+        let resolved = match ToolKind::of(name) {
+            ToolKind::TerminalRead
+            | ToolKind::ExecCapture
+            | ToolKind::Run
+            | ToolKind::Tunnel
+            | ToolKind::Sftp => match session.target_session(target) {
+                Ok(override_session) => override_session,
+                Err(reason) => return Some(reason),
+            },
+            _ => None,
+        };
+        let effective: &dyn AgentSession = resolved
+            .as_deref()
+            .unwrap_or(session);
         match ToolKind::of(name) {
-            ToolKind::ExecCapture if !session.allow_exec_capture() => {
+            ToolKind::ExecCapture if !effective.allow_exec_capture() => {
                 Some(t!("ai_panel.tool_exec_unsupported").to_string())
             }
-            ToolKind::Tunnel if !session.allow_tunnels() => {
+            ToolKind::Tunnel if !effective.allow_tunnels() => {
                 Some(t!("ai_panel.tool_no_tunnel").to_string())
             }
-            ToolKind::Sftp if !session.allow_sftp() => {
+            ToolKind::Sftp if !effective.allow_sftp() => {
                 Some(t!("ai_panel.tool_no_sftp").to_string())
             }
             _ => None,
@@ -163,23 +195,43 @@ impl Agent {
 
     /// Run one approved call. `args` is the model's parsed argument object.
     pub fn run(&mut self, session: &Arc<dyn AgentSession>, name: &str, args: &Value) -> Executed {
+        if name == "terminal_list" {
+            return self.list_terminals(session);
+        }
+        let target_arg = args.get("terminal").and_then(|v| v.as_str());
+        let target_session: Arc<dyn AgentSession> = match ToolKind::of(name) {
+            ToolKind::TerminalRead
+            | ToolKind::ExecCapture
+            | ToolKind::Run
+            | ToolKind::Sftp
+            | ToolKind::Tunnel => match session.target_session(target_arg) {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => session.clone(),
+                Err(reason) => return Executed::Refused(reason),
+            },
+            _ => session.clone(),
+        };
         match ToolKind::of(name) {
-            ToolKind::TerminalRead => self.read_terminal(session, args),
+            ToolKind::TerminalRead => self.read_terminal(&target_session, args),
             ToolKind::ExecCapture => match command_arg(args) {
-                Some(command) => self.start_capture(session, &command, ExecCancel::default()),
+                Some(command) => {
+                    self.start_capture(&target_session, &command, ExecCancel::default())
+                }
                 None => Executed::Refused(t!("ai_panel.tool_bad_args").to_string()),
             },
             ToolKind::Run => match command_arg(args) {
-                Some(command) => self.start_visible_run(session, &command, ExecCancel::default()),
+                Some(command) => {
+                    self.start_visible_run(&target_session, &command, ExecCancel::default())
+                }
                 None => Executed::Refused(t!("ai_panel.tool_bad_args").to_string()),
             },
             ToolKind::Fetch => self.start_fetch(args),
             ToolKind::LocalFs => self.start_local_fs(name, args),
             ToolKind::Sftp => match name {
-                "sftp_list" => self.start_sftp_list(session, args),
-                _ => self.start_sftp_transfer(session, name, args),
+                "sftp_list" => self.start_sftp_list(&target_session, args),
+                _ => self.start_sftp_transfer(&target_session, name, args),
             },
-            ToolKind::Tunnel => self.run_tunnel(session, name, args),
+            ToolKind::Tunnel => self.run_tunnel(&target_session, name, args),
             ToolKind::Unknown => {
                 Executed::Refused(t!("ai_panel.tool_unknown", name = name).to_string())
             }
@@ -187,6 +239,41 @@ impl Agent {
     }
 
     // -- terminal tools -----------------------------------------------------
+
+    /// `terminal_list`: return a table of every terminal pane in this window.
+    fn list_terminals(&self, session: &Arc<dyn AgentSession>) -> Executed {
+        let rows: Vec<Vec<String>> = session
+            .list_terminals()
+            .into_iter()
+            .map(|term| {
+                let mut caps = Vec::new();
+                if term.allow_exec_capture {
+                    caps.push("exec");
+                }
+                if term.allow_sftp {
+                    caps.push("sftp");
+                }
+                if term.allow_tunnels {
+                    caps.push("tunnels");
+                }
+                vec![
+                    term.id,
+                    term.label,
+                    if term.is_active { "yes" } else { "no" }.to_string(),
+                    term.cwd.unwrap_or_else(|| "—".to_string()),
+                    if caps.is_empty() {
+                        "interactive".to_string()
+                    } else {
+                        caps.join(", ")
+                    },
+                ]
+            })
+            .collect();
+        Executed::Done(ToolOutcome::table(
+            &["id", "label", "active", "cwd", "capabilities"],
+            rows,
+        ))
+    }
 
     /// `terminal_read`: hand back the most recent screenful.
     fn read_terminal(&self, session: &Arc<dyn AgentSession>, args: &Value) -> Executed {
@@ -1017,5 +1104,135 @@ mod tests {
             table.rows,
             vec![vec!["a1".to_string(), "running".to_string()]]
         );
+    }
+
+    struct MockPaneSession {
+        desc: crate::session::TerminalDescriptor,
+        output: String,
+        peers: Vec<(crate::session::TerminalDescriptor, Arc<MockPaneSession>)>,
+    }
+
+    impl AgentSession for MockPaneSession {
+        fn allow_exec_capture(&self) -> bool {
+            self.desc.allow_exec_capture
+        }
+        fn allow_sftp(&self) -> bool {
+            self.desc.allow_sftp
+        }
+        fn allow_tunnels(&self) -> bool {
+            self.desc.allow_tunnels
+        }
+        fn dump_text(&self, _lines: usize) -> String {
+            self.output.clone()
+        }
+        fn list_terminals(&self) -> Vec<crate::session::TerminalDescriptor> {
+            self.peers.iter().map(|(d, _)| d.clone()).collect()
+        }
+        fn target_session(
+            &self,
+            target: Option<&str>,
+        ) -> Result<Option<Arc<dyn AgentSession>>, String> {
+            let Some(q) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            self.peers
+                .iter()
+                .find(|(d, _)| d.id == q || d.label.eq_ignore_ascii_case(q))
+                .map(|(_, s)| Some(s.clone() as Arc<dyn AgentSession>))
+                .ok_or_else(|| format!("unknown terminal {q}"))
+        }
+    }
+
+    #[test]
+    fn multi_terminal_list_and_routing() {
+        let d1 = crate::session::TerminalDescriptor {
+            id: "1".into(),
+            label: "Local".into(),
+            cwd: Some("/tmp".into()),
+            is_active: true,
+            allow_exec_capture: false,
+            allow_sftp: false,
+            allow_tunnels: false,
+        };
+        let d2 = crate::session::TerminalDescriptor {
+            id: "2".into(),
+            label: "root@db-1".into(),
+            cwd: Some("/var/lib/pg".into()),
+            is_active: false,
+            allow_exec_capture: true,
+            allow_sftp: true,
+            allow_tunnels: true,
+        };
+        let p2 = Arc::new(MockPaneSession {
+            desc: d2.clone(),
+            output: "postgres ready".into(),
+            peers: Vec::new(),
+        });
+        let p1 = Arc::new(MockPaneSession {
+            desc: d1.clone(),
+            output: "local zsh".into(),
+            peers: vec![
+                (
+                    d1.clone(),
+                    Arc::new(MockPaneSession {
+                        desc: d1.clone(),
+                        output: "local zsh".into(),
+                        peers: Vec::new(),
+                    }),
+                ),
+                (d2.clone(), p2),
+            ],
+        });
+        let session: Arc<dyn AgentSession> = p1;
+        let mut agent = Agent::new();
+
+        // `terminal_list` returns both panes as a table.
+        match agent.run(&session, "terminal_list", &serde_json::json!({})) {
+            Executed::Done(out) => {
+                let table = out.table.expect("table");
+                assert_eq!(table.rows.len(), 2);
+                assert_eq!(table.rows[0][0], "1");
+                assert_eq!(table.rows[1][1], "root@db-1");
+            }
+            _ => panic!("expected Done"),
+        }
+
+        // Default read hits active pane (#1).
+        match agent.run(
+            &session,
+            "terminal_read",
+            &serde_json::json!({"lines": 50, "purpose": "check"}),
+        ) {
+            Executed::Done(out) => assert_eq!(out.text, "local zsh"),
+            _ => panic!("expected Done"),
+        }
+
+        // Targeted read hits pane #2 by label.
+        match agent.run(
+            &session,
+            "terminal_read",
+            &serde_json::json!({"terminal": "root@db-1", "lines": 50, "purpose": "check"}),
+        ) {
+            Executed::Done(out) => assert_eq!(out.text, "postgres ready"),
+            _ => panic!("expected Done"),
+        }
+
+        // `sftp_list` is blocked on active local pane, but allowed when targeting SSH pane #2.
+        assert!(agent
+            .blocked_reason_for_args(&*session, "sftp_list", None)
+            .is_some());
+        assert!(agent
+            .blocked_reason_for_args(
+                &*session,
+                "sftp_list",
+                Some(&serde_json::json!({"terminal": "2"}))
+            )
+            .is_none());
+
+        // System prompt includes roster only when 2+ terminals are present.
+        let single = crate::prompt::system_prompt_with_terminals(std::slice::from_ref(&d1));
+        assert!(!single.contains("Terminals currently open in this window"));
+        let multi = crate::prompt::system_prompt_with_terminals(&[d1, d2]);
+        assert!(multi.contains("id=2 | root@db-1"));
     }
 }

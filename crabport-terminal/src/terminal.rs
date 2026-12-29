@@ -146,6 +146,10 @@ pub enum SftpTransferKind {
     /// Create a directory. Success is silent (the next directory refresh
     /// surfaces the new folder); failure shows "mkdir failed".
     Mkdir,
+    /// Directory navigation / listing (`canonicalize` + `read_dir`). Only
+    /// failures (e.g. permission denied on a restricted folder) surface a
+    /// toast notification.
+    Navigate,
 }
 
 /// A coarse stage in the gzip/tmp staging flow used by SFTP transfers.
@@ -449,19 +453,60 @@ pub struct CpuStats {
     pub usage_pct: f32,
 }
 
-/// Disk utilization snapshot. `used` / `total` are bytes on the *primary*
-/// disk (the one the OS boots from on the local machine, or `/` on the
-/// remote). We intentionally do not surface every mount: a typical user
-/// only cares about "how full is my main drive", and enumerating every
-/// mount on a server with many volumes would make the chip unreadable
-/// and slow to query.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DiskStats {
+/// Per-volume / per-mount disk utilization entry surfaced in the toolbar disk
+/// popover.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskEntry {
+    /// Mount point (e.g. `"/"`, `"/Volumes/SN530"`, `"C:\\"`).
+    pub mount_point: String,
+    /// Underlying device or volume label (e.g. `"/dev/sda1"`, `"Macintosh HD"`).
+    pub name: String,
     pub total: u64,
     pub used: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Disk utilization snapshot.
+///
+/// `used` and `total` hold the aggregated (summed) usage across all real,
+/// deduplicated volumes so the toolbar chip displays the combined total by
+/// default. `disks` keeps the per-volume breakdown for the toolbar disk
+/// popover, wrapped in an `Arc` so cloning [`RemoteMetrics`] on every render
+/// frame is a cheap refcount bump.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskStats {
+    pub total: u64,
+    pub used: u64,
+    pub disks: Arc<Vec<DiskEntry>>,
+}
+
+impl DiskStats {
+    /// Build an aggregated [`DiskStats`] from an already-filtered, ordered list
+    /// of volumes. Returns `None` if `disks` is empty or the summed capacity
+    /// is zero.
+    pub fn from_entries(disks: Vec<DiskEntry>) -> Option<Self> {
+        let mut total: u64 = 0;
+        let mut used: u64 = 0;
+        for d in &disks {
+            total = total.saturating_add(d.total);
+            used = used.saturating_add(d.used);
+        }
+        if total == 0 || disks.is_empty() {
+            return None;
+        }
+        Some(Self {
+            total,
+            used,
+            disks: Arc::new(disks),
+        })
+    }
+
+    /// Look up a single volume by exact mount point.
+    pub fn find_mount(&self, mount_point: &str) -> Option<&DiskEntry> {
+        self.disks.iter().find(|d| d.mount_point == mount_point)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RemoteMetrics {
     pub latency_ms: Option<u32>,
     pub memory: Option<MemoryStats>,
@@ -668,6 +713,14 @@ mod tests {
 
         // Blank rows (the rest of a short screen) never leak into the dump.
         assert!(!session.dump_text(50).contains("\n\n"));
+    }
+
+    #[test]
+    fn dump_text_skips_wide_char_spacers_for_cjk() {
+        let backend = std::sync::Arc::new(crate::pty::FailedPtyBackend::new("test".into()));
+        let session = super::TerminalSession::new(backend, 40, 5);
+        session.feed_escape("中文测试 hello\r\n".as_bytes());
+        assert_eq!(session.dump_text(10), "中文测试 hello");
     }
 
     /// The AI agent's implicit execution mode goes through
@@ -1823,11 +1876,23 @@ impl TerminalSession {
         let lines: Vec<String> = (grid.topmost_line().0..=grid.bottommost_line().0)
             .map(|row| {
                 let line = &grid[Line(row)];
-                (0..=grid.last_column().0)
-                    .map(|column| line[Column(column)].c)
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
+                let mut s = String::new();
+                for column in 0..=grid.last_column().0 {
+                    let cell = &line[Column(column)];
+                    if cell.flags.intersects(
+                        alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER
+                            | alacritty_terminal::term::cell::Flags::LEADING_WIDE_CHAR_SPACER,
+                    ) {
+                        continue;
+                    }
+                    s.push(cell.c);
+                    if let Some(extra) = cell.zerowidth() {
+                        for &zw in extra {
+                            s.push(zw);
+                        }
+                    }
+                }
+                s.trim_end().to_string()
             })
             .collect();
         let end = lines

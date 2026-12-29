@@ -83,14 +83,22 @@ pub fn focus_or_open(kind: AuxWindowKind, cx: &mut App) {
 
     // Open the window via the kind-specific constructor. We erase the root
     // view type to `AnyWindowHandle` so the registry is uniform.
-    let handle: AnyWindowHandle = match kind {
-        AuxWindowKind::Settings => crate::windows::SettingsWindow::open(cx).into(),
-        AuxWindowKind::About => crate::windows::AboutWindow::open(cx).into(),
-        AuxWindowKind::ThemeEditor => crate::windows::ThemeEditorWindow::open(cx).into(),
+    let task = match kind {
+        AuxWindowKind::Settings => crate::windows::SettingsWindow::open(cx),
+        AuxWindowKind::About => crate::windows::AboutWindow::open(cx),
+        AuxWindowKind::ThemeEditor => crate::windows::ThemeEditorWindow::open(cx),
     };
 
-    if cx.try_global::<WindowRegistry>().is_none() {
-        cx.set_global(WindowRegistry::new());
-    }
-    cx.update_global::<WindowRegistry, _>(|r, _cx| r.set(kind, handle));
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = task.await {
+            let handle: AnyWindowHandle = handle.into();
+            cx.update(|cx| {
+                if cx.try_global::<WindowRegistry>().is_none() {
+                    cx.set_global(WindowRegistry::new());
+                }
+                cx.update_global::<WindowRegistry, _>(|r, _cx| r.set(kind, handle));
+            });
+        }
+    })
+    .detach();
 }

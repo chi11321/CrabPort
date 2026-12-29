@@ -91,6 +91,7 @@ impl CrabPortTerminal for SshBackend {
         let entries = self.sftp_entries.clone();
         let cwd = self.sftp_cwd.clone();
         let sftp_session = self.sftp_session.clone();
+        let event_tx = self.event_tx.clone();
         let path = path.to_string();
         TOKIO.spawn(async move {
             // Reuse the cached SFTP session if we still have one. Only
@@ -125,6 +126,13 @@ impl CrabPortTerminal for SshBackend {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::warn!("SFTP navigate: canonicalize '{}' failed ({e})", path);
+                    let _ = event_tx
+                        .broadcast(BackendEvent::SftpTransferFinished {
+                            kind: SftpTransferKind::Navigate,
+                            success: false,
+                            message: format!("{path}: {e}"),
+                        })
+                        .await;
                     // Drop the session — the channel may be dead.
                     let _ = sftp.close().await;
                     return;
@@ -139,6 +147,13 @@ impl CrabPortTerminal for SshBackend {
                 }
                 Err(e) => {
                     tracing::warn!("SFTP navigate: read_dir failed ({e})");
+                    let _ = event_tx
+                        .broadcast(BackendEvent::SftpTransferFinished {
+                            kind: SftpTransferKind::Navigate,
+                            success: false,
+                            message: format!("{resolved}: {e}"),
+                        })
+                        .await;
                     let _ = sftp.close().await;
                 }
             }
@@ -419,7 +434,7 @@ impl CrabPortMonitor for SshBackend {
     }
 
     fn metrics(&self) -> RemoteMetrics {
-        self.monitor.read().metrics
+        self.monitor.read().metrics.clone()
     }
 }
 

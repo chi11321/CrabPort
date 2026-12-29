@@ -9,6 +9,7 @@ use crabport_ai::ToolSpec;
 /// pane's per-tool permission list — without building the JSON schemas.
 /// Kept in sync with [`agent_tools`] by a test.
 pub const TOOL_NAMES: &[&str] = &[
+    "terminal_list",
     "terminal_read",
     "terminal_exec",
     "terminal_run",
@@ -30,13 +31,30 @@ pub const TOOL_NAMES: &[&str] = &[
 pub fn agent_tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec::new(
+            "terminal_list",
+            "List every terminal pane currently open in this window/tab, \
+             including its id, host/label, active flag, cwd, and capabilities. \
+             Use those ids or host labels in the optional `terminal` parameter \
+             of other terminal, SFTP, and tunnel tools when multiple terminals \
+             are open.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        ),
+        ToolSpec::new(
             "terminal_read",
-            "Read the most recent lines of this terminal's output (scrollback + \
+            "Read the most recent lines of a terminal's output (scrollback + \
              visible screen). Use it to see command results, error messages, or \
              what the user is looking at before answering.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "lines": {
                         "type": "integer",
                         "description": "How many of the most recent lines to read (1-500)."
@@ -61,6 +79,10 @@ pub fn agent_tools() -> Vec<ToolSpec> {
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "command": {
                         "type": "string",
                         "description": "The exact command line to run."
@@ -75,7 +97,7 @@ pub fn agent_tools() -> Vec<ToolSpec> {
         ),
         ToolSpec::new(
             "terminal_run",
-            "Type one command line into the user's live terminal, exactly as if \
+            "Type one command line into a live terminal, exactly as if \
              the user typed it and pressed Enter, and return the output that \
              appears. Use it only for long-running, streaming or interactive \
              commands (dev servers, log tails, builds, REPLs, anything that \
@@ -84,6 +106,10 @@ pub fn agent_tools() -> Vec<ToolSpec> {
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "command": {
                         "type": "string",
                         "description": "The exact command line to run."
@@ -188,6 +214,10 @@ pub fn agent_tools() -> Vec<ToolSpec> {
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "kind": {
                         "type": "string",
                         "enum": ["local", "dynamic", "remote"],
@@ -225,7 +255,12 @@ pub fn agent_tools() -> Vec<ToolSpec> {
              kinds work with tunnel_open / tunnel_close / tunnel_delete.",
             serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    }
+                },
                 "required": []
             }),
         ),
@@ -238,6 +273,10 @@ pub fn agent_tools() -> Vec<ToolSpec> {
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "tunnel_id": {
                         "type": "string",
                         "description": "Id token as returned by tunnel_list / tunnel_create (a… or t…)."
@@ -258,6 +297,10 @@ pub fn agent_tools() -> Vec<ToolSpec> {
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "tunnel_id": {
                         "type": "string",
                         "description": "Id token as returned by tunnel_list / tunnel_create (a… or t…)."
@@ -278,6 +321,10 @@ pub fn agent_tools() -> Vec<ToolSpec> {
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "tunnel_id": {
                         "type": "string",
                         "description": "Id token as returned by tunnel_list / tunnel_create (a… or t…)."
@@ -292,12 +339,16 @@ pub fn agent_tools() -> Vec<ToolSpec> {
         ),
         ToolSpec::new(
             "sftp_list",
-            "List one directory on the remote host over this session's SFTP \
+            "List one directory on the remote host over a session's SFTP \
              connection: names, types, sizes. Note that this also moves the \
              SFTP panel's view to that directory.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "path": {
                         "type": "string",
                         "description": "Remote directory to list."
@@ -312,12 +363,16 @@ pub fn agent_tools() -> Vec<ToolSpec> {
         ),
         ToolSpec::new(
             "sftp_download",
-            "Download one file from the remote host to a local path, over this \
+            "Download one file from the remote host to a local path, over a \
              session's SFTP connection. The local path lives on the machine \
              CrabPort runs on.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "remote_path": {
                         "type": "string",
                         "description": "Path of the file on the remote host."
@@ -336,12 +391,16 @@ pub fn agent_tools() -> Vec<ToolSpec> {
         ),
         ToolSpec::new(
             "sftp_upload",
-            "Upload one local file to the remote host, over this session's \
+            "Upload one local file to the remote host, over a session's \
              SFTP connection. The local path lives on the machine CrabPort \
              runs on.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "terminal": {
+                        "type": "string",
+                        "description": "Optional target terminal id or host label (from terminal_list). Omit to use the active terminal."
+                    },
                     "local_path": {
                         "type": "string",
                         "description": "Path of the file on the local machine."
@@ -387,7 +446,7 @@ pub enum ToolKind {
 impl ToolKind {
     pub fn of(name: &str) -> Self {
         match name {
-            "terminal_read" => Self::TerminalRead,
+            "terminal_list" | "terminal_read" => Self::TerminalRead,
             "terminal_exec" => Self::ExecCapture,
             "terminal_run" => Self::Run,
             "fetch" => Self::Fetch,
@@ -414,6 +473,7 @@ mod tests {
 
     #[test]
     fn tool_kind_maps_wire_names() {
+        assert_eq!(ToolKind::of("terminal_list"), ToolKind::TerminalRead);
         assert_eq!(ToolKind::of("terminal_read"), ToolKind::TerminalRead);
         assert_eq!(ToolKind::of("terminal_exec"), ToolKind::ExecCapture);
         assert_eq!(ToolKind::of("terminal_run"), ToolKind::Run);

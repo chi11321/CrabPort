@@ -2,6 +2,7 @@
 name = "crabport-agent"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 async-broadcast = "0.7.2"

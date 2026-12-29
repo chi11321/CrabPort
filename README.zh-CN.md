@@ -7,7 +7,7 @@
   <a href="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml"><img alt="CI" src="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml/badge.svg?branch=dev"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg">
-  <img alt="Rust" src="https://img.shields.io/badge/rust-1.91%2B-orange.svg">
+  <img alt="Rust" src="https://img.shields.io/badge/rust-1.100%2B-orange.svg">
 </p>
 
 <p align="center">
@@ -80,7 +80,7 @@ xattr -cr /Applications/CrabPort.app
 
 ### 前置要求
 
-- **Rust 1.91+**（推荐使用 [rustup](https://rustup.rs/) 安装）
+- **Rust 1.100+**（推荐使用 [rustup](https://rustup.rs/) 安装）
 - 平台原生构建工具链
 
 ### 各平台依赖

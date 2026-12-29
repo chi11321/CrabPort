@@ -2,12 +2,13 @@
 name = "crabport-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.22", default-features = false, features = ["fmt", "ansi", "registry", "env-filter"] }
 chrono = { version = "0.4.44", default-features = false, features = ["clock", "std"] }
-gpui = { version = "0.2", default-features = false }
+gpui = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 parking_lot = "0.12"

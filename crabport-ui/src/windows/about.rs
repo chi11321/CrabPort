@@ -16,16 +16,19 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::label::Label;
-use gpui_component::scroll::Scrollbar;
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
+use crate::app_state::AppState;
 use crate::color::*;
+use crate::components::button::Button;
+use crate::components::scroll::ScrollbarOverlay;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::components::window_layout::{
     SidebarTabEntry, render_sidebar_window, render_tab_sidebar,
 };
-use crate::motion::RADIUS_MD;
+use crate::motion::{RADIUS_FULL, RADIUS_MD};
+use crate::version_check::{UpdateController, UpdateStatus, format_download_progress};
 
 // The project is licensed under Apache 2.0. We show the license name as
 // plain text rather than embedding the full LICENSE text (200+ lines) —
@@ -84,13 +87,17 @@ pub struct AboutWindow {
     tab: AboutTab,
     /// Scroll handle for the dependency list virtual list.
     deps_scroll: VirtualListScrollHandle,
+    /// Global built-in update controller shared with the main window.
+    updater: Entity<UpdateController>,
+    /// Keeps our observation of `updater` alive for the window's lifetime.
+    _updater_sub: Subscription,
 }
 
 impl AboutWindow {
     /// Open the About window (or no-op if one already exists — callers
     /// should normally go through [`crate::windows::focus_or_open`] for the
     /// singleton check).
-    pub fn open(cx: &mut App) -> WindowHandle<gpui_component::Root> {
+    pub fn open(cx: &mut App) -> Task<Result<WindowHandle<gpui_component::Root>>> {
         // Slightly taller than the original single-pane About so the License
         // tab has room for a scrollable text block + dependency list.
         let options = crate::windows::aux_window_options(
@@ -101,21 +108,395 @@ impl AboutWindow {
         );
 
         let version = env!("CARGO_PKG_VERSION").into();
+        let updater = AppState::updater(cx);
 
-        cx.open_window(options, |window, cx| {
+        cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let view = cx.new(|_cx| AboutWindow {
-                    version,
-                    tab: AboutTab::Version,
-                    deps_scroll: VirtualListScrollHandle::new(),
+                let view = cx.new(|cx| {
+                    let sub = cx.observe(&updater, |_, _, cx| cx.notify());
+                    AboutWindow {
+                        version,
+                        tab: AboutTab::Version,
+                        deps_scroll: VirtualListScrollHandle::new(),
+                        updater,
+                        _updater_sub: sub,
+                    }
                 });
                 gpui_component::Root::new(view, window, cx)
             })
         })
-        .expect("Failed to open About window")
     }
 
-    fn render_version_pane(&self) -> impl IntoElement {
+    fn render_version_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = self.updater.read(cx).status().clone();
+        let updater = self.updater.clone();
+
+        let update_card = match status {
+            UpdateStatus::Idle => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("about-check-update")
+                        .centered(true)
+                        .h_8()
+                        .px_3()
+                        .text_xs()
+                        .child(t!("version_check.action.check_updates").to_string())
+                        .on_click(move |_e, _w, cx| {
+                            updater.update(cx, |u, cx| u.check_for_updates(false, cx));
+                        }),
+                )
+                .into_any_element(),
+            UpdateStatus::Checking => div()
+                .text_xs()
+                .text_color(rgb(text_muted()))
+                .child(t!("version_check.status.checking").to_string())
+                .into_any_element(),
+            UpdateStatus::UpToDate => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(term_green()))
+                        .child(t!("version_check.status.up_to_date").to_string()),
+                )
+                .child(
+                    Button::new("about-recheck-update")
+                        .centered(true)
+                        .h_8()
+                        .px_3()
+                        .text_xs()
+                        .child(t!("version_check.action.check_updates").to_string())
+                        .on_click(move |_e, _w, cx| {
+                            updater.update(cx, |u, cx| u.check_for_updates(false, cx));
+                        }),
+                )
+                .into_any_element(),
+            UpdateStatus::Available {
+                release,
+                can_self_update,
+            } => {
+                let url = release.html_url.clone();
+                let updater_install = updater.clone();
+                div()
+                    .w(px(340.0))
+                    .p_3()
+                    .rounded(RADIUS_MD)
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(text_primary()))
+                            .child(
+                                t!(
+                                    "version_check.status.available_short",
+                                    latest = release.version.as_str()
+                                )
+                                .to_string(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .when(can_self_update, |el| {
+                                el.child(
+                                    Button::new("about-install-update")
+                                        .primary()
+                                        .centered(true)
+                                        .h_8()
+                                        .px_3()
+                                        .text_xs()
+                                        .child(
+                                            t!("version_check.action.update_now").to_string(),
+                                        )
+                                        .on_click(move |_e, _w, cx| {
+                                            updater_install
+                                                .update(cx, |u, cx| u.start_install(cx));
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("about-open-release")
+                                    .centered(true)
+                                    .h_8()
+                                    .px_3()
+                                    .text_xs()
+                                    .child(
+                                        if can_self_update {
+                                            t!("version_check.action.release_page")
+                                        } else {
+                                            t!("version_check.action.manual_download")
+                                        }
+                                        .to_string(),
+                                    )
+                                    .on_click(move |_e, _w, cx| {
+                                        cx.open_url(&url);
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateStatus::Benchmarking { .. } => {
+                let updater_cancel = updater.clone();
+                div()
+                    .w(px(340.0))
+                    .p_3()
+                    .rounded(RADIUS_MD)
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(text_muted()))
+                            .child(t!("version_check.status.benchmarking").to_string()),
+                    )
+                    .child(
+                        Button::new("about-cancel-benchmark")
+                            .centered(true)
+                            .h_7()
+                            .px_2p5()
+                            .text_xs()
+                            .child(t!("version_check.action.cancel").to_string())
+                            .on_click(move |_e, _w, cx| {
+                                updater_cancel.update(cx, |u, _| u.cancel_install());
+                            }),
+                    )
+                    .into_any_element()
+            }
+            UpdateStatus::Downloading {
+                mirror_name,
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let frac = status.download_fraction();
+                let progress = format_download_progress(downloaded_bytes, total_bytes);
+                let label = if progress.is_empty() {
+                    t!(
+                        "version_check.status.downloading_mirror",
+                        mirror = mirror_name
+                    )
+                    .to_string()
+                } else {
+                    t!(
+                        "version_check.status.downloading_progress",
+                        mirror = mirror_name,
+                        progress = progress.as_str()
+                    )
+                    .to_string()
+                };
+                let bar_w = 312.0_f32;
+                let fill_w = (bar_w * frac).max(6.0).min(bar_w);
+                let updater_cancel = updater.clone();
+                div()
+                    .w(px(340.0))
+                    .p_3()
+                    .rounded(RADIUS_MD)
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(text_primary()))
+                                    .child(label),
+                            )
+                            .child(
+                                Button::new("about-cancel-download")
+                                    .centered(true)
+                                    .h_6()
+                                    .px_2()
+                                    .text_xs()
+                                    .child(t!("version_check.action.cancel").to_string())
+                                    .on_click(move |_e, _w, cx| {
+                                        updater_cancel.update(cx, |u, _| u.cancel_install());
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(bar_w))
+                            .h(px(6.0))
+                            .rounded(RADIUS_FULL)
+                            .bg(rgb(bg_tab_bar()))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(fill_w))
+                                    .rounded(RADIUS_FULL)
+                                    .bg(rgb(term_blue())),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateStatus::Installing { .. } => div()
+                .w(px(340.0))
+                .p_3()
+                .rounded(RADIUS_MD)
+                .bg(rgb(surface_hover()))
+                .border_1()
+                .border_color(rgb(border()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(text_muted()))
+                        .child(t!("version_check.status.installing").to_string()),
+                )
+                .into_any_element(),
+            UpdateStatus::Restarting { version } => div()
+                .w(px(340.0))
+                .p_3()
+                .rounded(RADIUS_MD)
+                .bg(rgb(surface_hover()))
+                .border_1()
+                .border_color(rgb(border()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(term_green()))
+                        .child(
+                            t!(
+                                "version_check.status.restarting",
+                                version = version.as_str()
+                            )
+                            .to_string(),
+                        ),
+                )
+                .into_any_element(),
+            UpdateStatus::Failed {
+                error,
+                release,
+                can_self_update,
+            } => {
+                let msg = if release.is_some() {
+                    t!(
+                        "version_check.status.install_failed",
+                        error = error.as_str()
+                    )
+                    .to_string()
+                } else {
+                    t!(
+                        "version_check.status.check_failed",
+                        error = error.as_str()
+                    )
+                    .to_string()
+                };
+                let updater_retry = updater.clone();
+                let updater_check = updater.clone();
+                div()
+                    .w(px(340.0))
+                    .p_3()
+                    .rounded(RADIUS_MD)
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(term_yellow()))
+                            .whitespace_normal()
+                            .child(msg),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .when_else(
+                                release.is_some() && can_self_update,
+                                |el| {
+                                    el.child(
+                                        Button::new("about-retry-update")
+                                            .primary()
+                                            .centered(true)
+                                            .h_7()
+                                            .px_2p5()
+                                            .text_xs()
+                                            .child(t!("version_check.action.retry").to_string())
+                                            .on_click(move |_e, _w, cx| {
+                                                updater_retry
+                                                    .update(cx, |u, cx| u.start_install(cx));
+                                            }),
+                                    )
+                                },
+                                |el| {
+                                    el.child(
+                                        Button::new("about-retry-check")
+                                            .centered(true)
+                                            .h_7()
+                                            .px_2p5()
+                                            .text_xs()
+                                            .child(t!("version_check.action.retry").to_string())
+                                            .on_click(move |_e, _w, cx| {
+                                                updater_check.update(cx, |u, cx| {
+                                                    u.check_for_updates(false, cx)
+                                                });
+                                            }),
+                                    )
+                                },
+                            )
+                            .when_some(release.as_ref().map(|r| r.html_url.clone()), |el, url| {
+                                el.child(
+                                    Button::new("about-manual-download")
+                                        .centered(true)
+                                        .h_7()
+                                        .px_2p5()
+                                        .text_xs()
+                                        .child(
+                                            t!("version_check.action.manual_download").to_string(),
+                                        )
+                                        .on_click(move |_e, _w, cx| {
+                                            cx.open_url(&url);
+                                        }),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+        };
+
         div()
             .size_full()
             .flex()
@@ -135,6 +516,7 @@ impl AboutWindow {
                     .text_color(rgb(text_muted()))
                     .child(format!("v{}", self.version)),
             )
+            .child(div().pt_2().child(update_card))
     }
 
     fn render_license_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -251,18 +633,10 @@ impl AboutWindow {
                     .rounded(RADIUS_MD)
                     .overflow_hidden()
                     .child(deps_list)
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .bottom_0()
-                            .w(px(16.0))
-                            .child(
-                                Scrollbar::vertical(&deps_scroll)
-                                    .scrollbar_show(gpui_component::scroll::ScrollbarShow::Hover),
-                            ),
-                    ),
+                    .child(ScrollbarOverlay::vertical(
+                        "about-deps-scrollbar",
+                        deps_scroll.clone(),
+                    )),
             )
     }
 }
@@ -276,7 +650,7 @@ impl Render for AboutWindow {
             .unwrap_or(0);
 
         let content: AnyElement = match self.tab {
-            AboutTab::Version => self.render_version_pane().into_any_element(),
+            AboutTab::Version => self.render_version_pane(cx).into_any_element(),
             AboutTab::License => self.render_license_pane(cx).into_any_element(),
         };
 

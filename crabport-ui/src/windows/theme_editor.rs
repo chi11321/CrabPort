@@ -6,7 +6,9 @@
 //! - seeds a **working copy** from the currently applied theme
 //!   (`config.toml`'s `[appearance.theme]`),
 //! - shows every color leaf of [`ThemeConfig`] grouped by its TOML table
-//!   (base / button / terminal / …), one hex input + live swatch per field,
+//!   (base / button / terminal / …), each represented by a clickable color
+//!   swatch that opens the floating RGBA [`ColorPickerPopover`] (where HEX /
+//!   RGBA text editing also lives),
 //! - **live-previews** each valid edit process-wide via
 //!   [`crate::color::preview_theme`] (nothing is persisted while typing),
 //! - on **Save**, writes the working copy to
@@ -30,6 +32,7 @@ use crabport_core::config::{self, ThemeConfig};
 
 use crate::color::*;
 use crate::components::button::Button;
+use crate::components::color_picker::{ColorPickerPopover, render_color_swatch_trigger};
 use crate::components::input::StyledInput;
 use crate::components::settings_section::Section;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
@@ -115,10 +118,10 @@ pub struct ThemeEditorWindow {
     /// sanitized value becomes the saved file's stem and catalog id.
     name_input: Entity<InputState>,
     name_focused: bool,
-    /// One hex input per [`theme_fields`] entry, index-parallel.
-    color_inputs: Vec<Entity<InputState>>,
-    /// Which color input (index) currently has keyboard focus, if any.
-    focused_field: Option<usize>,
+    /// Floating RGBA color picker popover opened by clicking any field swatch.
+    color_picker: Entity<ColorPickerPopover>,
+    /// Which field index the open color picker is currently editing.
+    picker_field: Option<usize>,
     /// The theme being edited. Live-previewed on every change; only written
     /// to disk/config on Save.
     working: ThemeConfig,
@@ -130,7 +133,7 @@ impl ThemeEditorWindow {
     /// Open the Theme Editor window (or no-op if one already exists —
     /// callers should normally go through [`crate::windows::focus_or_open`]
     /// for the singleton check).
-    pub fn open(cx: &mut App) -> WindowHandle<gpui_component::Root> {
+    pub fn open(cx: &mut App) -> Task<Result<WindowHandle<gpui_component::Root>>> {
         let options = crate::windows::aux_window_options(
             t!("window.theme_editor.title").to_string().into(),
             size(px(760.0), px(820.0)),
@@ -144,7 +147,6 @@ impl ThemeEditorWindow {
                 gpui_component::Root::new(view, window, cx)
             })
         })
-        .expect("Failed to open Theme Editor window")
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -178,48 +180,6 @@ impl ThemeEditorWindow {
         )
         .detach();
 
-        // One input per color leaf, each wired to write straight back into
-        // `working` and live-preview the result.
-        let defs = theme_fields();
-        let mut color_inputs = Vec::with_capacity(defs.len());
-        for (i, def) in defs.iter().enumerate() {
-            let value = (def.get)(&working).clone();
-            let input = cx.new(|cx| {
-                let mut s = InputState::new(window, cx)
-                    .placeholder(t!("window.theme_editor.color_placeholder").to_string());
-                s.set_value(value, window, cx);
-                s
-            });
-            let get_mut = def.get_mut;
-            cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
-                match event {
-                    InputEvent::Change { .. } => {
-                        let raw = input.read(cx).value().to_string();
-                        *get_mut(&mut this.working) = raw;
-                        this.status = None;
-                        // Live preview: parse failures inside `from_config`
-                        // fall back per-field to modern-dark, so previewing a
-                        // half-typed hex is always safe.
-                        preview_theme(&this.working);
-                        cx.refresh_windows();
-                    }
-                    InputEvent::Focus => {
-                        this.focused_field = Some(i);
-                        cx.notify();
-                    }
-                    InputEvent::Blur => {
-                        if this.focused_field == Some(i) {
-                            this.focused_field = None;
-                        }
-                        cx.notify();
-                    }
-                    _ => {}
-                }
-            })
-            .detach();
-            color_inputs.push(input);
-        }
-
         // When the window goes away (saved or not), drop the preview and
         // restore whatever `config.toml` holds. After a Save that's the
         // just-applied custom theme, so this is a no-op visually.
@@ -228,12 +188,21 @@ impl ThemeEditorWindow {
         })
         .detach();
 
+        let color_picker = cx.new(|_cx| ColorPickerPopover::new());
+        cx.observe(&color_picker, |this, picker, cx| {
+            if !picker.read(cx).is_open() {
+                this.picker_field = None;
+            }
+            cx.notify();
+        })
+        .detach();
+
         Self {
             group_idx: 0,
             name_input,
             name_focused: false,
-            color_inputs,
-            focused_field: None,
+            color_picker,
+            picker_field: None,
             working,
             status: None,
         }
@@ -285,45 +254,55 @@ impl ThemeEditorWindow {
         cx.notify();
     }
 
-    /// Discard edits: re-seed the working copy from the persisted theme and
-    /// push the old values back into every input.
+    /// Discard edits: re-seed the working copy from the persisted theme.
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.color_picker.update(cx, |p, cx| p.close(cx));
+        self.picker_field = None;
         self.working = config::snapshot().appearance.theme.clone();
         let name = self.working.name.clone();
         self.name_input.update(cx, |s, cx| {
             s.set_value(name, window, cx);
         });
-        let defs = theme_fields();
-        for (def, input) in defs.iter().zip(&self.color_inputs) {
-            let value = (def.get)(&self.working).clone();
-            input.update(cx, |s, cx| {
-                s.set_value(value, window, cx);
-            });
-        }
-        // `set_value` fires Change events that already re-preview field by
-        // field; end on a full refresh so the restore is atomic-looking.
         preview_theme(&self.working);
         self.status = None;
         cx.refresh_windows();
         cx.notify();
     }
 
-    /// Small rounded square filled with the parsed color (transparent when
-    /// the value is empty/invalid). 6-digit values route through `rgb()`,
-    /// 8-digit through `rgba()` — same convention as the theme parser.
-    fn swatch(value: &str) -> Div {
-        let base = div()
-            .w(px(14.0))
-            .h(px(14.0))
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(rgb(border()));
-        let trimmed = value.trim().trim_start_matches('#');
-        match (trimmed.len(), u32::from_str_radix(trimmed, 16)) {
-            (6, Ok(v)) => base.bg(rgb(v)),
-            (8, Ok(v)) => base.bg(rgba(v)),
-            _ => base,
-        }
+    /// Open the floating RGBA color picker anchored at `anchor` for field `idx`.
+    fn open_picker_for_field(
+        &mut self,
+        idx: usize,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let defs = theme_fields();
+        let Some(def) = defs.get(idx) else {
+            return;
+        };
+        let initial = (def.get)(&self.working).clone();
+        let get_mut = def.get_mut;
+        let editor_weak = cx.entity().downgrade();
+        self.picker_field = Some(idx);
+        self.color_picker.update(cx, |picker, cx| {
+            picker.open(
+                &initial,
+                anchor,
+                window,
+                move |new_val, cx| {
+                    let _ = editor_weak.update(cx, |editor, cx| {
+                        *get_mut(&mut editor.working) = new_val;
+                        editor.status = None;
+                        preview_theme(&editor.working);
+                        cx.refresh_windows();
+                        cx.notify();
+                    });
+                },
+                cx,
+            );
+        });
+        cx.notify();
     }
 
     /// Header row: theme name + Save / Reset + status line.
@@ -406,22 +385,26 @@ impl ThemeEditorWindow {
             // format (`[terminal]`, `[button_primary]`, …).
             .desc(format!("[{group}]"));
 
+        let handle = cx.entity().clone();
+        let picker_open = self.color_picker.read(cx).is_open();
         for (i, def) in defs.iter().enumerate() {
             if def.group != group {
                 continue;
             }
-            let value = (def.get)(&self.working).clone();
-            let invalid = !value.trim().is_empty() && parse_hex(&value).is_none();
-            let mut input = StyledInput::new(
-                format!("theme-field-{}-{}", def.group, def.field),
-                self.color_inputs[i].clone(),
-            )
-            .focused(self.focused_field == Some(i))
-            .prefix(Self::swatch(&value));
-            if invalid {
-                input = input.error(t!("window.theme_editor.invalid_color").to_string());
-            }
-            section = section.field(def.field.to_string(), div().w(px(220.0)).child(input));
+            let value = (def.get)(&self.working);
+            let active = picker_open && self.picker_field == Some(i);
+            let row_handle = handle.clone();
+            let swatch = render_color_swatch_trigger(
+                ElementId::Name(format!("theme-swatch-{}-{}", def.group, def.field).into()),
+                value,
+                active,
+                move |pos, window, cx| {
+                    row_handle.update(cx, |view, cx| {
+                        view.open_picker_for_field(i, pos, window, cx);
+                    });
+                },
+            );
+            section = section.field(def.field.to_string(), swatch);
         }
 
         div()
@@ -432,14 +415,10 @@ impl ThemeEditorWindow {
             .gap_4()
             .child(self.render_header(cx))
             .child(
-                div()
-                    .id("theme-editor-scroll")
+                crate::components::scroll::ScrollView::new("theme-editor-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
+                    .content_style(|d| d.flex().flex_col().gap_6())
                     .child(section),
             )
     }
@@ -472,6 +451,8 @@ impl Render for ThemeEditorWindow {
             render_tab_sidebar(entries, px(170.0), self.group_idx, move |idx, _w, cx| {
                 handle.update(cx, |view, cx| {
                     view.group_idx = idx;
+                    view.picker_field = None;
+                    view.color_picker.update(cx, |p, cx| p.close(cx));
                     cx.notify();
                 });
             }),
@@ -490,6 +471,7 @@ impl Render for ThemeEditorWindow {
                     .child(WindowControls::new("theme-editor")),
             )
         })
+        .child(self.color_picker.clone())
     }
 }
 

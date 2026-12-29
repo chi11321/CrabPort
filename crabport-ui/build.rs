@@ -142,7 +142,9 @@ fn main() {
     fs::write(&assets_dest, assets_out)
         .unwrap_or_else(|e| panic!("write {}: {e}", assets_dest.display()));
 
-    // Re-run if any asset file changes.
+    // Re-run if the assets directories or any asset file changes.
+    println!("cargo:rerun-if-changed=assets");
+    println!("cargo:rerun-if-changed=assets/icons");
     for (_rel, abs) in &entries {
         println!("cargo:rerun-if-changed={}", abs.display());
     }

@@ -8,8 +8,8 @@ use russh::{
 use tokio::sync::Mutex as TokioMutex;
 
 use crabport_terminal::terminal::{
-    CpuStats, DiskStats, ExecCancel, ExecOutput, MemoryStats, NetworkStats, RemoteMetrics,
-    RemoteStatus,
+    CpuStats, DiskEntry, DiskStats, ExecCancel, ExecOutput, MemoryStats, NetworkStats,
+    RemoteMetrics, RemoteStatus,
 };
 
 use crate::backend::MonitorState;
@@ -45,7 +45,7 @@ pub(crate) async fn monitor_loop(
         "echo __MEM__; cat /proc/meminfo 2>/dev/null; ",
         "echo __LOAD__; cat /proc/loadavg 2>/dev/null; ",
         "echo __NCPU__; (nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null); ",
-        "echo __DISK__; df -kP 2>/dev/null; ",
+        "echo __DISK__; (df -kPT 2>/dev/null || df -kP 2>/dev/null); ",
         "echo __NET__; cat /proc/net/dev 2>/dev/null",
     );
 
@@ -207,40 +207,210 @@ fn parse_cpu(loadavg: &str, ncpus_raw: Option<&str>) -> Option<CpuStats> {
     Some(CpuStats { usage_pct })
 }
 
-/// Parse `df -kP` output. Picks the row mounted at `/` (or the largest
-/// filesystem as a fallback) and converts 1KB blocks to bytes.
+fn is_pseudo_df_fs_type(fs_type: &str) -> bool {
+    matches!(
+        fs_type.to_ascii_lowercase().as_str(),
+        "tmpfs"
+            | "devtmpfs"
+            | "devfs"
+            | "squashfs"
+            | "overlay"
+            | "proc"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "devpts"
+            | "autofs"
+            | "efivarfs"
+            | "ramfs"
+            | "tracefs"
+            | "debugfs"
+            | "securityfs"
+            | "mqueue"
+            | "hugetlbfs"
+            | "pstore"
+            | "bpf"
+            | "nsfs"
+            | "configfs"
+            | "fusectl"
+            | "rpc_pipefs"
+            | "iso9660"
+            | "udf"
+            | "fuse.lxcfs"
+            | "fuse.portal"
+            | "fuse.gvfsd-fuse"
+            | "fuse.snapfuse"
+    )
+}
+
+fn is_pseudo_df_filesystem(fs: &str) -> bool {
+    let lower = fs.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "tmpfs" | "devtmpfs" | "udev" | "devfs" | "none" | "overlay" | "shm" | "run" | "efivarfs"
+    ) || lower.starts_with("/dev/loop")
+        || lower.starts_with("map ")
+}
+
+fn is_system_df_mount(mount: &str) -> bool {
+    let mp = mount.trim_end_matches('/');
+    let mp = if mp.is_empty() { "/" } else { mp };
+    mp == "/dev"
+        || mp.starts_with("/dev/")
+        || mp == "/proc"
+        || mp.starts_with("/proc/")
+        || mp == "/sys"
+        || mp.starts_with("/sys/")
+        || mp == "/run"
+        || mp.starts_with("/run/")
+        || mp.starts_with("/snap/")
+        || mp == "/boot/efi"
+        || mp == "/boot/firmware"
+        || mp.starts_with("/System/Volumes/")
+        || mp == "/Volumes/Recovery"
+        || mp.starts_with("/Volumes/.timemachine")
+        || mp == "/private/var/vm"
+        || mp.starts_with("/var/lib/docker/")
+        || mp.starts_with("/var/lib/containerd/")
+        || mp.starts_with("/var/lib/kubelet/")
+}
+
+/// Parse `df -kPT` (preferred, with filesystem `Type` column) or `df -kP`
+/// output into an aggregated multi-disk [`DiskStats`] snapshot.
+///
+/// Filters out pseudo/virtual filesystems and system sibling mounts,
+/// deduplicates repeated block devices (e.g. bind mounts / btrfs subvolumes),
+/// orders `/` first followed by remaining mounts by capacity descending, and
+/// sums `total` / `used` across all real volumes. Falls back to the unfiltered
+/// `/` (or largest) entry in minimal container environments where `/` itself
+/// is an `overlay`.
 fn parse_df(output: &str) -> Option<DiskStats> {
-    // `df -kP` headers:
-    // Filesystem 1024-blocks Used Available Capacity Mounted on
-    // Parse every row into (mount_point, total_bytes, used_bytes).
-    let mut rows: Vec<(&str, u64, u64)> = Vec::new();
-    for line in output.lines().skip(1) {
+    struct RawDfRow {
+        filesystem: String,
+        fs_type: Option<String>,
+        mount_point: String,
+        total: u64,
+        used: u64,
+    }
+
+    let mut lines = output.lines().filter(|l| !l.trim().is_empty());
+    let header = lines.next()?;
+    let header_parts: Vec<&str> = header.split_whitespace().collect();
+    let has_type = header_parts
+        .get(1)
+        .is_some_and(|col| col.eq_ignore_ascii_case("type"));
+
+    let mut raw_rows: Vec<RawDfRow> = Vec::new();
+    for line in lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 6 {
-            // Not a complete df row — skip. This also covers the rare
-            // case where `df` wraps a long device path onto two lines.
+        // Locate the capacity column (`NN%` or `-`) whose preceding three
+        // columns are numeric `1024-blocks`, `Used`, `Available`. Scanning
+        // this way handles both `df -kPT` and `df -kP` as well as mount points
+        // containing spaces (e.g. `/Volumes/My Drive`).
+        let min_cap_idx = if has_type { 5 } else { 4 };
+        let cap_idx = (min_cap_idx..parts.len().saturating_sub(1)).find(|&i| {
+            let tok = parts[i];
+            let is_cap = tok == "-"
+                || (tok.ends_with('%') && tok[..tok.len() - 1].parse::<u64>().is_ok());
+            is_cap
+                && parts[i - 3].parse::<u64>().is_ok()
+                && parts[i - 2].parse::<u64>().is_ok()
+                && parts[i - 1].parse::<u64>().is_ok()
+        });
+        let Some(cap_idx) = cap_idx else {
+            continue;
+        };
+
+        let total_kb = parts[cap_idx - 3].parse::<u64>().ok()?;
+        let used_kb = parts[cap_idx - 2].parse::<u64>().ok()?;
+        let total = total_kb.saturating_mul(1024);
+        let used = used_kb.saturating_mul(1024);
+        if total == 0 {
             continue;
         }
-        let mount = parts[parts.len() - 1];
-        let total_kb = parts[parts.len() - 5].parse::<u64>().ok();
-        let used_kb = parts[parts.len() - 4].parse::<u64>().ok();
-        if let (Some(total), Some(used)) = (total_kb, used_kb) {
-            rows.push((mount, total * 1024, used * 1024));
-        }
+
+        let mount_point = parts[cap_idx + 1..].join(" ");
+        let (filesystem, fs_type) = if has_type {
+            (
+                parts[..cap_idx - 4].join(" "),
+                Some(parts[cap_idx - 4].to_string()),
+            )
+        } else {
+            (parts[..cap_idx - 3].join(" "), None)
+        };
+
+        raw_rows.push(RawDfRow {
+            filesystem,
+            fs_type,
+            mount_point,
+            total,
+            used,
+        });
     }
-    // Prefer the row whose mount point is `/`; else the largest total.
-    let pick = rows
-        .iter()
-        .find(|r| r.0 == "/")
-        .copied()
-        .or_else(|| rows.iter().max_by_key(|r| r.1).copied())?;
-    if pick.1 == 0 {
+
+    if raw_rows.is_empty() {
         return None;
     }
-    Some(DiskStats {
-        total: pick.1,
-        used: pick.2,
-    })
+
+    let mut filtered: Vec<&RawDfRow> = raw_rows
+        .iter()
+        .filter(|r| {
+            !r.fs_type.as_deref().is_some_and(is_pseudo_df_fs_type)
+                && !is_pseudo_df_filesystem(&r.filesystem)
+                && !is_system_df_mount(&r.mount_point)
+        })
+        .collect();
+
+    // Container fallback (e.g. `/` is overlayfs and no physical devices exist).
+    if filtered.is_empty() {
+        let pick = raw_rows
+            .iter()
+            .find(|r| r.mount_point == "/")
+            .or_else(|| raw_rows.iter().max_by_key(|r| r.total))?;
+        return DiskStats::from_entries(vec![DiskEntry {
+            mount_point: pick.mount_point.clone(),
+            name: pick.filesystem.clone(),
+            total: pick.total,
+            used: pick.used,
+        }]);
+    }
+
+    // Prefer `/` and shorter mount paths when deduplicating identical devices.
+    filtered.sort_by(|a, b| {
+        (b.mount_point == "/")
+            .cmp(&(a.mount_point == "/"))
+            .then_with(|| a.mount_point.len().cmp(&b.mount_point.len()))
+            .then_with(|| b.total.cmp(&a.total))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+
+    let mut seen_mounts = std::collections::HashSet::new();
+    let mut seen_devices = std::collections::HashSet::new();
+    let mut entries: Vec<DiskEntry> = Vec::with_capacity(filtered.len());
+    for r in filtered {
+        if !seen_mounts.insert(r.mount_point.as_str()) {
+            continue;
+        }
+        if !r.filesystem.is_empty() && !seen_devices.insert(r.filesystem.as_str()) {
+            continue;
+        }
+        entries.push(DiskEntry {
+            mount_point: r.mount_point.clone(),
+            name: r.filesystem.clone(),
+            total: r.total,
+            used: r.used,
+        });
+    }
+
+    // Display order: `/` first, then largest capacity first, then mount point.
+    entries.sort_by(|a, b| {
+        (b.mount_point == "/")
+            .cmp(&(a.mount_point == "/"))
+            .then_with(|| b.total.cmp(&a.total))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+
+    DiskStats::from_entries(entries)
 }
 
 /// Parse `/proc/net/dev` output, summing receive/transmit byte counters
@@ -571,23 +741,57 @@ mod tests {
     }
 
     #[test]
-    fn df_prefers_root_mount() {
+    fn df_aggregates_multiple_real_disks_with_root_first() {
         let out = "Filesystem     1024-blocks     Used Available Capacity Mounted on\n\
                    /dev/sda1         102400      51200     51200      50% /\n\
                    /dev/sdb1        1024000     102400    921600      10% /data\n";
         let d = parse_df(out).expect("parses");
-        assert_eq!(d.total, 102_400 * 1024);
-        assert_eq!(d.used, 51_200 * 1024);
+        assert_eq!(d.total, (102_400 + 1_024_000) * 1024);
+        assert_eq!(d.used, (51_200 + 102_400) * 1024);
+        assert_eq!(d.disks.len(), 2);
+        assert_eq!(d.disks[0].mount_point, "/");
+        assert_eq!(d.disks[1].mount_point, "/data");
     }
 
     #[test]
-    fn df_without_root_falls_back_to_largest() {
+    fn df_kpt_filters_virtual_and_dedups_bind_mounts() {
+        let out = "Filesystem     Type     1024-blocks     Used Available Capacity Mounted on\n\
+                   /dev/nvme0n1p2 ext4       100000000 40000000  60000000      40% /\n\
+                   /dev/nvme0n1p2 ext4       100000000 40000000  60000000      40% /home\n\
+                   tmpfs          tmpfs        8000000    12000   7988000       1% /run\n\
+                   /dev/loop0     squashfs      100000   100000         0     100% /snap/core\n\
+                   /dev/sda1      xfs        500000000 50000000 450000000      10% /mnt/my drive\n";
+        let d = parse_df(out).expect("parses");
+        assert_eq!(d.disks.len(), 2);
+        assert_eq!(d.disks[0].mount_point, "/");
+        assert_eq!(d.disks[1].mount_point, "/mnt/my drive");
+        assert_eq!(d.total, (100_000_000 + 500_000_000) * 1024);
+        assert_eq!(d.used, (40_000_000 + 50_000_000) * 1024);
+    }
+
+    #[test]
+    fn df_overlay_container_falls_back_to_root() {
+        let out = "Filesystem Type    1024-blocks     Used Available Capacity Mounted on\n\
+                   overlay    overlay    50000000 10000000  40000000      20% /\n\
+                   tmpfs      tmpfs       1000000        0   1000000       0% /dev\n";
+        let d = parse_df(out).expect("parses");
+        assert_eq!(d.disks.len(), 1);
+        assert_eq!(d.disks[0].mount_point, "/");
+        assert_eq!(d.total, 50_000_000 * 1024);
+        assert_eq!(d.used, 10_000_000 * 1024);
+    }
+
+    #[test]
+    fn df_without_root_orders_largest_first_and_sums() {
         let out = "Filesystem 1024-blocks Used Available Capacity Mounted-on\n\
                    tank/a          1000  100       900      10% /a\n\
                    tank/b          9000  900      8100      10% /b\n";
         let d = parse_df(out).expect("parses");
-        assert_eq!(d.total, 9000 * 1024);
-        assert_eq!(d.used, 900 * 1024);
+        assert_eq!(d.total, 10_000 * 1024);
+        assert_eq!(d.used, 1_000 * 1024);
+        assert_eq!(d.disks.len(), 2);
+        assert_eq!(d.disks[0].mount_point, "/b");
+        assert_eq!(d.disks[1].mount_point, "/a");
     }
 
     #[test]

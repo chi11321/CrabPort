@@ -7,10 +7,11 @@
 //! rows straight from the Store's `connection_history` table. The view's
 //! own state is just the hovered row (driving the hover transition).
 //!
-//! The list is virtualized via [`uniform_list`] — only the visible rows
-//! are built each frame. That requires every row to have the same height,
-//! so the failure message renders inline on the second line (next to the
-//! target) instead of adding a third line.
+//! The list is virtualized via [`v_virtual_list`] — only the visible rows
+//! are built each frame, paired with [`ScrollbarOverlay`] for a consistent
+//! overlay scrollbar and smooth mouse-wheel scrolling. Each row has a fixed
+//! height, so the failure message renders inline on the second line (next to
+//! the target) instead of adding a third line.
 //!
 //! ```text
 //! ┌───────────────────────────────────────────────┐
@@ -24,10 +25,13 @@
 //! ```
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::transition::Transition;
+use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
 use crabport_core::credential::HostKind;
@@ -35,14 +39,17 @@ use crabport_core::store::{ConnectionEvent, ConnectionStatus};
 
 use crate::app_state::AppState;
 use crate::color::*;
-use crate::components::button::Button;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
 use crate::components::dialog::{AlertController, AlertSeverity, AlertState};
+use crate::components::list_row::{SPRING_GROUP_POP, scaled_stagger};
+use crate::components::scroll::ScrollbarOverlay;
 use crate::motion::{EASE_STANDARD, RADIUS_MD, duration_fast};
+use crate::views::collection::{
+    HeaderButtonKind, header_action_button, render_page_header, render_page_separator,
+};
 
 /// Fixed height of one list row (incl. the 4 px gap below it). Required
-/// by [`uniform_list`], which measures one row and assumes the rest are
-/// identical.
+/// by [`v_virtual_list`] to compute virtualized row offsets.
 const ROW_HEIGHT: f32 = 60.0;
 
 /// Absolute local time for a unix-seconds timestamp. Uses `chrono` so the
@@ -90,6 +97,8 @@ pub struct HistoryView {
     context_menu: Option<Entity<ContextMenuController>>,
     /// Global alert dialog host (clear-all confirmation).
     alert_controller: Option<Entity<AlertController>>,
+    /// Scroll handle shared by the virtual list and overlay scrollbar.
+    scroll_handle: VirtualListScrollHandle,
 }
 
 impl HistoryView {
@@ -99,6 +108,7 @@ impl HistoryView {
             context_menu_event_id: None,
             context_menu: None,
             alert_controller: None,
+            scroll_handle: VirtualListScrollHandle::new(),
         }
     }
 
@@ -122,13 +132,50 @@ impl Default for HistoryView {
     }
 }
 
+/// Maximum number of visible rows that receive incremental entrance stagger
+/// (rows beyond this cap animate together with the last staggered slot).
+const MAX_STAGGER_ROWS: usize = 8;
+/// Per-row stagger interval (ms at 1.0× speed) for the history list entrance.
+const ROW_STAGGER_MS: u64 = 18;
+
+struct HistoryEntranceState {
+    started_at: Instant,
+    active: bool,
+}
+
 impl Render for HistoryView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let events = AppState::store(cx)
-            .lock()
-            .connection_history()
-            .unwrap_or_default();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let events = AppState::connection_history(cx);
         let count = events.len();
+
+        // Staggered spring entrance whenever the History page mounts fresh
+        // (switching to the History sidebar tab). Once settled, `active` flips
+        // to `false` so steady-state scrolling/hovering pays zero overhead.
+        let entrance_state = window.use_keyed_state(
+            ElementId::Name("connection-history-entrance".into()),
+            cx,
+            |_, _| HistoryEntranceState {
+                started_at: Instant::now(),
+                active: true,
+            },
+        );
+        let entrance_started_at = if !entrance_state.read(cx).active {
+            None
+        } else {
+            let max_slots = count.saturating_sub(1).min(MAX_STAGGER_ROWS) as u64;
+            let tail_start_offset = scaled_stagger(max_slots * ROW_STAGGER_MS);
+            entrance_state.update(cx, |s, _| {
+                if SPRING_GROUP_POP.is_finished(s.started_at + tail_start_offset, Duration::ZERO) {
+                    s.active = false;
+                    None
+                } else {
+                    Some(s.started_at)
+                }
+            })
+        };
+        if entrance_started_at.is_some() {
+            window.request_animation_frame();
+        }
 
         // Clear stale hover if the event disappeared (deleted / evicted).
         if let Some(id) = self.hovered_event_id
@@ -152,71 +199,75 @@ impl Render for HistoryView {
         // --- Clear-all button (confirmation alert, then wipe + repaint) ---
         let alert_controller = self.alert_controller.clone();
         let entity_for_clear = cx.entity().downgrade();
-        let clear_btn = Button::new("connection-history-clear-btn")
-            .ghost()
-            .icon("icons/trash.svg")
-            .w_auto()
-            .px_2()
-            .child(t!("connection_history.clear").to_string())
-            .on_click(move |_e, _w, cx| {
-                let Some(ref ac) = alert_controller else {
-                    return;
-                };
-                let entity = entity_for_clear.clone();
-                ac.update(cx, |c, cx| {
-                    c.show(
-                        AlertState {
-                            severity: AlertSeverity::Danger,
-                            title: t!("connection_history.clear_title").to_string().into(),
-                            description: Some(
-                                t!("connection_history.clear_prompt").to_string().into(),
-                            ),
-                            confirm_label: t!("connection_history.clear_confirm")
-                                .to_string()
-                                .into(),
-                            cancel_label: t!("terminal.host_key_cancel").to_string().into(),
-                            on_confirm: Some(Rc::new(move |_w, cx| {
-                                let _ = AppState::store(cx).lock().clear_connection_history();
-                                let _ = entity.update(cx, |_, cx| cx.notify());
-                            })),
-                            ..AlertState::default()
-                        },
-                        cx,
-                    );
-                });
-            });
+        let header_actions: Vec<AnyElement> = if count > 0 {
+            vec![
+                header_action_button(
+                    "connection-history-clear-btn",
+                    "icons/trash.svg",
+                    t!("connection_history.clear").to_string(),
+                    HeaderButtonKind::Ghost,
+                    move |_e, _w, cx| {
+                        let Some(ref ac) = alert_controller else {
+                            return;
+                        };
+                        let entity = entity_for_clear.clone();
+                        ac.update(cx, |c, cx| {
+                            c.show(
+                                AlertState {
+                                    severity: AlertSeverity::Danger,
+                                    title: t!("connection_history.clear_title").to_string().into(),
+                                    description: Some(
+                                        t!("connection_history.clear_prompt").to_string().into(),
+                                    ),
+                                    confirm_label: t!("connection_history.clear_confirm")
+                                        .to_string()
+                                        .into(),
+                                    cancel_label: t!("terminal.host_key_cancel")
+                                        .to_string()
+                                        .into(),
+                                    on_confirm: Some(Rc::new(move |_w, cx| {
+                                        let _ =
+                                            AppState::store(cx).lock().clear_connection_history();
+                                        AppState::invalidate_connection_history(cx);
+                                        let _ = entity.update(cx, |_, cx| cx.notify());
+                                    })),
+                                    ..AlertState::default()
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            ]
+        } else {
+            Vec::new()
+        };
 
         let entity = cx.entity().downgrade();
         let context_menu = self.context_menu.clone();
+        let scroll_handle = self.scroll_handle.clone();
+        let item_sizes = Rc::new(vec![
+            Size {
+                width: px(0.0),
+                height: px(ROW_HEIGHT),
+            };
+            count
+        ]);
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            // --- Header: title + Clear button ---
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .pt_4()
-                    .pb_2()
-                    .text_sm()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(text_primary()))
-                            .child(t!("sidebar.history").to_string()),
-                    )
-                    .when(count > 0, |el| el.child(clear_btn)),
-            )
+            // --- Header: matches Sessions / Tunnels / Snippets pixel-for-pixel ---
+            .child(render_page_header(
+                t!("sidebar.history").to_string(),
+                header_actions,
+            ))
             // --- Separator ---
-            .child(div().h_px().bg(rgb(border())).mx_4())
-            // --- Event list (virtualized) or empty state ---
-            .child(div().flex_1().min_h_0().px_4().py_2().when_else(
+            .child(render_page_separator())
+            // --- Event list (virtualized + unified scrollbar & smooth scroll) or empty state ---
+            .child(div().relative().flex_1().min_h_0().px_6().py_4().when_else(
                 count == 0,
                 |el| {
                     el.flex().items_center().justify_center().child(
@@ -228,18 +279,30 @@ impl Render for HistoryView {
                 },
                 |el| {
                     // Only the visible rows are constructed each frame; the
-                    // scroll offset persists across renders via the element id.
+                    // scroll offset persists across renders via `scroll_handle`.
                     el.child(
-                        uniform_list(
+                        v_virtual_list(
+                            cx.entity(),
                             "connection-history-list",
-                            count,
-                            move |range, _window, _cx| {
+                            item_sizes,
+                            move |_this, range, _window, _cx| {
+                                let start_idx = range.start;
                                 range
                                     .map(|i| {
+                                        let entrance_p = entrance_started_at.map(|started_at| {
+                                            let slot = i
+                                                .saturating_sub(start_idx)
+                                                .min(MAX_STAGGER_ROWS)
+                                                as u64;
+                                            let row_start =
+                                                started_at + scaled_stagger(slot * ROW_STAGGER_MS);
+                                            SPRING_GROUP_POP.run(row_start, Duration::ZERO)
+                                        });
                                         history_row(
                                             &events[i],
                                             hovered_event_id == Some(events[i].id),
                                             context_menu_event_id == Some(events[i].id),
+                                            entrance_p,
                                             entity.clone(),
                                             context_menu.clone(),
                                         )
@@ -248,8 +311,12 @@ impl Render for HistoryView {
                                     .collect()
                             },
                         )
-                        .size_full(),
+                        .track_scroll(&scroll_handle),
                     )
+                    .child(ScrollbarOverlay::vertical(
+                        "connection-history-scrollbar",
+                        scroll_handle.clone(),
+                    ))
                 },
             ))
     }
@@ -262,6 +329,7 @@ fn history_row(
     event: &ConnectionEvent,
     is_hovered: bool,
     force_highlight: bool,
+    entrance_p: Option<f32>,
     entity: WeakEntity<HistoryView>,
     context_menu: Option<Entity<ContextMenuController>>,
 ) -> impl IntoElement {
@@ -278,8 +346,18 @@ fn history_row(
     let entity_for_hover = entity.clone();
 
     // Outer wrapper owns the fixed row height + inter-row gap so the inner
-    // card can simply fill it.
-    div().h(px(ROW_HEIGHT)).pb_1().child(
+    // card can simply fill it. Applies the staggered spring pop-in when
+    // entering the History page.
+    div()
+        .h(px(ROW_HEIGHT))
+        .w_full()
+        .pb_1()
+        .when_some(entrance_p, |el, p| {
+            el.relative()
+                .top(px((1.0 - p) * 12.0))
+                .opacity(p.clamp(0.0, 1.0))
+        })
+        .child(
         div()
             .id(row_id.clone())
             .size_full()
@@ -315,6 +393,7 @@ fn history_row(
                                             let _ = AppState::store(cx)
                                                 .lock()
                                                 .remove_connection_event(event_id);
+                                            AppState::invalidate_connection_history(cx);
                                             let _ = entity.update(cx, |_, cx| cx.notify());
                                         }
                                     },

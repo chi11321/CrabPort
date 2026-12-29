@@ -133,6 +133,7 @@ impl CrabportApp {
                     });
                     return;
                 }
+                AppState::invalidate_snippets(cx);
                 self.app_ctx.notifications.update(cx, |c, cx| {
                     c.show(
                         Notification::new(t!("snippets.notif_updated_title").to_string())
@@ -166,6 +167,7 @@ impl CrabportApp {
                     });
                     return;
                 }
+                AppState::invalidate_snippets(cx);
                 self.app_ctx.notifications.update(cx, |c, cx| {
                     c.show(
                         Notification::new(t!("snippets.notif_created_title").to_string())
@@ -194,6 +196,7 @@ impl CrabportApp {
             tracing::error!("toggle_snippet_favorite failed: {e}");
             return;
         }
+        AppState::invalidate_snippets(cx);
         cx.notify();
     }
 
@@ -205,6 +208,7 @@ impl CrabportApp {
             tracing::error!("set_snippet_group failed: {e}");
             return;
         }
+        AppState::invalidate_snippets(cx);
         cx.notify();
     }
 }

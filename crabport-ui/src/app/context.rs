@@ -39,10 +39,6 @@ use crate::views::tunnels::{TunnelRegistry, TunnelsView};
 /// layout functions / async tasks.
 #[derive(Clone)]
 pub struct AppCtx {
-    /// Owning `CrabportApp` entity. Use this to drive app-level mutations
-    /// (`app.update(cx, |app, cx| ... )`) from outside the app module.
-    pub app: Entity<crate::app::CrabportApp>,
-
     // -- Global overlay controllers (rendered at app root) --
     /// Global alert dialog host (host-key prompts, delete confirmations).
     pub alert: Entity<AlertController>,
@@ -57,6 +53,8 @@ pub struct AppCtx {
     /// in-flight progress chip; jobs are registered by the surfaces that
     /// start transfers (`SftpTabView`, terminal-tab SFTP callbacks).
     pub transfers: Entity<crate::views::sftp::TransferCenter>,
+    /// Global toolbar disk-usage popover (multi-disk breakdown + aggregated sum).
+    pub disk_popover: Entity<crate::views::terminal::disk_popover::DiskPopover>,
 
     // -- Shared data registries --
     /// Central tunnel registry (stopped + running). Single source of truth

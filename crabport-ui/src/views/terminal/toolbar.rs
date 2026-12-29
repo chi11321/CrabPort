@@ -34,7 +34,9 @@ use crate::layouts::toolbar::{
     BAR_HEIGHT, BAR_WIDTH, ToolbarProps, ToolbarSlot, color_accent, format_byte_ratio,
     format_memory, format_rate, human_bytes, status_color, truncate_path_middle,
 };
-use crate::motion::{EASE_LINEAR, EASE_OUT, duration_slow};
+use crate::motion::{
+    EASE_FLUID, EASE_LINEAR, EASE_OUT, RADIUS_SM, duration_moderate, duration_slow,
+};
 use crate::views::terminal::SftpProgress;
 
 // ---------------------------------------------------------------------------
@@ -53,6 +55,12 @@ pub struct TerminalToolbarInput {
     pub status: RemoteStatus,
     pub metrics: RemoteMetrics,
     pub sftp_progress: Option<SftpProgress>,
+    /// Optional mount point pinned by the user from the disk popover.
+    /// `None` (default) displays the aggregated sum across all disks.
+    pub disk_selected_mount: Option<String>,
+    /// Whether the toolbar disk popover is currently open (used to highlight
+    /// the disk chip while open).
+    pub disk_popover_open: bool,
 }
 
 impl Default for TerminalToolbarInput {
@@ -62,6 +70,8 @@ impl Default for TerminalToolbarInput {
             status: RemoteStatus::Local,
             metrics: RemoteMetrics::default(),
             sftp_progress: None,
+            disk_selected_mount: None,
+            disk_popover_open: false,
         }
     }
 }
@@ -78,7 +88,19 @@ impl TerminalToolbarInput {
             status,
             metrics,
             sftp_progress,
+            disk_selected_mount: None,
+            disk_popover_open: false,
         }
+    }
+
+    pub fn disk_popover_state(
+        mut self,
+        selected_mount: Option<String>,
+        open: bool,
+    ) -> Self {
+        self.disk_selected_mount = selected_mount;
+        self.disk_popover_open = open;
+        self
     }
 }
 
@@ -101,21 +123,18 @@ pub fn render_terminal_toolbar(
     input: TerminalToolbarInput,
     context_menu: Option<Entity<ContextMenuController>>,
     trailing: Vec<AnyElement>,
+    // Invoked when the user clicks the disk chip. Opens the multi-disk popover
+    // anchored at the click position.
+    on_disk_click: Option<std::rc::Rc<dyn Fn(Point<Pixels>, &mut App)>>,
     // Invoked when the user clicks the in-flight transfer chip. The caller
     // opens the transfer panel anchored at the click position. `None` keeps
     // the chip read-only.
     on_progress_click: Option<std::rc::Rc<dyn Fn(Point<Pixels>, &mut App)>>,
     on_toggle: impl Fn(&str, &mut App) + 'static,
 ) -> impl IntoElement {
-    // Read the current per-slot visibility from config so the ctxmenu
-    // checkmarks match what's actually shown. We snapshot it here (cheap
-    // clone of a small struct) so the closures below don't have to re-read
-    // config on every frame.
-    let vis = crabport_core::config::snapshot()
-        .appearance
-        .terminal
-        .toolbar
-        .clone();
+    // Read the current per-slot visibility from config via zero-copy borrow
+    // (avoids deep-cloning the entire `AppConfig` on every frame).
+    let vis = crabport_core::config::with(|cfg| cfg.appearance.terminal.toolbar.clone());
 
     let mut props = ToolbarProps::new(on_toggle);
     if let Some(cm) = context_menu {
@@ -138,7 +157,14 @@ pub fn render_terminal_toolbar(
         input.metrics.memory,
         vis.memory,
     ));
-    props = props.slot(disk_slot(input.show_metrics, input.metrics.disk, vis.disk));
+    props = props.slot(disk_slot(
+        input.show_metrics,
+        input.metrics.disk,
+        input.disk_selected_mount,
+        input.disk_popover_open,
+        vis.disk,
+        on_disk_click,
+    ));
     props = props.slot(network_slot(
         input.show_metrics,
         input.metrics.network,
@@ -231,13 +257,13 @@ fn memory_slot(show_metrics: bool, memory: Option<MemoryStats>, visible: bool) -
                         div()
                             .w(px(BAR_WIDTH))
                             .h(px(BAR_HEIGHT))
-                            .rounded(px(3.0))
+                            .rounded(px(2.0))
                             .bg(rgb(border()))
                             .child(
                                 div()
                                     .id("memory-bar-fill")
                                     .h_full()
-                                    .rounded(px(3.0))
+                                    .rounded(px(2.0))
                                     .bg(rgb(color_accent()))
                                     .with_transition("memory-bar-fill")
                                     .transition_when(true, duration_slow(), EASE_OUT, move |el| {
@@ -294,13 +320,13 @@ fn cpu_slot(show_metrics: bool, cpu: Option<CpuStats>, visible: bool) -> Toolbar
                     div()
                         .w(px(BAR_WIDTH))
                         .h(px(BAR_HEIGHT))
-                        .rounded(px(3.0))
+                        .rounded(px(2.0))
                         .bg(rgb(border()))
                         .child(
                             div()
                                 .id("cpu-bar-fill")
                                 .h_full()
-                                .rounded(px(3.0))
+                                .rounded(px(2.0))
                                 .bg(rgb(fill_color))
                                 .with_transition("cpu-bar-fill")
                                 .transition_when(true, duration_slow(), EASE_OUT, move |el| {
@@ -315,70 +341,179 @@ fn cpu_slot(show_metrics: bool, cpu: Option<CpuStats>, visible: bool) -> Toolbar
 }
 
 // ---------------------------------------------------------------------------
-// Disk slot — NEW
+// Disk slot — aggregated by default, click to inspect / pick volumes
 // ---------------------------------------------------------------------------
 
-fn disk_slot(show_metrics: bool, disk: Option<DiskStats>, visible: bool) -> ToolbarSlot {
+/// Pressure color band shared between the toolbar disk chip and the disk
+/// popover: accent under 70%, yellow 70–90%, red at 90%+.
+pub(crate) fn disk_pressure_color(ratio: f64) -> u32 {
+    if ratio >= 0.90 {
+        term_red()
+    } else if ratio >= 0.70 {
+        term_yellow()
+    } else {
+        color_accent()
+    }
+}
+
+/// Compact display label for a pinned single mount point on the toolbar chip.
+fn short_mount_label(mount: &str) -> String {
+    if mount == "/" || mount.len() <= 10 {
+        return mount.to_string();
+    }
+    if let Some(leaf) = mount.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next() {
+        if !leaf.is_empty() {
+            return truncate_path_middle(leaf, 12);
+        }
+    }
+    truncate_path_middle(mount, 12)
+}
+
+fn disk_slot(
+    show_metrics: bool,
+    disk: Option<DiskStats>,
+    selected_mount: Option<String>,
+    popover_open: bool,
+    visible: bool,
+    on_click: Option<std::rc::Rc<dyn Fn(Point<Pixels>, &mut App)>>,
+) -> ToolbarSlot {
     ToolbarSlot::new("disk", t!("toolbar.disk").to_string(), visible, move || {
         if !show_metrics {
             return None;
         }
-        let disk = disk?;
+        let disk = disk.as_ref()?;
         if disk.total == 0 {
             return None;
         }
-        let ratio = (disk.used as f64 / disk.total as f64).clamp(0.0, 1.0);
-        let filled_w = BAR_WIDTH * ratio as f32;
-        // Same color bands as CPU: green under 70%, yellow 70–90%,
-        // red above. Disk pressure tends to be a stronger signal than
-        // CPU pressure, so the thresholds are a bit higher.
-        let fill_color = if ratio >= 0.90 {
-            term_red()
-        } else if ratio >= 0.70 {
-            term_yellow()
-        } else {
-            color_accent()
+
+        // Default to the aggregated (summed) usage across all volumes; if the
+        // user pinned a specific mount point in the popover and it is present,
+        // display that volume instead.
+        let pinned = selected_mount
+            .as_deref()
+            .and_then(|mp| disk.find_mount(mp));
+        let (used, total, mount_tag) = match pinned {
+            Some(entry) => (
+                entry.used,
+                entry.total,
+                Some(short_mount_label(&entry.mount_point)),
+            ),
+            None => (disk.used, disk.total, None),
         };
-        let (used_val, used_unit) = human_bytes(disk.used);
-        let (total_val, total_unit) = human_bytes(disk.total);
+        if total == 0 {
+            return None;
+        }
+
+        let ratio = (used as f64 / total as f64).clamp(0.0, 1.0);
+        let filled_w = BAR_WIDTH * ratio as f32;
+        let fill_color = disk_pressure_color(ratio);
+        let (used_val, used_unit) = human_bytes(used);
+        let (total_val, total_unit) = human_bytes(total);
         let label = format!(
             "{:.1}{} / {:.1}{}",
             used_val, used_unit, total_val, total_unit
         );
-        Some(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .min_w(px(180.0))
-                .child(
-                    svg()
-                        .path("icons/hard-drive.svg")
-                        .size(px(14.0))
-                        .text_color(rgb(text_muted())),
-                )
-                .child(
+
+        let rest_bg = if popover_open {
+            rgba((surface_active() << 8) | 0xFF)
+        } else {
+            rgba((surface_active() << 8) | 0x00)
+        };
+        let hover_bg = if popover_open {
+            rgba((btn_bg_hover() << 8) | 0xFF)
+        } else {
+            rgba((surface_active() << 8) | 0xE6)
+        };
+        let rest_border = if popover_open {
+            rgba((border() << 8) | 0xFF)
+        } else {
+            rgba((border() << 8) | 0x00)
+        };
+        let hover_border = rgba((border() << 8) | 0xFF);
+        let rest_text = rgb(if popover_open {
+            text_primary()
+        } else {
+            text_muted()
+        });
+        let hover_text = rgb(text_primary());
+
+        let chip = div()
+            .id("toolbar-disk-chip")
+            .h(px(22.0))
+            .px_1p5()
+            .rounded(RADIUS_SM)
+            .border_1()
+            .border_color(rest_border)
+            .bg(rest_bg)
+            .text_color(rest_text)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .min_w(px(180.0))
+            .when(on_click.is_some(), |el| el.cursor_pointer())
+            .child(
+                svg()
+                    .path("icons/hard-drive.svg")
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(rgb(if popover_open {
+                        text_primary()
+                    } else {
+                        text_muted()
+                    })),
+            )
+            .when_some(mount_tag, |el, tag| {
+                el.child(
                     div()
-                        .w(px(BAR_WIDTH))
-                        .h(px(BAR_HEIGHT))
-                        .rounded(px(3.0))
-                        .bg(rgb(border()))
-                        .child(
-                            div()
-                                .id("disk-bar-fill")
-                                .h_full()
-                                .rounded(px(3.0))
-                                .bg(rgb(fill_color))
-                                .with_transition("disk-bar-fill")
-                                .transition_when(true, duration_slow(), EASE_OUT, move |el| {
-                                    el.w(px(filled_w))
-                                }),
-                        ),
+                        .text_xs()
+                        .text_color(rgb(text_primary()))
+                        .whitespace_nowrap()
+                        .child(tag),
                 )
-                .child(div().text_xs().child(label))
-                .into_any_element(),
-        )
+            })
+            .child(
+                div()
+                    .w(px(BAR_WIDTH))
+                    .h(px(BAR_HEIGHT))
+                    .rounded(px(2.0))
+                    .bg(rgb(border()))
+                    .child(
+                        div()
+                            .id("disk-bar-fill")
+                            .h_full()
+                            .rounded(px(2.0))
+                            .bg(rgb(fill_color))
+                            .with_transition("disk-bar-fill")
+                            .transition_when(true, duration_slow(), EASE_OUT, move |el| {
+                                el.w(px(filled_w))
+                            }),
+                    ),
+            )
+            .child(div().text_xs().whitespace_nowrap().child(label));
+
+        let el = if let Some(cb) = on_click.clone() {
+            chip.with_transition("toolbar-disk-chip")
+                .on_click(move |e, _w, cx| {
+                    cb(e.position(), cx);
+                    cx.stop_propagation();
+                })
+                .transition_on_hover(duration_moderate(), EASE_FLUID, move |hovered, el| {
+                    if *hovered {
+                        el.bg(hover_bg)
+                            .border_color(hover_border)
+                            .text_color(hover_text)
+                    } else {
+                        el.bg(rest_bg)
+                            .border_color(rest_border)
+                            .text_color(rest_text)
+                    }
+                })
+                .into_any_element()
+        } else {
+            chip.into_any_element()
+        };
+        Some(el)
     })
 }
 
@@ -447,6 +582,7 @@ impl SftpProgressDisplay {
             SftpTransferKind::Edit => t!("sftp.progress.upload").to_string(),
             SftpTransferKind::Delete => t!("sftp.delete").to_string(),
             SftpTransferKind::Mkdir => t!("sftp.mkdir").to_string(),
+            SftpTransferKind::Navigate => t!("sftp.enter").to_string(),
         };
         let (stage_label, stage_color) = match p.stage {
             SftpTransferStage::Compress => {
@@ -467,6 +603,7 @@ impl SftpProgressDisplay {
             SftpTransferKind::Edit => "icons/terminal-toolbar/arrow-up-to-line.svg",
             SftpTransferKind::Delete => "icons/terminal-toolbar/arrow-up-to-line.svg",
             SftpTransferKind::Mkdir => "icons/terminal-toolbar/arrow-up-to-line.svg",
+            SftpTransferKind::Navigate => "icons/folder.svg",
         };
         let detail = truncate_path_middle(&p.message, 40);
         Self {
@@ -561,14 +698,14 @@ fn render_progress_bar(
         div()
             .w(px(BAR_WIDTH))
             .h(px(BAR_HEIGHT))
-            .rounded(px(3.0))
+            .rounded(px(2.0))
             .bg(rgb(border()))
             .flex_shrink_0()
             .child(
                 div()
                     .id(fill_id)
                     .h_full()
-                    .rounded(px(3.0))
+                    .rounded(px(2.0))
                     .bg(rgb(color))
                     .with_transition(fill_id)
                     // Linear on purpose: this tracks a byte count that
