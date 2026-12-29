@@ -14,9 +14,59 @@
 //! Named `AppCtx` (not `AppContext`) to avoid colliding with GPUI's
 //! `AppContext` trait, which provides `cx.new(...)`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::*;
+use gpui_component::resizable::ResizableState;
+
+/// Window-lifetime store of [`ResizableState`] entities for terminal split
+/// groups, keyed by `(tab_id, layout_gen, split_path)`.
+///
+/// Storing these outside GPUI's per-render `use_keyed_state` table keeps
+/// user-dragged split divider sizes alive when switching to Home, SFTP, or
+/// another terminal tab, while pruning stale `layout_gen`s and closed tabs
+/// automatically so memory never leaks.
+#[derive(Default)]
+pub struct SplitResizeStore {
+    states: HashMap<(u64, u64, u64), Entity<ResizableState>>,
+}
+
+impl SplitResizeStore {
+    /// Return the persisted [`ResizableState`] for `(tab_id, layout_gen, split_path)`,
+    /// creating and observing it against `owner_view` if absent.
+    pub fn get_or_create(
+        &mut self,
+        tab_id: u64,
+        layout_gen: u64,
+        split_path: u64,
+        owner_view: EntityId,
+        cx: &mut Context<Self>,
+    ) -> Entity<ResizableState> {
+        let key = (tab_id, layout_gen, split_path);
+        if let Some(existing) = self.states.get(&key) {
+            return existing.clone();
+        }
+        let state = cx.new(|_| ResizableState::default());
+        cx.observe(&state, move |_, _, cx| {
+            gpui::App::notify(cx, owner_view);
+        })
+        .detach();
+        self.states.insert(key, state.clone());
+        state
+    }
+
+    /// Drop entries from superseded `layout_gen`s for `tab_id`.
+    pub fn prune_tab(&mut self, tab_id: u64, live_layout_gen: u64) {
+        self.states
+            .retain(|&(tid, layout_gen, _), _| tid != tab_id || layout_gen == live_layout_gen);
+    }
+
+    /// Drop entries belonging to tabs that no longer exist.
+    pub fn prune_closed_tabs<V>(&mut self, live_tabs: &HashMap<u64, V>) {
+        self.states.retain(|&(tid, _, _), _| live_tabs.contains_key(&tid));
+    }
+}
 
 use crate::components::context_menu::ContextMenuController;
 use crate::components::dialog::AlertController;
@@ -75,6 +125,9 @@ pub struct AppCtx {
     pub snippets_view: Entity<SnippetsView>,
     pub tunnels_view: Entity<TunnelsView>,
     pub history_view: Entity<HistoryView>,
+
+    // -- Persisted split-pane resize states (survive tab switches) --
+    pub split_resizes: Entity<SplitResizeStore>,
 }
 
 impl AppCtx {

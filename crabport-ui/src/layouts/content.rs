@@ -277,6 +277,8 @@ pub fn render_content(
                 let term_entity_for_drop = terminal_views.get(&tab_id).cloned();
                 // If this tab has a split tree, render the panes recursively;
                 // otherwise fall back to the single terminal view.
+                ctx.split_resizes
+                    .update(cx, |store, _| store.prune_closed_tabs(split_trees));
                 let inner: AnyElement = if let Some(tree) = split_trees.get(&tab_id) {
                     let multi_pane = tree.root.pane_ids().len() > 1;
                     SplitContainer {
@@ -287,6 +289,7 @@ pub fn render_content(
                         search_visible,
                         pane_views: pane_views.clone(),
                         tooltip: ctx.tooltip.clone(),
+                        split_resizes: ctx.split_resizes.clone(),
                         handle: handle.clone(),
                     }
                     .into_any_element()
@@ -1204,6 +1207,7 @@ struct SplitContainer {
     search_visible: bool,
     pane_views: HashMap<u64, Entity<TerminalView>>,
     tooltip: Entity<crate::components::tooltip::TooltipController>,
+    split_resizes: Entity<crate::app::context::SplitResizeStore>,
     handle: Entity<CrabportApp>,
 }
 
@@ -1384,6 +1388,7 @@ impl RenderOnce for SplitContainer {
                     self.multi_pane,
                     self.sync_input,
                     self.search_visible,
+                    true,
                     self.tab_id,
                     &self.pane_views,
                     &self.tooltip,
@@ -1407,17 +1412,24 @@ impl RenderOnce for SplitContainer {
             return container.into_any_element();
         }
 
-        // Steady-state: prune stale pane IDs from the recorded bounds cache
-        // and render the interactive resizable split tree.
+        // Steady-state: prune stale pane IDs from the recorded bounds cache,
+        // drop superseded `layout_gen` resize states for this tab, and render
+        // the interactive resizable split tree.
         {
             let live_ids = self.tree.root.pane_ids();
             pane_bounds_map
                 .borrow_mut()
                 .retain(|id, _| live_ids.contains(id));
         }
+        self.split_resizes
+            .update(cx, |store, _| store.prune_tab(self.tab_id, self.tree.layout_gen));
 
+        let owner_view = window.current_view();
+        let root_rect = root_valid.then(|| Bounds::new(Point::default(), root_bounds.size));
         let tree_el = render_split_node(
             &self.tree.root,
+            1,
+            root_rect,
             self.tree.active_pane,
             self.multi_pane,
             self.sync_input,
@@ -1426,8 +1438,11 @@ impl RenderOnce for SplitContainer {
             self.tree.layout_gen,
             &self.pane_views,
             &self.tooltip,
+            &self.split_resizes,
+            owner_view,
             &self.handle,
             Some(&pane_bounds_map),
+            cx,
         );
 
         div()
@@ -1443,6 +1458,8 @@ impl RenderOnce for SplitContainer {
 #[allow(clippy::too_many_arguments)]
 fn render_split_node(
     node: &SplitNode,
+    split_path: u64,
+    node_bounds: Option<Bounds<Pixels>>,
     active_pane: u64,
     multi_pane: bool,
     sync_input: bool,
@@ -1451,8 +1468,11 @@ fn render_split_node(
     layout_gen: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
     tooltip: &Entity<crate::components::tooltip::TooltipController>,
+    split_resizes: &Entity<crate::app::context::SplitResizeStore>,
+    owner_view: EntityId,
     handle: &Entity<CrabportApp>,
     bounds_sink: Option<&PaneBoundsMap>,
+    cx: &mut App,
 ) -> AnyElement {
     use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
     match node {
@@ -1462,6 +1482,7 @@ fn render_split_node(
             multi_pane,
             sync_input,
             search_visible,
+            false,
             tab_id,
             pane_views,
             tooltip,
@@ -1469,25 +1490,64 @@ fn render_split_node(
             bounds_sink.cloned(),
         )
         .into_any_element(),
-        SplitNode::Split { dir, a, b, .. } => {
+        SplitNode::Split { dir, ratio, a, b } => {
             let dir = *dir;
+            let ratio = *ratio;
             let group_id = ElementId::Name(
-                format!(
-                    "split-group-{}-{}-{}",
-                    tab_id,
-                    layout_gen,
-                    leaf_pane_id(node)
-                )
-                .into(),
+                format!("split-group-{}-{}-{}", tab_id, layout_gen, split_path).into(),
             );
             let axis = match dir {
                 SplitDir::Vertical => gpui::Axis::Horizontal,
                 SplitDir::Horizontal => gpui::Axis::Vertical,
             };
+
+            let (bounds_a, bounds_b, initial_a_px) = match node_bounds {
+                Some(b) => {
+                    let r = ratio.clamp(0.05, 0.95);
+                    match dir {
+                        SplitDir::Vertical => {
+                            let w = f32::from(b.size.width);
+                            let w_a = w * r;
+                            let init_a = ((r - 0.5).abs() > 0.005 && w > 220.0)
+                                .then(|| px(w_a.clamp(100.0, w - 100.0)));
+                            (
+                                Some(Bounds::new(b.origin, size(px(w_a), b.size.height))),
+                                Some(Bounds::new(
+                                    point(b.origin.x + px(w_a), b.origin.y),
+                                    size(px((w - w_a).max(0.0)), b.size.height),
+                                )),
+                                init_a,
+                            )
+                        }
+                        SplitDir::Horizontal => {
+                            let h = f32::from(b.size.height);
+                            let h_a = h * r;
+                            let init_a = ((r - 0.5).abs() > 0.005 && h > 220.0)
+                                .then(|| px(h_a.clamp(100.0, h - 100.0)));
+                            (
+                                Some(Bounds::new(b.origin, size(b.size.width, px(h_a)))),
+                                Some(Bounds::new(
+                                    point(b.origin.x, b.origin.y + px(h_a)),
+                                    size(b.size.width, px((h - h_a).max(0.0))),
+                                )),
+                                init_a,
+                            )
+                        }
+                    }
+                }
+                None => (None, None, None),
+            };
+
+            let resizable_state = split_resizes.update(cx, |store, cx| {
+                store.get_or_create(tab_id, layout_gen, split_path, owner_view, cx)
+            });
+
             // Render children. For a nested split child, wrap it in a
             // `resizable_panel` so the inner group fills its allocated space.
             let child_a = render_split_child(
                 a,
+                split_path << 1,
+                bounds_a,
                 active_pane,
                 multi_pane,
                 sync_input,
@@ -1496,11 +1556,16 @@ fn render_split_node(
                 layout_gen,
                 pane_views,
                 tooltip,
+                split_resizes,
+                owner_view,
                 handle,
                 bounds_sink,
+                cx,
             );
             let child_b = render_split_child(
                 b,
+                (split_path << 1) | 1,
+                bounds_b,
                 active_pane,
                 multi_pane,
                 sync_input,
@@ -1509,8 +1574,11 @@ fn render_split_node(
                 layout_gen,
                 pane_views,
                 tooltip,
+                split_resizes,
+                owner_view,
                 handle,
                 bounds_sink,
+                cx,
             );
 
             let group = if axis == gpui::Axis::Horizontal {
@@ -1518,8 +1586,30 @@ fn render_split_node(
             } else {
                 v_resizable(group_id)
             };
+            let handle_for_resize = handle.clone();
             group
-                .child(resizable_panel().child(child_a))
+                .with_state(&resizable_state)
+                .on_resize(move |state, _window, cx| {
+                    let sizes = state.read(cx).sizes();
+                    if sizes.len() >= 2 {
+                        let a_px = f32::from(sizes[0]);
+                        let b_px = f32::from(sizes[1]);
+                        let total = a_px + b_px;
+                        if total > 1.0 {
+                            let next_ratio = (a_px / total).clamp(0.05, 0.95);
+                            handle_for_resize.update(cx, |app, _cx| {
+                                if let Some(tree) = app.split_trees.get_mut(&tab_id) {
+                                    tree.set_ratio_at_path(split_path, next_ratio);
+                                }
+                            });
+                        }
+                    }
+                })
+                .child(
+                    resizable_panel()
+                        .when_some(initial_a_px, |p, sz| p.size(sz))
+                        .child(child_a),
+                )
                 .child(resizable_panel().child(child_b))
                 .into_any_element()
         }
@@ -1531,6 +1621,8 @@ fn render_split_node(
 #[allow(clippy::too_many_arguments)]
 fn render_split_child(
     node: &SplitNode,
+    split_path: u64,
+    node_bounds: Option<Bounds<Pixels>>,
     active_pane: u64,
     multi_pane: bool,
     sync_input: bool,
@@ -1539,8 +1631,11 @@ fn render_split_child(
     layout_gen: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
     tooltip: &Entity<crate::components::tooltip::TooltipController>,
+    split_resizes: &Entity<crate::app::context::SplitResizeStore>,
+    owner_view: EntityId,
     handle: &Entity<CrabportApp>,
     bounds_sink: Option<&PaneBoundsMap>,
+    cx: &mut App,
 ) -> AnyElement {
     match node {
         SplitNode::Pane(pane_id) => render_pane(
@@ -1549,6 +1644,7 @@ fn render_split_child(
             multi_pane,
             sync_input,
             search_visible,
+            false,
             tab_id,
             pane_views,
             tooltip,
@@ -1560,6 +1656,8 @@ fn render_split_child(
             // Nested split: render as a group, which itself becomes the child.
             render_split_node(
                 node,
+                split_path,
+                node_bounds,
                 active_pane,
                 multi_pane,
                 sync_input,
@@ -1568,8 +1666,11 @@ fn render_split_child(
                 layout_gen,
                 pane_views,
                 tooltip,
+                split_resizes,
+                owner_view,
                 handle,
                 bounds_sink,
+                cx,
             )
         }
     }
@@ -2046,6 +2147,11 @@ struct SplitPaneFrame {
     multi_pane: bool,
     sync_input: bool,
     search_visible: bool,
+    /// True while `SplitContainer` is running its temporary FLIP layout glide.
+    /// Suppresses `PaneFloatingPill` until the steady-state split tree mounts,
+    /// preventing the pill from playing once on the temporary FLIP wrapper and
+    /// immediately replaying a second time when steady-state mounts.
+    layout_animating: bool,
     view: Option<Entity<TerminalView>>,
     tooltip: Entity<crate::components::tooltip::TooltipController>,
     handle: Entity<CrabportApp>,
@@ -2453,13 +2559,18 @@ impl RenderOnce for SplitPaneFrame {
         }
 
         content
-            .child(PaneFloatingPill {
-                tab_id,
-                pane_id,
-                label: pill_label,
-                visible: self.multi_pane && is_hovered && !(self.is_active && self.search_visible),
-                tooltip: self.tooltip,
-                handle: self.handle,
+            .when(!self.layout_animating, |el| {
+                el.child(PaneFloatingPill {
+                    tab_id,
+                    pane_id,
+                    label: pill_label,
+                    visible: self.multi_pane
+                        && !cx.has_active_drag()
+                        && is_hovered
+                        && !(self.is_active && self.search_visible),
+                    tooltip: self.tooltip,
+                    handle: self.handle,
+                })
             })
             .into_any_element()
     }
@@ -2474,6 +2585,7 @@ fn render_pane(
     multi_pane: bool,
     sync_input: bool,
     search_visible: bool,
+    layout_animating: bool,
     tab_id: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
     tooltip: &Entity<crate::components::tooltip::TooltipController>,
@@ -2487,18 +2599,11 @@ fn render_pane(
         multi_pane,
         sync_input,
         search_visible,
+        layout_animating,
         view: pane_views.get(&pane_id).cloned(),
         tooltip: tooltip.clone(),
         handle: handle.clone(),
         bounds_sink,
-    }
-}
-
-/// The pane id of the first leaf under a node (used to key dividers).
-fn leaf_pane_id(node: &SplitNode) -> u64 {
-    match node {
-        SplitNode::Pane(id) => *id,
-        SplitNode::Split { a, .. } => leaf_pane_id(a),
     }
 }
 
