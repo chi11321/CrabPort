@@ -126,6 +126,17 @@ fn refresh_scroll_lock(id: &ElementId, now: Instant, window: &Window, cx: &mut A
     }
 }
 
+/// Remove any scroll-focus-lock entry belonging to a closed window so the
+/// global registry doesn't retain entries for destroyed windows.
+pub fn clear_window_scroll_lock(window_id: WindowId, cx: &mut App) {
+    if !cx.has_global::<ScrollLockRegistry>() {
+        return;
+    }
+    cx.global_mut::<ScrollLockRegistry>()
+        .by_window
+        .remove(&window_id);
+}
+
 /// Compute the live exponential decay rate scaled by the user's global
 /// animation speed setting. Returns `None` when animations are disabled.
 #[inline]

@@ -79,9 +79,8 @@ pub struct SnippetsView {
     /// Snippet list, most-recently-created first. Reloaded from the Store
     /// before each render via `set_state`.
     snippets: Vec<SnippetRow>,
-    /// Owning `CrabportApp` entity. Used to construct `SnippetFormView`
-    /// (which needs an `Entity<CrabportApp>` to drive the save callback).
-    app: Entity<CrabportApp>,
+    /// Owning `CrabportApp` entity (weak to avoid a reference cycle with `AppCtx`).
+    app: WeakEntity<CrabportApp>,
     /// Global context menu host (right-click Edit / Delete).
     context_menu: Option<Entity<ContextMenuController>>,
     /// Global alert dialog host (delete confirmation).
@@ -102,7 +101,7 @@ pub struct SnippetsView {
 }
 
 impl SnippetsView {
-    pub fn new(app: Entity<CrabportApp>) -> Self {
+    pub fn new(app: WeakEntity<CrabportApp>) -> Self {
         Self {
             hovered_snippet_id: None,
             context_menu_snippet_id: None,
@@ -160,8 +159,8 @@ impl GroupRenameView for SnippetsView {
         &mut self.group_rename
     }
 
-    fn app_entity(&self) -> &Entity<CrabportApp> {
-        &self.app
+    fn app_entity(&self) -> Option<Entity<CrabportApp>> {
+        self.app.upgrade()
     }
 }
 
@@ -226,6 +225,9 @@ impl GroupedListView for SnippetsView {
         force_highlight: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
         snippet_row(
             snippet,
             is_favorite_copy,
@@ -235,15 +237,16 @@ impl GroupedListView for SnippetsView {
             self.context_menu.clone(),
             self.alert_controller.clone(),
             self.on_edit.clone(),
-            self.app.clone(),
+            app,
         )
         .into_any_element()
     }
 
     fn render_overlay(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        let app = self.app.upgrade()?;
         self.form_state
             .as_ref()
-            .map(|state| SnippetFormView::new(state, self.app.clone()).into_any_element())
+            .map(|state| SnippetFormView::new(state, app).into_any_element())
     }
 }
 

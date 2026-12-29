@@ -56,9 +56,112 @@ use crabport_core::{config, config::StartupPage};
 #[derive(Clone, Default)]
 pub struct MainAppHandle {
     pub weak: Option<WeakEntity<CrabportApp>>,
+    pub window: Option<AnyWindowHandle>,
 }
 
 impl Global for MainAppHandle {}
+
+/// Live session state preserved across macOS main-window close/reopen while
+/// the window itself (Metal renderer, CAMetalLayer, glyph/SVG atlas, Taffy
+/// layout tree, and all UI views) is completely destroyed to free memory.
+pub(crate) struct ParkedMainState {
+    pub sidebar_item: SidebarItem,
+    pub tabs: Vec<Tab>,
+    pub active_tab_id: u64,
+    pub next_tab_id: u64,
+    pub terminal_views: HashMap<u64, Entity<TerminalView>>,
+    pub split_trees: HashMap<u64, crate::views::terminal::split::SplitTree>,
+    pub pane_views: HashMap<u64, Entity<TerminalView>>,
+    pub ai_panels: HashMap<u64, Entity<crate::views::panel::ai::AiPanel>>,
+    pub next_pane_id: u64,
+    pub last_focused_pane: Option<u64>,
+    pub panel_active_tab: HashMap<u64, crate::views::panel::PanelKind>,
+    pub panel_open: HashMap<u64, bool>,
+    pub tunnels: Arc<crate::views::tunnels::TunnelRegistry>,
+    pub transfers: Entity<crate::views::sftp::TransferCenter>,
+    pub sftp_view: Option<Entity<SftpTabView>>,
+    pub saved_bounds: WindowBounds,
+}
+
+#[derive(Default)]
+struct ParkedMainSlot {
+    state: Option<ParkedMainState>,
+}
+
+impl Global for ParkedMainSlot {}
+
+/// Clean up a tab or pane whose backend exited while the main window was
+/// closed/parked in macOS background so dead sessions are dropped immediately
+/// and never reappear on reopen.
+pub(crate) fn remove_parked_pane_or_tab(tab_id: u64, pane_id: Option<u64>, cx: &mut App) {
+    if !cx.has_global::<ParkedMainSlot>() {
+        return;
+    }
+    let Some(parked) = cx.global_mut::<ParkedMainSlot>().state.as_mut() else {
+        return;
+    };
+    match pane_id {
+        Some(pid) => {
+            parked.pane_views.remove(&pid);
+            parked.ai_panels.remove(&pid);
+            if parked.last_focused_pane == Some(pid) {
+                parked.last_focused_pane = None;
+            }
+            if let Some(tree) = parked.split_trees.remove(&tab_id) {
+                if let Some(next_tree) = tree.remove_pane(pid) {
+                    let active = next_tree.active_pane;
+                    if let Some(v) = parked.pane_views.get(&active).cloned() {
+                        parked.terminal_views.insert(tab_id, v);
+                    }
+                    parked.split_trees.insert(tab_id, next_tree);
+                    return;
+                }
+            }
+            // Last pane in tab closed → remove the whole tab.
+            parked.terminal_views.remove(&tab_id);
+            parked.panel_active_tab.remove(&tab_id);
+            parked.panel_open.remove(&tab_id);
+            parked.tabs.retain(|t| t.id != tab_id);
+            if parked.active_tab_id == tab_id {
+                parked.active_tab_id = parked.tabs.last().map(|t| t.id).unwrap_or(0);
+            }
+        }
+        None => {
+            if let Some(tree) = parked.split_trees.remove(&tab_id) {
+                for pid in tree.pane_ids() {
+                    parked.pane_views.remove(&pid);
+                    parked.ai_panels.remove(&pid);
+                    if parked.last_focused_pane == Some(pid) {
+                        parked.last_focused_pane = None;
+                    }
+                }
+            }
+            parked.terminal_views.remove(&tab_id);
+            parked.panel_active_tab.remove(&tab_id);
+            parked.panel_open.remove(&tab_id);
+            parked.tabs.retain(|t| t.id != tab_id);
+            if parked.active_tab_id == tab_id {
+                parked.active_tab_id = parked.tabs.last().map(|t| t.id).unwrap_or(0);
+            }
+        }
+    }
+}
+
+/// Ask macOS libmalloc to release free heap pages back to the OS so background
+/// memory footprint drops immediately after the window and Metal renderer are
+/// destroyed.
+#[cfg(target_os = "macos")]
+fn release_macos_heap_pages() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: Passing NULL requests pressure relief across all malloc zones
+    // with `goal = 0` (release as much unused memory as possible). Standard
+    // macOS libSystem API available since OS X 10.7.
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
 
 // ---- CrabPortTab trait ----
 
@@ -232,6 +335,106 @@ impl SidebarItem {
 
 impl CrabportApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_or_restore(None, window, cx)
+    }
+
+    pub(crate) fn new_or_restore(
+        parked: Option<ParkedMainState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // ---- Construct fresh UI entities (all live in `AppCtx`) ----
+        let command_palette = cx.new(|cx| CommandView::new(window, cx));
+        let sftp_panel = cx.new(|_cx| crate::views::panel::sftp::SftpPanel::new());
+        let snippets_panel =
+            cx.new(|_cx| crate::views::panel::snippets_panel::SnippetsPanel::new());
+        let history_panel =
+            cx.new(|_cx| crate::views::panel::history_command_panel::HistoryCommandPanel::new());
+        let tunnels_panel = cx.new(|_cx| crate::views::panel::tunnels_panel::TunnelsPanel::new());
+        let app_weak = cx.entity().downgrade();
+        let sessions_view =
+            cx.new(|_cx| crate::views::sessions::SessionsView::new(app_weak.clone()));
+        let snippets_view =
+            cx.new(|_cx| crate::views::snippets::SnippetsView::new(app_weak.clone()));
+        let tunnels_view =
+            cx.new(|_cx| crate::views::tunnels::TunnelsView::new(app_weak.clone()));
+        let history_view = cx.new(|_cx| crate::views::history::HistoryView::new());
+        let alert = cx.new(|_cx| AlertController::new());
+        let context_menu = cx.new(|_cx| ContextMenuController::new());
+        let tooltip = cx.new(|_cx| crate::components::tooltip::TooltipController::new());
+        let notifications =
+            cx.new(|_cx| NotificationController::new(NotificationPosition::BottomRight));
+        let disk_popover = cx.new(|_cx| {
+            crate::views::terminal::disk_popover::DiskPopover::new(app_weak.clone())
+        });
+
+        // Read persisted hosts through the shared global store.
+        let store = AppState::store(cx);
+        let hosts: Vec<ConnectionHost> = store
+            .lock()
+            .hosts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(ConnectionHost::from)
+            .collect();
+
+        if let Some(parked) = parked {
+            let sftp_view = match parked.sftp_view {
+                Some(view) => {
+                    view.update(cx, |v, cx| v.resume_from_background(cx));
+                    view
+                }
+                None => cx.new(|_cx| SftpTabView::new()),
+            };
+            let app_ctx = AppCtx {
+                alert,
+                context_menu,
+                tooltip,
+                notifications,
+                transfers: parked.transfers,
+                disk_popover,
+                tunnels: parked.tunnels,
+                command_palette,
+                sftp_panel,
+                snippets_panel,
+                history_panel,
+                tunnels_panel,
+                sessions_view,
+                snippets_view,
+                tunnels_view,
+                history_view,
+            };
+            return Self {
+                sidebar_item: parked.sidebar_item,
+                tabs: parked.tabs,
+                active_tab_id: parked.active_tab_id,
+                hovered_tab_id: None,
+                next_tab_id: parked.next_tab_id,
+                terminal_views: parked.terminal_views,
+                sftp_view,
+                split_trees: parked.split_trees,
+                pane_views: parked.pane_views,
+                ai_panels: parked.ai_panels,
+                next_pane_id: parked.next_pane_id,
+                last_focused_pane: parked.last_focused_pane,
+                pending_focus_pane: None,
+                split_drag: None,
+                hosts,
+                connection_form: None,
+                ssh_import: None,
+                panel_active_tab: parked.panel_active_tab,
+                panel_open: parked.panel_open,
+                panel_drag: None,
+                tunnel_form: None,
+                snippet_form: None,
+                group_form: None,
+                app_ctx,
+                wired: false,
+                last_focused_tab_id: None,
+                focus_handle: cx.focus_handle().tab_stop(true),
+            };
+        }
+
         let home_tab = Tab {
             id: 0,
             title: "Home".into(),
@@ -244,47 +447,9 @@ impl CrabportApp {
             kind: TabKind::Sftp,
             is_remote: false,
         };
-
-        // Create the persistent SftpTabView (both panels start as Local).
         let sftp_view = cx.new(|_cx| SftpTabView::new());
-
-        // ---- Construct shared entities (all live in `AppCtx`) ----
-        let command_palette = cx.new(|cx| CommandView::new(window, cx));
-        let sftp_panel = cx.new(|_cx| crate::views::panel::sftp::SftpPanel::new());
-        let snippets_panel =
-            cx.new(|_cx| crate::views::panel::snippets_panel::SnippetsPanel::new());
-        let history_panel =
-            cx.new(|_cx| crate::views::panel::history_command_panel::HistoryCommandPanel::new());
-        let tunnels_panel = cx.new(|_cx| crate::views::panel::tunnels_panel::TunnelsPanel::new());
-        let app_entity = cx.entity();
-        let sessions_view =
-            cx.new(|_cx| crate::views::sessions::SessionsView::new(app_entity.clone()));
-        let snippets_view =
-            cx.new(|_cx| crate::views::snippets::SnippetsView::new(app_entity.clone()));
-        let tunnels_view =
-            cx.new(|_cx| crate::views::tunnels::TunnelsView::new(app_entity.clone()));
-        let history_view = cx.new(|_cx| crate::views::history::HistoryView::new());
-        let alert = cx.new(|_cx| AlertController::new());
-        let context_menu = cx.new(|_cx| ContextMenuController::new());
-        let tooltip = cx.new(|_cx| crate::components::tooltip::TooltipController::new());
-        let notifications =
-            cx.new(|_cx| NotificationController::new(NotificationPosition::BottomRight));
         let transfers = cx.new(|_cx| crate::views::sftp::TransferCenter::new());
-        let disk_popover = cx.new(|_cx| {
-            crate::views::terminal::disk_popover::DiskPopover::new(app_entity.downgrade())
-        });
         let tunnels = Arc::new(crate::views::tunnels::TunnelRegistry::new());
-
-        // Read persisted data through the shared global store. The global
-        // is initialized in `main` before any window is opened.
-        let store = AppState::store(cx);
-        let hosts: Vec<ConnectionHost> = store
-            .lock()
-            .hosts()
-            .unwrap_or_default()
-            .into_iter()
-            .map(ConnectionHost::from)
-            .collect();
 
         // Load persisted tunnel configs from the store. Tunnels start in the
         // stopped state — the user starts them explicitly from the Tunnels
@@ -292,11 +457,7 @@ impl CrabportApp {
         let tunnel_configs = store.lock().tunnels().unwrap_or_default();
         tunnels.set_configs(tunnel_configs);
 
-        // Shared context bundle: the single home for every long-lived service.
-        // Built after `tunnels` is fully initialized so the bundle wraps the
-        // final registry.
         let app_ctx = AppCtx {
-            app: app_entity,
             alert,
             context_menu,
             tooltip,
@@ -346,46 +507,123 @@ impl CrabportApp {
         }
     }
 
+    /// Park all live sessions (terminals, split trees, tunnels, transfers,
+    /// active remote SFTP connections, AI conversations) into `ParkedMainSlot`
+    /// and release every UI-only cache before the macOS window is destroyed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn park_for_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Release UI caches & window subscriptions on every live terminal pane.
+        for view in self.pane_views.values() {
+            view.update(cx, |v, _| v.prepare_for_background());
+        }
+        // Release window-bound InputState/TextareaState on every AI panel.
+        for panel in self.ai_panels.values() {
+            panel.update(cx, |p, _| p.prepare_for_background());
+        }
+        // Dismiss any open TransferCenter popover while preserving jobs/history.
+        self.app_ctx
+            .transfers
+            .update(cx, |t, _| t.prepare_for_background());
+        // Only keep `SftpTabView` parked if it holds an active remote SSH
+        // session; otherwise drop it completely to free its memory.
+        let keep_sftp = self
+            .sftp_view
+            .read_with(cx, |v, _| v.has_remote_connection());
+        let parked_sftp = if keep_sftp {
+            self.sftp_view
+                .update(cx, |v, cx| v.prepare_for_background(cx));
+            Some(self.sftp_view.clone())
+        } else {
+            self.sftp_view
+                .update(cx, |v, cx| v.prepare_for_background(cx));
+            None
+        };
+
+        let parked = ParkedMainState {
+            sidebar_item: self.sidebar_item,
+            tabs: std::mem::take(&mut self.tabs),
+            active_tab_id: self.active_tab_id,
+            next_tab_id: self.next_tab_id,
+            terminal_views: std::mem::take(&mut self.terminal_views),
+            split_trees: std::mem::take(&mut self.split_trees),
+            pane_views: std::mem::take(&mut self.pane_views),
+            ai_panels: std::mem::take(&mut self.ai_panels),
+            next_pane_id: self.next_pane_id,
+            last_focused_pane: self.last_focused_pane.take(),
+            panel_active_tab: std::mem::take(&mut self.panel_active_tab),
+            panel_open: std::mem::take(&mut self.panel_open),
+            tunnels: self.app_ctx.tunnels.clone(),
+            transfers: self.app_ctx.transfers.clone(),
+            sftp_view: parked_sftp,
+            saved_bounds: window.window_bounds(),
+        };
+
+        // Drop any open modal/form state and host list caches.
+        self.hosts.clear();
+        self.hosts.shrink_to_fit();
+        self.connection_form = None;
+        self.ssh_import = None;
+        self.tunnel_form = None;
+        self.snippet_form = None;
+        self.group_form = None;
+        self.split_drag = None;
+        self.panel_drag = None;
+
+        cx.set_global(ParkedMainSlot {
+            state: Some(parked),
+        });
+        cx.set_global(MainAppHandle {
+            weak: None,
+            window: None,
+        });
+        AppState::clear_caches(cx);
+        crate::components::scroll::clear_window_scroll_lock(window.window_handle().window_id(), cx);
+        tracing::info!("app: parked live sessions and released UI state for macOS background");
+    }
+
     /// Wire cross-entity callbacks. Called once after construction.
-    pub fn wire(&mut self, cx: &mut Context<Self>) {
+    /// When `restored` is `true` (macOS reopen from background), rebinds
+    /// existing terminal callbacks and skips first-launch startup actions.
+    pub fn wire(&mut self, restored: bool, cx: &mut Context<Self>) {
         if self.wired {
             return;
         }
         self.wired = true;
 
-        let cmd = self.app_ctx.command_palette.clone();
-        let app = cx.entity().clone();
+        let cmd_weak = self.app_ctx.command_palette.downgrade();
+        let app_weak = cx.entity().downgrade();
 
-        // Hand the app entity to the tunnels panel so its per-row star toggle
-        // can drive favorite toggles without a new `set_state` param (which
-        // would require touching `content.rs`).
+        // Hand a weak app handle to the tunnels panel so its per-row star
+        // toggle can drive favorite toggles without forming a reference cycle.
         self.app_ctx
             .tunnels_panel
-            .update(cx, |p, _cx| p.set_app(app.clone()));
+            .update(cx, |p, _cx| p.set_app(app_weak.clone()));
 
-        // ---- Command palette callbacks ----
-        let cmd_for_close = cmd.clone();
-        let cmd_for_new = cmd.clone();
-        let app_for_cmd = app.clone();
+        // ---- Command palette callbacks (weak handles → zero ref cycles) ----
+        let cmd_for_close = cmd_weak.clone();
+        let cmd_for_new = cmd_weak.clone();
+        let cmd_for_host = cmd_weak;
+        let app_for_new = app_weak.clone();
+        let app_for_host = app_weak;
         self.app_ctx.command_palette.update(cx, move |cmd, _cx| {
             cmd.set_on_close({
-                let c = cmd_for_close.clone();
+                let c = cmd_for_close;
                 move |_, cx| {
-                    c.update(cx, |cmd, cx| cmd.close(cx));
+                    let _ = c.update(cx, |cmd, cx| cmd.close(cx));
                 }
             });
             cmd.set_on_new_connection({
-                let c = cmd_for_new.clone();
-                let a = app_for_cmd.clone();
+                let c = cmd_for_new;
+                let a = app_for_new;
                 move |ct, w, cx| {
                     match ct {
                         ConnectionType::LocalTerminal => {
-                            a.update(cx, |app, cx| {
+                            let _ = a.update(cx, |app, cx| {
                                 app.add_tab(cx);
                             });
                         }
                         ConnectionType::SFTP => {
-                            a.update(cx, |app, cx| {
+                            let _ = a.update(cx, |app, cx| {
                                 app.activate_tab(1);
                                 cx.notify();
                             });
@@ -403,43 +641,43 @@ impl CrabportApp {
                                 }
                                 _ => None,
                             };
-                            a.update(cx, |app, _cx| {
+                            let _ = a.update(cx, |app, _cx| {
                                 app.activate_tab(0);
                                 app.sidebar_item = SidebarItem::Sessions;
                             });
-                            a.update(cx, |app, cx| {
+                            let _ = a.update(cx, |app, cx| {
                                 app.open_connection_form_with_kind(kind, w, cx);
                             });
                         }
                     }
-                    c.update(cx, |cmd, cx| cmd.close(cx));
+                    let _ = c.update(cx, |cmd, cx| cmd.close(cx));
                 }
             });
             cmd.set_on_select_host({
-                let c = cmd_for_new.clone();
-                let a = app_for_cmd.clone();
+                let c = cmd_for_host;
+                let a = app_for_host;
                 move |idx, _w, cx| {
-                    a.update(cx, |app, cx| {
+                    let _ = a.update(cx, |app, cx| {
                         let host_id = app.hosts.get(idx).map(|h| h.id).unwrap_or(-1);
                         if host_id >= 0 {
                             app.connect_to_host(host_id, cx);
                         }
                     });
-                    c.update(cx, |cmd, cx| cmd.close(cx));
+                    let _ = c.update(cx, |cmd, cx| cmd.close(cx));
                 }
             });
         });
 
-        // Kick off a background check for a newer GitHub release. If one
-        // exists, a non-auto-dismissing toast with a "详情" button (opens
-        // the release page) appears. Failures are silent.
-        crate::version_check::check_for_updates(self.app_ctx.notifications.clone(), cx);
+        if restored {
+            self.rebind_restored_terminals(cx);
+        } else {
+            // Kick off a background check for a newer GitHub release. If one
+            // exists, a non-auto-dismissing toast with a "详情" button appears.
+            crate::version_check::check_for_updates(self.app_ctx.notifications.clone(), cx);
 
-        // Apply the persisted startup page. Must run after `wired` is true
-        // (so callbacks the startup actions rely on — e.g. terminal pane
-        // focus tracking — are installed) and after `hosts` is populated
-        // (so `Session(id)` can validate the id against the live store).
-        self.apply_startup_page(cx);
+            // Apply the persisted startup page on fresh launch only.
+            self.apply_startup_page(cx);
+        }
     }
 
     /// Resolve [`AppearanceConfig::startup`] into the launch view. Called
@@ -729,8 +967,20 @@ pub fn open_main_window(cx: &mut App) {
 /// through [`handle_open_urls`] instead, which talks to the already-
 /// constructed `CrabportApp`.
 pub fn open_main_window_with_path(initial_path: Option<PathBuf>, cx: &mut App) {
+    // Reclaim any parked live sessions (from a prior macOS window close to
+    // Dock) so we reopen at the same bounds with all terminals/tunnels intact.
+    let parked = if cx.has_global::<ParkedMainSlot>() {
+        cx.global_mut::<ParkedMainSlot>().state.take()
+    } else {
+        None
+    };
+    let bounds = parked
+        .as_ref()
+        .map(|p| p.saved_bounds)
+        .unwrap_or_else(|| WindowBounds::centered(None, size(px(1200.0), px(800.0)), cx));
+
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(1200.0), px(800.0)), cx)),
+        window_bounds: Some(bounds),
         // Hide the system title bar on every platform so our in-app tab
         // bar fills the full window height, while still supplying a window
         // title (used by the taskbar,Expose, window switcher, etc.).
@@ -774,26 +1024,22 @@ pub fn open_main_window_with_path(initial_path: Option<PathBuf>, cx: &mut App) {
         ..Default::default()
     };
 
-    cx.open_window(options, |_window, cx| {
+    cx.open_window(options, move |_window, cx| {
         cx.new(move |cx| {
-            let app = cx.new(|cx| CrabportApp::new(_window, cx));
-            app.update(cx, |app, cx| app.wire(cx));
+            let restored = parked.is_some();
+            let app = cx.new(|cx| CrabportApp::new_or_restore(parked, _window, cx));
+            app.update(cx, |app, cx| app.wire(restored, cx));
 
-            // Publish a weak handle to the just-created `CrabportApp` so
-            // the macOS `on_open_urls` / argv launch path (registered in
-            // `main.rs`) can drive `add_tab_with_cwd` on the existing
-            // instance instead of having to walk the window tree. This
-            // is set after `wire` so the app is fully constructed.
+            // Publish weak handles to the main `CrabportApp` + its window so
+            // `reopen_main_window_if_closed`, `handle_open_urls`, and SFTP
+            // background callbacks can reach the live window cleanly.
             cx.set_global(MainAppHandle {
                 weak: Some(app.downgrade()),
+                window: Some(_window.window_handle()),
             });
 
-            // First-launch argv path: if the user launched CrabPort with a
-            // folder argument (e.g. via the macOS Services / Automator
-            // "Open in CrabPort" action, or directly from the shell),
-            // open a local-terminal tab in that folder right away. We do
-            // this after `wire` + `set_global` so the app is ready to
-            // accept the tab.
+            // First-launch argv / open-url path: open a local-terminal tab in
+            // the requested folder right away.
             if let Some(path) = initial_path.clone() {
                 app.update(cx, |app, cx| {
                     app.add_tab_with_cwd(Some(path), cx);
@@ -802,42 +1048,37 @@ pub fn open_main_window_with_path(initial_path: Option<PathBuf>, cx: &mut App) {
 
             // Window-close behavior differs by platform:
             //
-            // - **macOS**: closing the main window should hide the app to the
-            //   Dock (background) — keeping the process AND every in-memory
-            //   view (terminal sessions, SFTP connections, tunnel registry,
-            //   command palette, etc.) fully alive. The window object itself
-            //   stays alive, just hidden; clicking the Dock icon later
-            //   unhides the same window with all state intact (not a fresh
-            //   `CrabportApp`).
+            // - **macOS**: closing the main window genuinely closes and drops
+            //   the `Window`, `MacWindow`, `MetalRenderer`, `CAMetalLayer`,
+            //   glyph/SVG `MetalSpriteAtlas`, Taffy layout engine, and every
+            //   UI-only view/controller — releasing UI & GPU memory while
+            //   residing in the Dock. Live backend sessions (active terminals,
+            //   split panes, SSH tunnels, SFTP transfers, remote SFTP tab
+            //   sessions, AI conversations) are parked in `ParkedMainSlot`
+            //   with their UI caches cleared and frame pumps paused; clicking
+            //   the Dock icon (`on_reopen`) opens a fresh window and restores
+            //   them instantaneously.
             //
-            //   We do this by intercepting `windowShouldClose:` — returning
-            //   `false` cancels the close, then we `cx.hide()` to hide the
-            //   entire app (NSApp hide). The Dock-reopen path is wired in
-            //   `main.rs` via `Application::on_reopen` — when the user
-            //   clicks the Dock icon and no windows are visible, we call
-            //   `cx.activate(true)` to bring the same (hidden) window back.
-            //
-            // - **Windows / Linux**: closing the last window should quit
-            //   the app, matching native conventions. The macOS reopen flow
-            //   has no equivalent on these platforms, so leaving the process
-            //   alive would just strand an invisible app.
-            //
-            // `cx.on_release` fires when the window is actually released —
-            // on macOS we never release the window (we cancel the close),
-            //   so this hook only runs on non-macOS. The quit on non-mac is
-            //   per-window: as soon as the main window closes, the app
-            //   exits even if an auxiliary window (Settings/About) is still
-            //   open — which is the desired behavior since the main window
-            //   is the application root.
+            // - **Windows / Linux**: closing the main window quits the app,
+            //   matching native conventions.
             #[cfg(target_os = "macos")]
             {
-                // Intercept the close: return `false` so macOS doesn't
-                // release the window, then hide the app. The `on_window_should_close`
-                // callback gives us `&mut Window` + `&mut App`, so we can call
-                // the platform-level hide directly.
-                _window.on_window_should_close(cx, |_window, cx| {
-                    cx.hide();
-                    false
+                let app_for_close = app.downgrade();
+                _window.on_window_should_close(cx, move |window, cx| {
+                    if let Some(app) = app_for_close.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.park_for_background(window, cx);
+                        });
+                    }
+                    // Give GPUI a brief beat to finish releasing `Window`,
+                    // `MacWindow`, and `MetalRenderer`, then ask libmalloc to
+                    // return freed heap pages to macOS.
+                    cx.spawn(async move |_cx| {
+                        smol::Timer::after(std::time::Duration::from_millis(80)).await;
+                        release_macos_heap_pages();
+                    })
+                    .detach();
+                    true
                 });
             }
             #[cfg(not(target_os = "macos"))]
@@ -854,40 +1095,23 @@ pub fn open_main_window_with_path(initial_path: Option<PathBuf>, cx: &mut App) {
     .detach();
 }
 
-/// Restore the main window from the hidden (Docked) state on macOS.
+/// Restore or reopen the main window on macOS when the user clicks the Dock
+/// icon (`Application::on_reopen`).
 ///
-/// Called from `main.rs`'s `Application::on_reopen` callback (macOS Dock click
-/// when there are no visible windows). On macOS, clicking the Dock icon fires
-/// `applicationShouldHandleReopen:hasVisibleWindows:` — GPUI surfaces this as
-/// `on_reopen`. We unhide the app via `cx.activate(true)`, which brings the
-/// previously-hidden main window (the same window object that was hidden in
-/// `on_window_should_close`) back to the foreground.
-///
-/// Idempotent: if a window is already visible, this is a no-op — the
-/// `activate` call still focuses the app but doesn't create a duplicate window.
-///
-/// On non-macOS this function is effectively dead (the `on_reopen` callback
-/// only fires on macOS), but is harmless to call.
+/// If the main window is still open, activates and focuses it. If the main
+/// window was closed to background (releasing its Metal renderer & UI tree
+/// while parking live sessions in `ParkedMainSlot`), opens a fresh main window
+/// and re-hydrates every live session cleanly.
 pub fn reopen_main_window_if_closed(cx: &mut App) {
-    // If the main window was hidden via `cx.hide()` in
-    // `on_window_should_close`, it still exists in `cx.windows()` — GPUI
-    // doesn't release hidden windows. So we unhide the app, which brings
-    // the same window back without creating a new `CrabportApp`.
-    //
-    // The fallback (`cx.windows().is_empty()`) handles the edge case where
-    // the window was actually released (e.g. a crash-recovery path or a
-    // future refactor that releases the hidden window). In that case we
-    // open a fresh main window — same as a normal launch.
-    if !cx.windows().is_empty() {
-        // Bring the existing window to the front. `activate(true)` unhides
-        // the app and raises its windows; `activate_window()` on the
-        // active handle also focuses the specific window.
+    let existing = cx
+        .try_global::<MainAppHandle>()
+        .and_then(|h| h.weak.as_ref()?.upgrade().zip(h.window));
+    if let Some((_app, win_handle)) = existing {
         cx.activate(true);
-        if let Some(handle) = cx.active_window() {
-            let _ = handle.update(cx, |_, window, _cx| window.activate_window());
-        }
+        let _ = win_handle.update(cx, |_, window, _cx| window.activate_window());
         return;
     }
+    cx.activate(true);
     open_main_window(cx);
 }
 

@@ -103,7 +103,7 @@ pub struct SessionsView {
     // External data pushed in before each render.
     hosts: Vec<ConnectionHost>,
     form_state: Option<ConnectionFormState>,
-    app: Entity<CrabportApp>,
+    app: WeakEntity<CrabportApp>,
     // Global context menu host, used for the right-click menu on each row.
     context_menu: Option<Entity<ContextMenuController>>,
     // Global alert dialog host, used for the delete-confirmation prompt.
@@ -128,7 +128,7 @@ pub struct SessionsView {
 }
 
 impl SessionsView {
-    pub fn new(app: Entity<CrabportApp>) -> Self {
+    pub fn new(app: WeakEntity<CrabportApp>) -> Self {
         Self {
             hovered_host_id: None,
             context_menu_host_id: None,
@@ -196,8 +196,8 @@ impl GroupRenameView for SessionsView {
         &mut self.group_rename
     }
 
-    fn app_entity(&self) -> &Entity<CrabportApp> {
-        &self.app
+    fn app_entity(&self) -> Option<Entity<CrabportApp>> {
+        self.app.upgrade()
     }
 }
 
@@ -290,6 +290,9 @@ impl GroupedListView for SessionsView {
         let on_edit = self.on_edit.clone();
         let on_clone = self.on_clone.clone();
         let on_remove = self.on_remove.clone();
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
         host_row(
             host,
             is_favorite_copy,
@@ -298,7 +301,7 @@ impl GroupedListView for SessionsView {
             cx.entity().downgrade(),
             self.context_menu.clone(),
             self.alert_controller.clone(),
-            self.app.clone(),
+            app,
             self.on_connect.clone(),
             self.on_sftp_connect.clone(),
             move |w, cx| {
@@ -321,9 +324,10 @@ impl GroupedListView for SessionsView {
     }
 
     fn render_overlay(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        let app = self.app.upgrade()?;
         self.form_state
             .as_ref()
-            .map(|state| ConnectionFormView::new(state, self.app.clone()).into_any_element())
+            .map(|state| ConnectionFormView::new(state, app).into_any_element())
     }
 }
 

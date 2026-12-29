@@ -442,13 +442,15 @@ pub fn render_grouped_list<V: GroupedListView>(
             false,
             toggle_collapse(entity.clone(), g.id),
             None,
-            Some(group_menu_opener::<V>(
-                g,
-                entity.clone(),
-                view.app_entity().clone(),
-                context_menu.clone(),
-                alert.clone(),
-            )),
+            view.app_entity().map(|app| {
+                group_menu_opener::<V>(
+                    g,
+                    entity.clone(),
+                    app,
+                    context_menu.clone(),
+                    alert.clone(),
+                )
+            }),
             renaming_group_id == Some(g.id),
             if renaming_group_id == Some(g.id) {
                 rename_input.clone()

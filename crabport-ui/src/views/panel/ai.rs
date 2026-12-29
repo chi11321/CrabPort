@@ -680,6 +680,15 @@ impl AiPanel {
         }
     }
 
+    /// Release window-bound input entities before the macOS main window closes
+    /// to the Dock, keeping only the conversation history and any live stream.
+    pub fn prepare_for_background(&mut self) {
+        self.input = None;
+        self.combo_search = None;
+        self.combo_open = false;
+        self.input_empty = true;
+    }
+
     fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.input.is_some() {
             return;

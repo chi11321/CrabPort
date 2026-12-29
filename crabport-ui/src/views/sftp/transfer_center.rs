@@ -274,6 +274,14 @@ impl TransferCenter {
         self.open
     }
 
+    /// Dismiss any open popover anchor immediately when the macOS main window
+    /// closes to the Dock while keeping active transfer jobs & history intact.
+    pub fn prepare_for_background(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.open = false;
+        self.anchor = None;
+    }
+
     /// Number of records currently held.
     pub fn len(&self) -> usize {
         self.records.len()

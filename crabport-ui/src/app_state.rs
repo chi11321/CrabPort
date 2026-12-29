@@ -139,6 +139,16 @@ impl AppState {
         *cx.global::<Self>().history_cache.lock() = None;
     }
 
+    /// Drop all in-memory SQLite read caches (called when the macOS main
+    /// window closes to the Dock so background memory stays minimal). They
+    /// repopulate lazily from SQLite the next time a window opens.
+    pub fn clear_caches(cx: &App) {
+        let state = cx.global::<Self>();
+        *state.groups_cache.lock() = [None, None, None];
+        *state.snippets_cache.lock() = None;
+        *state.history_cache.lock() = None;
+    }
+
     /// Shared built-in updater entity.
     pub fn updater(cx: &App) -> Entity<crate::version_check::UpdateController> {
         cx.global::<Self>().updater.clone()

@@ -210,6 +210,50 @@ impl SftpTabView {
         }
     }
 
+    /// Returns `true` if either SFTP panel currently holds an active remote
+    /// SSH connection that should stay alive when the macOS window closes.
+    pub fn has_remote_connection(&self) -> bool {
+        self.left.host.is_remote() || self.right.host.is_remote()
+    }
+
+    /// Release all UI-only state, window-bound `InputState`s, overlays, and
+    /// strong controller/app references before the macOS main window closes,
+    /// keeping only active remote SFTP sessions alive.
+    pub fn prepare_for_background(&mut self, cx: &mut App) {
+        self.app = None;
+        self.context_menu = None;
+        self.alert_controller = None;
+        self.tooltip = None;
+        self.transfers = None;
+        self.host_selector = None;
+        self.host_selector_open_for = None;
+        self.hosts.clear();
+        self.hosts.shrink_to_fit();
+
+        for panel in [&mut self.left, &mut self.right] {
+            panel.path_input = None;
+            panel.last_synced_path = None;
+            panel.rename_input = None;
+            panel.mkdir_input = None;
+            panel.local_entries.clear();
+            panel.local_entries.shrink_to_fit();
+            panel.clear_interaction();
+            if let Some(term) = panel.host.terminal() {
+                term.update(cx, |v, _| v.prepare_for_background());
+            }
+        }
+    }
+
+    /// Resume any remote SFTP terminal sessions after the macOS main window
+    /// reopens.
+    pub fn resume_from_background(&mut self, cx: &mut App) {
+        for panel in [&self.left, &self.right] {
+            if let Some(term) = panel.host.terminal() {
+                term.update(cx, |v, _| v.resume_from_background());
+            }
+        }
+    }
+
     /// Read a local directory, returning `FileEntry` values sorted
     /// directories-first then alphabetically. Does NOT prepend `..` — that's
     /// added at render time so the entries vec stays a pure mirror of the
@@ -979,12 +1023,16 @@ impl SftpTabView {
             )
         });
 
-        // Wire callbacks for SFTP progress + transfer notifications.
-        let app_handle = self.app.clone().map(|e| e.downgrade());
+        // Wire callbacks for SFTP progress + transfer notifications. Look up
+        // `MainAppHandle` dynamically so notifications keep routing to the
+        // live main window even after macOS background close + reopen.
         let transfers_for_progress = self.transfers.clone();
         terminal_view.update(cx, |view, _cx| {
             view.set_on_sftp_progress_changed(move |cx| {
-                if let Some(ref ah) = app_handle {
+                if let Some(ah) = cx
+                    .try_global::<crate::app::MainAppHandle>()
+                    .and_then(|h| h.weak.clone())
+                {
                     let _ = ah.update(cx, |_, cx| cx.notify());
                 }
                 // Repaint the open transfer panel so its job rows animate with
@@ -1000,7 +1048,6 @@ impl SftpTabView {
             });
         });
 
-        let app_handle = self.app.clone().map(|e| e.downgrade());
         let transfers_ctrl = self.transfers.clone();
         terminal_view.update(cx, |view, _cx| {
             view.set_on_sftp_transfer_finished(move |kind, success, message, cx| {
@@ -1039,7 +1086,12 @@ impl SftpTabView {
                         });
                     }
                 }
-                let Some(ref ah) = app_handle else { return };
+                let Some(ah) = cx
+                    .try_global::<crate::app::MainAppHandle>()
+                    .and_then(|h| h.weak.clone())
+                else {
+                    return;
+                };
                 let perm_denied = !success && super::pane::is_sftp_permission_error(&message);
                 let _ = ah.update(cx, |app, cx| {
                     let (mut title, message_notif, level, duration) = match (kind, success) {

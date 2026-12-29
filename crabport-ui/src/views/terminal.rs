@@ -131,6 +131,9 @@ pub struct TerminalView {
     render_cache: SharedRenderCache,
     /// Set by data/status; consumed by the ~120Hz frame pump.
     needs_repaint: Arc<AtomicBool>,
+    /// True while the main macOS window is closed (app parked in background).
+    /// Suppresses frame-pump UI notifications until a new window re-attaches.
+    in_background: Arc<AtomicBool>,
     bindings: Vec<keybind::Binding>,
     pending_paste: bool,
     pending_copy: bool,
@@ -582,6 +585,7 @@ impl TerminalView {
         }
 
         let needs_repaint = Arc::new(AtomicBool::new(true));
+        let in_background = Arc::new(AtomicBool::new(false));
         // `is_focused` is created here (rather than only in the struct
         // literal) so it can be captured by the paint closure. Read to render
         // a solid cursor when focused vs. a hollow outline when not focused.
@@ -592,7 +596,7 @@ impl TerminalView {
         // the constructor-only ~120 Hz frame pump, which survives
         // reconnects and is therefore spawned exactly once here.
         Self::spawn_backend_listeners(&session, &overlay, &needs_repaint, cx);
-        Self::spawn_frame_pump(&overlay, &needs_repaint, cx);
+        Self::spawn_frame_pump(&overlay, &needs_repaint, &in_background, cx);
 
         // Shared atomics for the terminal grid scroll state. These are kept
         // fresh by the prepaint loop (`display_offset_atomic`, …) and are also
@@ -622,6 +626,7 @@ impl TerminalView {
             selection: Arc::new(Mutex::new(None)),
             render_cache: Arc::new(Mutex::new(RenderCache::default())),
             needs_repaint,
+            in_background,
             bindings: keybind::default_bindings(),
             pending_paste: false,
             pending_copy: false,
@@ -1081,10 +1086,12 @@ impl TerminalView {
     fn spawn_frame_pump(
         overlay: &SharedOverlayState,
         needs_repaint: &Arc<AtomicBool>,
+        in_background: &Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
         // Frame pump: at most ~120Hz, notify only when dirty.
         let dirty_pump = needs_repaint.clone();
+        let bg_pump = in_background.clone();
         let overlay_dirty_pump = overlay.clone();
         let pump_entity = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| {
@@ -1107,9 +1114,24 @@ impl TerminalView {
             // task wakeups and overlay locks per second, forever.
             const ANIM_TICK: std::time::Duration = std::time::Duration::from_micros(8333);
             const IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+            const BACKGROUND_TICK: std::time::Duration = std::time::Duration::from_millis(500);
             let mut fast_tick = true;
             loop {
-                smol::Timer::after(if fast_tick { ANIM_TICK } else { IDLE_TICK }).await;
+                let is_bg = bg_pump.load(Ordering::Relaxed);
+                let tick = if is_bg {
+                    BACKGROUND_TICK
+                } else if fast_tick {
+                    ANIM_TICK
+                } else {
+                    IDLE_TICK
+                };
+                smol::Timer::after(tick).await;
+                if bg_pump.load(Ordering::Relaxed) {
+                    if pump_entity.upgrade().is_none() {
+                        break;
+                    }
+                    continue;
+                }
                 let ov = overlay_dirty_pump.lock();
                 // Fold the overlay-side dirty flag (set from non-gpui threads,
                 // e.g. the SSH backend pushing a host-key prompt) into the
@@ -1171,6 +1193,32 @@ impl TerminalView {
 
     pub fn allow_sftp(&self) -> bool {
         self.session.allow_sftp()
+    }
+
+    /// Release all UI-only caches and window-bound subscriptions before the
+    /// macOS main window closes to the Dock, while keeping the live PTY/SSH
+    /// session intact.
+    pub fn prepare_for_background(&mut self) {
+        self.in_background.store(true, Ordering::Release);
+        self.is_focused.store(false, Ordering::Relaxed);
+        self.focus_sub = None;
+        self.applied_font_signature = None;
+        self.render_cache.lock().clear_all();
+        self.last_bounds.lock().take();
+        self.selection.lock().take();
+        self.marked_text.lock().take();
+        self.search_state = None;
+        self.search_visible = false;
+        self.search_matches.clear();
+        self.search_matches.shrink_to_fit();
+        self.search_active = None;
+    }
+
+    /// Resume UI rendering after a fresh macOS window re-attaches this live
+    /// terminal view.
+    pub fn resume_from_background(&mut self) {
+        self.in_background.store(false, Ordering::Release);
+        self.needs_repaint.store(true, Ordering::Release);
     }
 
     pub fn allow_history(&self) -> bool {

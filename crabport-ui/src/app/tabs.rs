@@ -94,21 +94,25 @@ impl CrabportApp {
     }
 
     /// Auto-close tab `id` when its terminal backend reports closed (child
-    /// shell exited / remote session ended). Note: deliberately captures a
-    /// STRONG handle to the app entity, matching the original wiring of
-    /// every tab creator.
+    /// shell exited / remote session ended). Uses a weak handle so closing the
+    /// macOS window releases `CrabportApp` cleanly; if the backend exits while
+    /// parked in macOS background, removes the tab from `ParkedMainState`.
     fn wire_close_tab_on_backend_closed(
         &self,
         terminal_view: &Entity<TerminalView>,
         id: u64,
         cx: &mut Context<Self>,
     ) {
-        let app_handle = cx.entity().clone();
+        let app_handle = cx.entity().downgrade();
         terminal_view.update(cx, |view, _cx| {
             view.set_on_backend_closed(move |cx| {
-                app_handle.update(cx, |app, cx| {
-                    app.close_tab(id, cx);
-                });
+                if let Some(app) = app_handle.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.close_tab(id, cx);
+                    });
+                } else {
+                    crate::app::remove_parked_pane_or_tab(id, None, cx);
+                }
             });
         });
     }
@@ -743,14 +747,14 @@ impl CrabportApp {
         Some(panel)
     }
 
-    /// Resolve the real pane id (the key in `pane_views`) for `view` by
-    /// entity equality, or `None` if the view isn't registered as a pane.
-    /// Needed because the `count` a `TerminalView` reports is the *tab_id*
-    /// for the primary pane of a terminal tab, not the pane id.
-    fn resolve_pane_id(&self, view: &Entity<TerminalView>) -> Option<u64> {
+    /// Resolve the real pane id (the key in `pane_views`) for `view_id` by
+    /// entity id, or `None` if the view isn't registered as a pane. Using
+    /// `EntityId` (rather than cloning `Entity<TerminalView>`) avoids a strong
+    /// self-reference cycle that would leak every closed terminal tab.
+    fn resolve_pane_id(&self, view_id: EntityId) -> Option<u64> {
         self.pane_views
             .iter()
-            .find(|(_, v)| **v == *view)
+            .find(|(_, v)| v.entity_id() == view_id)
             .map(|(p, _)| *p)
     }
 
@@ -939,13 +943,18 @@ impl CrabportApp {
         };
 
         // Each pane has an independent connection now, so only the pane
-        // whose backend closed is affected.
-        let app_handle = cx.entity().clone();
+        // whose backend closed is affected. Weak handle avoids retaining
+        // `CrabportApp` after the macOS window closes.
+        let app_handle = cx.entity().downgrade();
         view.update(cx, |v, _cx| {
             v.set_on_backend_closed(move |cx| {
-                app_handle.update(cx, |app, cx| {
-                    app.close_pane(tab_id, new_pane_id, cx);
-                });
+                if let Some(app) = app_handle.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.close_pane(tab_id, new_pane_id, cx);
+                    });
+                } else {
+                    crate::app::remove_parked_pane_or_tab(tab_id, Some(new_pane_id), cx);
+                }
             });
         });
         // Sync the split tree's active pane when this pane receives keyboard
@@ -1139,7 +1148,7 @@ impl CrabportApp {
         // pane of a terminal tab is also in `pane_views` (via
         // `init_split_for_tab`), so a single entity-equality scan covers
         // both primary and split panes.
-        let real_pane_id = self.resolve_pane_id(&view);
+        let real_pane_id = self.resolve_pane_id(view.entity_id());
         if let Some(pid) = real_pane_id {
             self.last_focused_pane = Some(pid);
         }
@@ -1288,34 +1297,12 @@ impl CrabportApp {
         let app_handle2 = cx.entity().downgrade();
         let app_handle3 = cx.entity().downgrade();
         let app_handle4 = cx.entity().downgrade();
-        // Capture the view entity so the `on_focused` callback can resolve
-        // the real pane_id (the key in `pane_views`) by entity equality.
-        // The `pane_id` passed to the callback is `TerminalView::count`,
-        // which for the primary pane of a non-split terminal tab is the
-        // *tab_id*, not the real pane_id — so `sync_active_pane_from_focus`
-        // can't find it in `split_trees` and would no-op, leaving
-        // `last_focused_pane` stale. Resolving via entity equality fixes
-        // the "split targets the wrong pane" bug.
-        let view_for_focus_cb = view.clone();
-        // Capture the view entity for the right-click context menu callback
-        // too. The `pane_id` passed to `on_context_menu` is also
-        // `TerminalView::count`, which for the primary pane is the tab_id,
-        // not the real pane_id. `show_terminal_context_menu` would then
-        // fall back to `terminal_views[tab_id]` — which tracks the
-        // *active* pane's view, not necessarily the one the user
-        // right-clicked. Resolving the real pane_id here by entity
-        // equality ensures the ctxmenu (and its Copy/Paste/Clear actions)
-        // operate on the exact pane the user clicked, not whatever pane
-        // last grabbed keyboard focus.
-        let view_for_ctx_cb = view.clone();
+        let view_id_for_focus = view.entity_id();
+        let view_id_for_ctx = view.entity_id();
         view.update(cx, |v, _cx| {
             v.set_on_focused(move |pane_id, cx| {
                 let _ = app_handle.update(cx, |app, cx| {
-                    // Try to resolve the real pane_id by entity equality.
-                    // Falls back to the passed-in `pane_id` if the view
-                    // isn't in `pane_views` (shouldn't happen, but is a
-                    // safe default).
-                    let real_pane_id = app.resolve_pane_id(&view_for_focus_cb).unwrap_or(pane_id);
+                    let real_pane_id = app.resolve_pane_id(view_id_for_focus).unwrap_or(pane_id);
                     app.sync_active_pane_from_focus(real_pane_id, cx);
                 });
             });
@@ -1344,21 +1331,59 @@ impl CrabportApp {
             });
             // Right-click inside the terminal pane surfaces a
             // Copy/Paste/Select-All context menu. Resolve the real pane_id
-            // (the key in `pane_views`) by entity equality so the menu
-            // actions target THIS pane, not whatever pane
-            // `terminal_views[tab_id]` happens to point at (which is the
-            // active pane, possibly a different split).
+            // (the key in `pane_views`) by entity id so the menu actions
+            // target THIS pane, not whatever pane `terminal_views[tab_id]`
+            // happens to point at (which is the active pane, possibly a
+            // different split).
             v.set_on_context_menu(move |_pane_id, pos, cx| {
                 let _ = app_handle3.update(cx, |app, cx| {
-                    // Find the real pane_id by entity equality. Falls back
-                    // to the passed-in `_pane_id` if the view isn't in
-                    // `pane_views` (shouldn't happen, but is a safe
-                    // default).
-                    let real_pane_id = app.resolve_pane_id(&view_for_ctx_cb).unwrap_or(_pane_id);
+                    let real_pane_id = app.resolve_pane_id(view_id_for_ctx).unwrap_or(_pane_id);
                     app.show_terminal_context_menu(real_pane_id, pos, cx);
                 });
             });
         });
+    }
+
+    /// Re-wire all live terminal pane callbacks onto this freshly created
+    /// `CrabportApp` instance after restoring from macOS background parking,
+    /// and resume their UI repaint pumps.
+    pub(crate) fn rebind_restored_terminals(&mut self, cx: &mut Context<Self>) {
+        let mut entries: Vec<(u64, u64, Entity<TerminalView>, bool)> = Vec::new();
+        for (&tab_id, tree) in &self.split_trees {
+            let ids = tree.pane_ids();
+            let is_single = ids.len() == 1;
+            for pane_id in ids {
+                if let Some(view) = self.pane_views.get(&pane_id) {
+                    entries.push((tab_id, pane_id, view.clone(), is_single));
+                }
+            }
+        }
+
+        for (tab_id, pane_id, view, is_single) in entries {
+            view.update(cx, |v, _| v.resume_from_background());
+            let allow_sftp = view.read_with(cx, |v, _| v.allow_sftp());
+            if is_single {
+                self.wire_close_tab_on_backend_closed(&view, tab_id, cx);
+                self.register_cwd_changed_callback(&view, cx);
+            } else {
+                let app_handle = cx.entity().downgrade();
+                view.update(cx, |v, _| {
+                    v.set_on_backend_closed(move |cx| {
+                        if let Some(app) = app_handle.upgrade() {
+                            app.update(cx, |app, cx| {
+                                app.close_pane(tab_id, pane_id, cx);
+                            });
+                        } else {
+                            crate::app::remove_parked_pane_or_tab(tab_id, Some(pane_id), cx);
+                        }
+                    });
+                });
+            }
+            if allow_sftp {
+                self.wire_sftp_transfer_toasts(&view, cx);
+            }
+            self.register_pane_focus_callback(&view, cx);
+        }
     }
 
     /// Wire a freshly-created pane's `on_cwd_changed` callback so that when

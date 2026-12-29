@@ -79,7 +79,7 @@ pub struct TunnelsPanel {
     /// (the panel's `set_state` callbacks are wired from `content.rs` and
     /// can't grow new params without touching that file, so the panel
     /// reaches the app directly via this handle for the star toggle).
-    app: Option<Entity<CrabportApp>>,
+    app: Option<WeakEntity<CrabportApp>>,
     /// Start callback — invoked with `(tunnel_id, tab_id)` on double-click /
     /// context-menu "Start". Routes to `CrabportApp::start_tunnel_borrowed`.
     on_start: Option<Rc<dyn Fn(i64, &mut App)>>,
@@ -205,7 +205,7 @@ impl TunnelsPanel {
 impl TunnelsPanel {
     /// Set the app entity handle (called once from `CrabportApp::wire` so the
     /// panel can drive favorite toggles without a new `set_state` param).
-    pub fn set_app(&mut self, app: Entity<CrabportApp>) {
+    pub fn set_app(&mut self, app: WeakEntity<CrabportApp>) {
         self.app = Some(app);
     }
 }
@@ -275,7 +275,7 @@ impl Render for TunnelsPanel {
             }
         }
 
-        let app_for_list = self.app.clone();
+        let app_for_list = self.app.as_ref().and_then(|w| w.upgrade());
 
         let list = v_virtual_list(
             cx.entity(),

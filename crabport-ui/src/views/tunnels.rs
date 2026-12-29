@@ -79,8 +79,8 @@ pub struct TunnelsView {
     // External data pushed in before each render.
     tunnels: Vec<TunnelView>,
     hosts: Vec<ConnectionHost>,
-    /// Held for the context-menu/alert wiring (mirrors `SessionsView`).
-    app: Entity<CrabportApp>,
+    /// Held weakly for context-menu/alert wiring (avoids a cycle with `AppCtx`).
+    app: WeakEntity<CrabportApp>,
     // Global context menu host, used for the right-click menu on each row.
     context_menu: Option<Entity<ContextMenuController>>,
     // Global alert dialog host, used for the delete-confirmation prompt.
@@ -104,7 +104,7 @@ pub struct TunnelsView {
 }
 
 impl TunnelsView {
-    pub fn new(app: Entity<CrabportApp>) -> Self {
+    pub fn new(app: WeakEntity<CrabportApp>) -> Self {
         Self {
             hovered_tunnel_id: None,
             context_menu_tunnel_id: None,
@@ -169,8 +169,8 @@ impl GroupRenameView for TunnelsView {
         &mut self.group_rename
     }
 
-    fn app_entity(&self) -> &Entity<CrabportApp> {
-        &self.app
+    fn app_entity(&self) -> Option<Entity<CrabportApp>> {
+        self.app.upgrade()
     }
 }
 
@@ -246,6 +246,9 @@ impl GroupedListView for TunnelsView {
         let on_stop = self.on_stop.clone();
         let on_edit = self.on_edit.clone();
         let on_remove = self.on_remove.clone();
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
         tunnel_row(
             tunnel,
             &host_name,
@@ -255,7 +258,7 @@ impl GroupedListView for TunnelsView {
             cx.entity().downgrade(),
             self.context_menu.clone(),
             self.alert_controller.clone(),
-            self.app.clone(),
+            app,
             move |w, cx| {
                 if let Some(ref cb) = on_start {
                     cb(tunnel_id, w, cx);
@@ -293,7 +296,8 @@ impl GroupedListView for TunnelsView {
             .filter(|h| h.kind == crate::views::sessions::ConnectionKind::SSH)
             .cloned()
             .collect::<Vec<_>>();
-        Some(TunnelFormView::new(state, self.app.clone(), form_hosts, cx).into_any_element())
+        let app = self.app.upgrade()?;
+        Some(TunnelFormView::new(state, app, form_hosts, cx).into_any_element())
     }
 }
 
