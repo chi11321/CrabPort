@@ -209,29 +209,25 @@ pub(crate) fn toggle_maximize(window: &mut Window) {
 /// mouse-down event.
 ///
 /// Platform behavior:
-/// - **macOS**: no-op. macOS already provides window drag via the
-///   transparent system title bar + `traffic_light_position`; client-side
-///   drag regions are not needed there (and `Window::start_window_move`
-///   is a no-op on macOS anyway).
+/// - **macOS**: calls [`Window::start_window_move`], which invokes
+///   `-[NSWindow performWindowDragWithEvent:]`. Used with
+///   `WindowOptions::app_owns_titlebar_drag = true` on the main window so
+///   empty tab-bar space moves the window while tab chips can be freely
+///   dragged to merge without fighting AppKit's native titlebar drag.
 /// - **Windows**: no-op at the app level. `window_control_area(Drag)` makes
 ///   `WM_NCHITTEST` return `HTCAPTION`, so Windows itself drives the drag
-///   via `WM_NCLBUTTONDOWN` — calling `start_window_move` here would be
-///   redundant (and GPUI's `start_window_move` is a no-op on Windows
-///   anyway).
+///   via `WM_NCLBUTTONDOWN`.
 /// - **Linux (X11/Wayland)**: GPUI's `on_hit_test_window_control` is a
-///   no-op, so `window_control_area(Drag)` alone does nothing. We must
-///   explicitly call [`Window::start_window_move`], which fires
-///   `_NET_WM_MOVERESIZE` (X11) / `xdg_toplevel._move` (Wayland) to let
-///   the compositor take over the drag.
+///   no-op, so we explicitly call [`Window::start_window_move`] to trigger
+///   `_NET_WM_MOVERESIZE` (X11) / `xdg_toplevel._move` (Wayland).
 pub(crate) fn start_window_move(window: &mut Window) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         window.start_window_move();
     }
 
-    // macOS and Windows handle drag natively (see doc comment); no app-side
-    // call needed.
-    #[cfg(not(target_os = "linux"))]
+    // Windows drives native drag via `WM_NCHITTEST` → `HTCAPTION`.
+    #[cfg(target_os = "windows")]
     {
         let _ = window;
     }

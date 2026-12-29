@@ -13,7 +13,7 @@ use crate::views::terminal::TerminalView;
 use crate::views::terminal::connection_overlay::{
     ConnectionLogLevel, ConnectionOverlayState, SharedOverlayState,
 };
-use crate::views::terminal::split::{SplitDir, SplitTree};
+use crate::views::terminal::split::{SplitDir, SplitSide, SplitTree};
 use crabport_serial::backend::SerialBackend;
 use crabport_serial::session::SerialConnectionInfo;
 use crabport_ssh::backend::SshBackend;
@@ -73,8 +73,6 @@ impl CrabportApp {
 
         let terminal_view = cx.new(|cx| TerminalView::new_with_cwd(id, cwd, cx));
 
-        // When the local PTY child exits, automatically close the tab.
-        self.wire_close_tab_on_backend_closed(&terminal_view, id, cx);
         self.wire_sftp_transfer_toasts(&terminal_view, cx);
         self.finish_tab_registration(id, terminal_view, cx);
         id
@@ -93,14 +91,19 @@ impl CrabportApp {
         id
     }
 
-    /// Auto-close tab `id` when its terminal backend reports closed (child
-    /// shell exited / remote session ended). Uses a weak handle so closing the
-    /// macOS window releases `CrabportApp` cleanly; if the backend exits while
-    /// parked in macOS background, removes the tab from `ParkedMainState`.
-    fn wire_close_tab_on_backend_closed(
+    /// Auto-close pane `pane_id` inside tab `tab_id` when its terminal backend
+    /// reports closed (child shell exited / remote session ended). Because
+    /// `close_pane` closes the whole tab when the last pane exits, this single
+    /// helper works identically for single-pane and multi-pane tabs — and
+    /// prevents a primary pane exit from nuking sibling panes after a split or
+    /// merge. Uses a weak handle so closing the macOS window releases
+    /// `CrabportApp` cleanly; if the backend exits while parked in macOS
+    /// background, removes the pane/tab from `ParkedMainState`.
+    fn wire_pane_backend_closed(
         &self,
         terminal_view: &Entity<TerminalView>,
-        id: u64,
+        tab_id: u64,
+        pane_id: u64,
         cx: &mut Context<Self>,
     ) {
         let app_handle = cx.entity().downgrade();
@@ -108,10 +111,10 @@ impl CrabportApp {
             view.set_on_backend_closed(move |cx| {
                 if let Some(app) = app_handle.upgrade() {
                     app.update(cx, |app, cx| {
-                        app.close_tab(id, cx);
+                        app.close_pane(tab_id, pane_id, cx);
                     });
                 } else {
-                    crate::app::remove_parked_pane_or_tab(id, None, cx);
+                    crate::app::remove_parked_pane_or_tab(tab_id, Some(pane_id), cx);
                 }
             });
         });
@@ -302,7 +305,8 @@ impl CrabportApp {
         self.register_cwd_changed_callback(&terminal_view, cx);
 
         self.terminal_views.insert(id, terminal_view.clone());
-        self.init_split_for_tab(id, terminal_view);
+        let pane_id = self.init_split_for_tab(id, terminal_view.clone());
+        self.wire_pane_backend_closed(&terminal_view, id, pane_id, cx);
 
         self.active_tab_id = id;
     }
@@ -445,8 +449,6 @@ impl CrabportApp {
             cx,
         );
 
-        // When the SSH session closes, automatically close the tab.
-        self.wire_close_tab_on_backend_closed(&terminal_view, id, cx);
         self.wire_sftp_transfer_toasts(&terminal_view, cx);
 
         // Wire the `CrabPortTunnel` source captured above into the view so
@@ -605,9 +607,6 @@ impl CrabportApp {
         // persistent connection history.
         self.wire_connection_history(&terminal_view, name, kind, address, port, username, cx);
 
-        // Auto-close the tab when the session ends.
-        self.wire_close_tab_on_backend_closed(&terminal_view, id, cx);
-
         self.finish_tab_registration(id, terminal_view, cx);
         id
     }
@@ -646,17 +645,14 @@ impl CrabportApp {
                 if let Some(view) = self.pane_views.remove(&pane_id) {
                     view.update(cx, |v, _cx| v.close());
                 }
-                // Drop the pane's AI panel with it — the conversation belongs
-                // to this terminal session.
-                self.ai_panels.remove(&pane_id);
                 // Clear last-focused record if it pointed at one of these.
                 if self.last_focused_pane == Some(pane_id) {
                     self.last_focused_pane = None;
                 }
             }
         }
-        // Drop this tab's per-tab panel state so the HashMaps don't leak
-        // entries for closed tabs.
+        // Drop this tab's unified AI panel and per-tab panel state.
+        self.ai_panels.remove(&id);
         self.panel_active_tab.remove(&id);
         self.panel_open.remove(&id);
         self.app_ctx.tunnels_panel.update(cx, |panel, cx| {
@@ -696,27 +692,48 @@ impl CrabportApp {
     /// after the [`TerminalView`] is created and inserted into
     /// `terminal_views`. Initializes a single-pane [`SplitTree`] and the
     /// pane-view registry.
-    pub fn init_split_for_tab(&mut self, tab_id: u64, view: Entity<TerminalView>) {
+    pub fn init_split_for_tab(&mut self, tab_id: u64, view: Entity<TerminalView>) -> u64 {
         let pane_id = self.alloc_pane_id();
         self.pane_views.insert(pane_id, view);
         self.split_trees.insert(tab_id, SplitTree::single(pane_id));
+        pane_id
     }
 
-    /// The AI panel bound to `pane_id`, created on first use.
+    /// Return the active pane id and all `(pane_id, view)` pairs in layout
+    /// order for terminal tab `tab_id`. Used by the per-tab AI panel so one
+    /// conversation can inspect and drive every split pane in the window.
+    pub fn tab_terminal_views(
+        &self,
+        tab_id: u64,
+    ) -> Option<(u64, Vec<(u64, Entity<TerminalView>)>)> {
+        let tree = self.split_trees.get(&tab_id)?;
+        let panes = tree
+            .pane_ids()
+            .into_iter()
+            .filter_map(|pid| self.pane_views.get(&pid).cloned().map(|v| (pid, v)))
+            .collect::<Vec<_>>();
+        if panes.is_empty() {
+            return None;
+        }
+        Some((tree.active_pane, panes))
+    }
+
+    /// The AI panel bound to `tab_id`, created on first use.
     ///
-    /// Panels are per terminal session: each pane keeps its own conversation
-    /// (and its own agent session, whose tools act on that terminal only).
-    /// Returns `None` for a pane with no registered view — a tab without a
-    /// terminal, e.g. the Home page.
+    /// Panels are per terminal tab: one conversation spans all split panes
+    /// inside the tab so the AI agent can inspect and drive every connected
+    /// terminal in that window. Returns `None` for non-terminal tabs.
     pub fn ai_panel_for(
         &mut self,
-        pane_id: u64,
+        tab_id: u64,
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::views::panel::ai::AiPanel>> {
-        if let Some(panel) = self.ai_panels.get(&pane_id) {
+        if let Some(panel) = self.ai_panels.get(&tab_id) {
             return Some(panel.clone());
         }
-        let view = self.pane_views.get(&pane_id)?.clone();
+        if !self.split_trees.contains_key(&tab_id) {
+            return None;
+        }
         // Registry-tunnel mutations an agent tool asks for are drained here,
         // on the UI thread: the registry itself is context-free, but starting
         // / stopping / deleting a config goes through the app's own methods,
@@ -724,6 +741,7 @@ impl CrabportApp {
         // the panel drops the sender.
         let (registry_commands, command_rx) = async_channel::unbounded();
         let app = cx.entity().downgrade();
+        let app_for_session = app.clone();
         cx.spawn(async move |_this, cx| {
             use crate::views::panel::ai::RegistryCommand;
             while let Ok(command) = command_rx.recv().await {
@@ -738,12 +756,13 @@ impl CrabportApp {
         })
         .detach();
         let session = crate::views::panel::ai::AiSession {
-            terminal: view.downgrade(),
+            tab_id,
+            app: app_for_session,
             tunnels: self.app_ctx.tunnels.clone(),
             registry_commands,
         };
         let panel = cx.new(|_cx| crate::views::panel::ai::AiPanel::new(session));
-        self.ai_panels.insert(pane_id, panel.clone());
+        self.ai_panels.insert(tab_id, panel.clone());
         Some(panel)
     }
 
@@ -945,18 +964,7 @@ impl CrabportApp {
         // Each pane has an independent connection now, so only the pane
         // whose backend closed is affected. Weak handle avoids retaining
         // `CrabportApp` after the macOS window closes.
-        let app_handle = cx.entity().downgrade();
-        view.update(cx, |v, _cx| {
-            v.set_on_backend_closed(move |cx| {
-                if let Some(app) = app_handle.upgrade() {
-                    app.update(cx, |app, cx| {
-                        app.close_pane(tab_id, new_pane_id, cx);
-                    });
-                } else {
-                    crate::app::remove_parked_pane_or_tab(tab_id, Some(new_pane_id), cx);
-                }
-            });
-        });
+        self.wire_pane_backend_closed(&view, tab_id, new_pane_id, cx);
         // Sync the split tree's active pane when this pane receives keyboard
         // focus, so subsequent splits target the focused pane.
         self.register_pane_focus_callback(&view, cx);
@@ -1004,8 +1012,6 @@ impl CrabportApp {
         if let Some(view) = self.pane_views.remove(&pane_id) {
             view.update(cx, |v, _cx| v.close());
         }
-        // The pane's AI conversation ends with its terminal.
-        self.ai_panels.remove(&pane_id);
         // If the closed pane was the last focused one, drop the record so
         // `split_active_pane` falls back to the tree's active pane.
         if self.last_focused_pane == Some(pane_id) {
@@ -1227,26 +1233,56 @@ impl CrabportApp {
             },
         ));
 
-        // Close Pane — collapses the split the right-clicked pane belongs
-        // to (#89). Only offered when the tab actually has more than one
-        // pane, so the item never appears where there is nothing to close:
-        // with a single pane, closing means closing the tab, and the tab
-        // bar already has a close button for that.
+        // Close Pane / Detach Pane / Sync Input — only offered when the tab
+        // has multiple panes.
         if let Some(pane_id) = real_pane_id
-            && let Some(close_tab_id) = self.tab_id_for_pane(pane_id)
-            && let Some(tree) = self.split_trees.get(&close_tab_id)
+            && let Some(pane_tab_id) = self.tab_id_for_pane(pane_id)
+            && let Some(tree) = self.split_trees.get(&pane_tab_id)
             && tree.root.find_pane(pane_id)
-            && tree.root.pane_ids().len() > 1
         {
-            let app_for_close = cx.entity().clone();
+            let app_for_connect = cx.entity().downgrade();
             items.push(ContextMenuItem::new(
-                t!("terminal.close_pane").to_string(),
-                move |_w, cx| {
-                    app_for_close.update(cx, |app, cx| {
-                        app.close_pane(close_tab_id, pane_id, cx);
+                t!("terminal.split_connect").to_string(),
+                move |w, cx| {
+                    let _ = app_for_connect.update(cx, |app, cx| {
+                        app.open_split_host_selector(pane_tab_id, pane_id, SplitDir::Vertical, w, cx);
                     });
                 },
             ));
+
+            if tree.root.pane_ids().len() > 1 {
+                let app_for_detach = cx.entity().downgrade();
+                items.push(ContextMenuItem::new(
+                    t!("terminal.detach_pane").to_string(),
+                    move |_w, cx| {
+                        let _ = app_for_detach.update(cx, |app, cx| {
+                            app.detach_pane_to_tab(pane_tab_id, pane_id, cx);
+                        });
+                    },
+                ));
+
+                let app_for_sync = cx.entity().downgrade();
+                let sync_label = if tree.sync_input {
+                    format!("✓ {}", t!("terminal.sync_input"))
+                } else {
+                    t!("terminal.sync_input").to_string()
+                };
+                items.push(ContextMenuItem::new(sync_label, move |_w, cx| {
+                    let _ = app_for_sync.update(cx, |app, cx| {
+                        app.toggle_sync_input(pane_tab_id, cx);
+                    });
+                }));
+
+                let app_for_close = cx.entity().downgrade();
+                items.push(ContextMenuItem::new(
+                    t!("terminal.close_pane").to_string(),
+                    move |_w, cx| {
+                        let _ = app_for_close.update(cx, |app, cx| {
+                            app.close_pane(pane_tab_id, pane_id, cx);
+                        });
+                    },
+                ));
+            }
         }
 
         // Clear Screen — erases the visible terminal display but keeps
@@ -1284,6 +1320,396 @@ impl CrabportApp {
         });
     }
 
+    /// Open the host selector overlay so the user can pick any saved host
+    /// (SSH / Telnet / Serial) or Local Terminal to connect directly into a
+    /// new split pane alongside `target_pane`.
+    pub fn open_split_host_selector(
+        &mut self,
+        tab_id: u64,
+        target_pane: u64,
+        dir: SplitDir,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .split_trees
+            .get(&tab_id)
+            .is_some_and(|t| t.root.find_pane(target_pane))
+        {
+            return;
+        }
+        self.split_host_target = Some((tab_id, target_pane, dir));
+
+        let selector = self.split_host_selector.get_or_insert_with(|| {
+            let app_for_close = cx.entity().downgrade();
+            let app_for_select = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut overlay =
+                    crate::components::host_selector::HostSelectorOverlay::new(window, cx)
+                        .allow_all_kinds(true)
+                        .id_prefix("split-host-selector");
+                overlay.set_on_close(move |_w, cx| {
+                    let _ = app_for_close.update(cx, |app, cx| {
+                        app.split_host_target = None;
+                        if let Some(sel) = app.split_host_selector.clone() {
+                            sel.update(cx, |s, cx| s.close(cx));
+                        }
+                        cx.notify();
+                    });
+                });
+                overlay.set_on_select(move |host_id, _w, cx| {
+                    let _ = app_for_select.update(cx, |app, cx| {
+                        if let Some(sel) = app.split_host_selector.clone() {
+                            sel.update(cx, |s, cx| s.close(cx));
+                        }
+                        if let Some((tab_id, target_pane, dir)) = app.split_host_target.take() {
+                            app.split_pane_with_host(tab_id, target_pane, dir, host_id, cx);
+                        }
+                    });
+                });
+                overlay
+            })
+        });
+
+        let mut sorted_hosts = self.hosts.clone();
+        sorted_hosts.sort_by(|a, b| {
+            b.favorite
+                .cmp(&a.favorite)
+                .then_with(|| b.last_login.cmp(&a.last_login))
+        });
+        selector.update(cx, |s, cx| {
+            s.set_hosts(sorted_hosts);
+            s.open(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Connect a new terminal (`None` = local shell, `Some(host_id)` = saved
+    /// SSH/Telnet/Serial host) and immediately splice it into `tab_id` next to
+    /// `target_pane`. Reuses `connect_to_host` / `add_tab` so all credential,
+    /// jump-host, proxy, TOFU host-key, SFTP, and history wiring is identical.
+    pub fn split_pane_with_host(
+        &mut self,
+        tab_id: u64,
+        target_pane: u64,
+        dir: SplitDir,
+        host_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .split_trees
+            .get(&tab_id)
+            .is_some_and(|t| t.root.find_pane(target_pane))
+        {
+            return;
+        }
+        let new_tab_id = match host_id {
+            Some(hid) => self.connect_to_host(hid, cx),
+            None => Some(self.add_tab(cx)),
+        };
+        let Some(new_tab_id) = new_tab_id else {
+            return;
+        };
+        self.merge_tab_into_pane(new_tab_id, tab_id, target_pane, dir, cx);
+    }
+
+    /// Merge all panes of `source_tab_id` into `target_tab_id` (splitting
+    /// `target_tab_id`'s active pane in `dir`).
+    pub fn merge_tab_into(
+        &mut self,
+        source_tab_id: u64,
+        target_tab_id: u64,
+        dir: SplitDir,
+        cx: &mut Context<Self>,
+    ) {
+        if source_tab_id == target_tab_id {
+            return;
+        }
+        let Some(target_pane) = self.split_trees.get(&target_tab_id).map(|t| t.active_pane) else {
+            return;
+        };
+        self.merge_tab_into_pane(source_tab_id, target_tab_id, target_pane, dir, cx);
+    }
+
+    /// Splice `source_tab_id`'s entire split subtree into `target_tab_id`
+    /// beside `target_pane`, removing `source_tab_id` from the tab bar.
+    pub fn merge_tab_into_pane(
+        &mut self,
+        source_tab_id: u64,
+        target_tab_id: u64,
+        target_pane: u64,
+        dir: SplitDir,
+        cx: &mut Context<Self>,
+    ) {
+        let side = match dir {
+            SplitDir::Vertical => SplitSide::Right,
+            SplitDir::Horizontal => SplitSide::Bottom,
+        };
+        self.merge_tab_into_pane_at(source_tab_id, target_tab_id, target_pane, side, cx);
+    }
+
+    /// Splice `source_tab_id`'s entire split subtree onto a specific edge
+    /// (`Left` / `Right` / `Top` / `Bottom`) of `target_pane` inside
+    /// `target_tab_id`, removing `source_tab_id` from the tab bar.
+    pub fn merge_tab_into_pane_at(
+        &mut self,
+        source_tab_id: u64,
+        target_tab_id: u64,
+        target_pane: u64,
+        side: SplitSide,
+        cx: &mut Context<Self>,
+    ) {
+        if source_tab_id == target_tab_id {
+            return;
+        }
+        if !self.split_trees.contains_key(&source_tab_id)
+            || !self
+                .split_trees
+                .get(&target_tab_id)
+                .is_some_and(|t| t.root.find_pane(target_pane))
+        {
+            return;
+        }
+        let Some(source_tree) = self.split_trees.remove(&source_tab_id) else {
+            return;
+        };
+
+        // Clean up source tab's UI chrome & tab-level state (its panes stay alive).
+        let tab_btn_id = ElementId::Name(format!("tab-{}", source_tab_id).into());
+        let tab_wrapper_id = ElementId::Name(format!("tab-wrapper-{}", source_tab_id).into());
+        Button::cleanup_animation(&tab_btn_id, true);
+        gpui_animation::reset_transition(&tab_wrapper_id);
+
+        self.terminal_views.remove(&source_tab_id);
+        self.panel_active_tab.remove(&source_tab_id);
+        self.panel_open.remove(&source_tab_id);
+        self.ai_panels.remove(&source_tab_id);
+        self.tabs.retain(|t| t.id != source_tab_id);
+
+        let moved_pane_ids = source_tree.pane_ids();
+        let focus_pane = source_tree.active_pane;
+        for pid in &moved_pane_ids {
+            if let Some(view) = self.pane_views.get(pid).cloned() {
+                self.wire_pane_backend_closed(&view, target_tab_id, *pid, cx);
+            }
+        }
+
+        if let Some(target_tree) = self.split_trees.get_mut(&target_tab_id) {
+            target_tree.splice_subtree_at(target_pane, side, source_tree.root, focus_pane);
+        }
+
+        self.active_tab_id = target_tab_id;
+        self.sync_active_pane_view(target_tab_id, focus_pane);
+        self.focus_pane_next_frame(focus_pane, cx);
+    }
+
+    /// Detach `pane_id` from a multi-pane tab (`tab_id`) into its own
+    /// standalone terminal tab, keeping the live terminal session intact.
+    pub fn detach_pane_to_tab(&mut self, tab_id: u64, pane_id: u64, cx: &mut Context<Self>) {
+        let can_detach = self
+            .split_trees
+            .get(&tab_id)
+            .is_some_and(|t| t.root.find_pane(pane_id) && t.pane_ids().len() > 1);
+        if !can_detach {
+            return;
+        }
+        let Some(view) = self.pane_views.get(&pane_id).cloned() else {
+            return;
+        };
+        let Some(old_tree) = self.split_trees.remove(&tab_id) else {
+            return;
+        };
+        let Some(remaining_tree) = old_tree.remove_pane(pane_id) else {
+            return;
+        };
+        let remaining_active = remaining_tree.active_pane;
+        self.split_trees.insert(tab_id, remaining_tree);
+        self.sync_active_pane_view(tab_id, remaining_active);
+
+        let remote_host = view.read_with(cx, |v, _| v.remote_host().to_string());
+        let is_remote = !remote_host.is_empty();
+        let title = if is_remote {
+            remote_host
+        } else {
+            t!("terminal.local_label").to_string()
+        };
+        let new_tab_id = self.push_tab(title, is_remote);
+        self.split_trees
+            .insert(new_tab_id, SplitTree::single(pane_id));
+        self.terminal_views.insert(new_tab_id, view.clone());
+        self.wire_pane_backend_closed(&view, new_tab_id, pane_id, cx);
+
+        self.active_tab_id = new_tab_id;
+        self.focus_pane_next_frame(pane_id, cx);
+    }
+
+    /// Rearrange `source_pane_id` (from `source_tab_id`) onto `side`
+    /// (`Left` / `Right` / `Top` / `Bottom`) of `target_pane_id` inside
+    /// `target_tab_id`. Handles both in-tab pane reordering and cross-tab
+    /// pane moves cleanly.
+    pub fn move_pane_to(
+        &mut self,
+        source_tab_id: u64,
+        source_pane_id: u64,
+        target_tab_id: u64,
+        target_pane_id: u64,
+        side: SplitSide,
+        cx: &mut Context<Self>,
+    ) {
+        if source_tab_id == target_tab_id {
+            if let Some(tree) = self.split_trees.get_mut(&target_tab_id) {
+                if tree.move_pane(source_pane_id, target_pane_id, side) {
+                    self.sync_active_pane_view(target_tab_id, source_pane_id);
+                    self.focus_pane_next_frame(source_pane_id, cx);
+                }
+            }
+            return;
+        }
+        // Cross-tab single-pane move: detach from source tab and splice into target.
+        let Some(view) = self.pane_views.get(&source_pane_id).cloned() else {
+            return;
+        };
+        if !self
+            .split_trees
+            .get(&target_tab_id)
+            .is_some_and(|t| t.root.find_pane(target_pane_id))
+        {
+            return;
+        }
+        if let Some(old_tree) = self.split_trees.remove(&source_tab_id) {
+            if let Some(remaining) = old_tree.remove_pane(source_pane_id) {
+                let remaining_active = remaining.active_pane;
+                self.split_trees.insert(source_tab_id, remaining);
+                self.sync_active_pane_view(source_tab_id, remaining_active);
+            } else {
+                // Source tab became empty — remove its chrome cleanly.
+                let tab_btn_id = ElementId::Name(format!("tab-{}", source_tab_id).into());
+                let tab_wrapper_id =
+                    ElementId::Name(format!("tab-wrapper-{}", source_tab_id).into());
+                Button::cleanup_animation(&tab_btn_id, true);
+                gpui_animation::reset_transition(&tab_wrapper_id);
+                self.terminal_views.remove(&source_tab_id);
+                self.panel_active_tab.remove(&source_tab_id);
+                self.panel_open.remove(&source_tab_id);
+                self.ai_panels.remove(&source_tab_id);
+                self.tabs.retain(|t| t.id != source_tab_id);
+            }
+        }
+        self.wire_pane_backend_closed(&view, target_tab_id, source_pane_id, cx);
+        if let Some(target_tree) = self.split_trees.get_mut(&target_tab_id) {
+            target_tree.splice_subtree_at(
+                target_pane_id,
+                side,
+                crate::views::terminal::split::SplitNode::Pane(source_pane_id),
+                source_pane_id,
+            );
+        }
+        self.active_tab_id = target_tab_id;
+        self.sync_active_pane_view(target_tab_id, source_pane_id);
+        self.focus_pane_next_frame(source_pane_id, cx);
+    }
+
+    /// Toggle tab-scoped sync input (broadcast keyboard / IME / paste input
+    /// across all panes in `tab_id`). Only enabled when the tab has 2+ panes.
+    pub fn toggle_sync_input(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(tree) = self.split_trees.get_mut(&tab_id) {
+            if tree.pane_ids().len() > 1 {
+                tree.sync_input = !tree.sync_input;
+                cx.notify();
+            } else if tree.sync_input {
+                tree.sync_input = false;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Broadcast user-originated input bytes from `source_view_id` to all
+    /// sibling panes in the same tab when that tab has `sync_input == true`.
+    pub fn broadcast_user_input(
+        &self,
+        source_view_id: EntityId,
+        bytes: &[u8],
+        cx: &mut App,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(source_pane_id) = self.resolve_pane_id(source_view_id) else {
+            return;
+        };
+        let Some(tab_id) = self.tab_id_for_pane(source_pane_id) else {
+            return;
+        };
+        let Some(tree) = self.split_trees.get(&tab_id) else {
+            return;
+        };
+        if !tree.sync_input {
+            return;
+        }
+        let targets: Vec<Entity<TerminalView>> = tree
+            .pane_ids()
+            .into_iter()
+            .filter(|&pid| pid != source_pane_id)
+            .filter_map(|pid| self.pane_views.get(&pid).cloned())
+            .collect();
+        for target in targets {
+            target.update(cx, |v, cx| v.write_synced_bytes(bytes, cx));
+        }
+    }
+
+    /// Show right-click context menu on a terminal tab chip in the tab bar.
+    pub fn show_tab_context_menu(
+        &mut self,
+        tab_id: u64,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::components::context_menu::{ContextMenuItem, ContextMenuState};
+
+        if !self.split_trees.contains_key(&tab_id) {
+            return;
+        }
+        let mut items: Vec<ContextMenuItem> = Vec::new();
+        let active_tab_id = self.active_tab_id;
+        if active_tab_id != tab_id && self.split_trees.contains_key(&active_tab_id) {
+            let app_for_merge = cx.entity().downgrade();
+            items.push(ContextMenuItem::new(
+                t!("terminal.merge_into_active").to_string(),
+                move |_w, cx| {
+                    let _ = app_for_merge.update(cx, |app, cx| {
+                        app.merge_tab_into(tab_id, active_tab_id, SplitDir::Vertical, cx);
+                    });
+                },
+            ));
+        }
+        if let Some(active_pane) = self.split_trees.get(&tab_id).map(|t| t.active_pane) {
+            let app_for_connect = cx.entity().downgrade();
+            items.push(ContextMenuItem::new(
+                t!("terminal.split_connect").to_string(),
+                move |w, cx| {
+                    let _ = app_for_connect.update(cx, |app, cx| {
+                        app.activate_tab(tab_id);
+                        app.open_split_host_selector(tab_id, active_pane, SplitDir::Vertical, w, cx);
+                    });
+                },
+            ));
+        }
+        if items.is_empty() {
+            return;
+        }
+        let cm = self.app_ctx.context_menu.clone();
+        cm.update(cx, |c, cx| {
+            c.show(
+                ContextMenuState {
+                    position: pos,
+                    items,
+                    ..ContextMenuState::default()
+                },
+                cx,
+            );
+        });
+    }
+
     /// Wire a freshly-created pane's `on_focused` callback so that when it
     /// receives keyboard focus the app marks it as the active pane of its
     /// tab. Used by `add_tab` / `add_ssh_tab` / `add_telnet_tab` /
@@ -1297,8 +1723,10 @@ impl CrabportApp {
         let app_handle2 = cx.entity().downgrade();
         let app_handle3 = cx.entity().downgrade();
         let app_handle4 = cx.entity().downgrade();
+        let app_handle5 = cx.entity().downgrade();
         let view_id_for_focus = view.entity_id();
         let view_id_for_ctx = view.entity_id();
+        let view_id_for_input = view.entity_id();
         view.update(cx, |v, _cx| {
             v.set_on_focused(move |pane_id, cx| {
                 let _ = app_handle.update(cx, |app, cx| {
@@ -1326,6 +1754,15 @@ impl CrabportApp {
                 cx.defer(move |cx| {
                     let _ = h.update(cx, |app, cx| {
                         app.close_focused_pane(cx);
+                    });
+                });
+            });
+            v.set_on_user_input(move |bytes, cx| {
+                let bytes_owned = bytes.to_vec();
+                let h = app_handle5.clone();
+                cx.defer(move |cx| {
+                    let _ = h.update(cx, |app, cx| {
+                        app.broadcast_user_input(view_id_for_input, &bytes_owned, cx);
                     });
                 });
             });
@@ -1362,22 +1799,9 @@ impl CrabportApp {
         for (tab_id, pane_id, view, is_single) in entries {
             view.update(cx, |v, _| v.resume_from_background());
             let allow_sftp = view.read_with(cx, |v, _| v.allow_sftp());
+            self.wire_pane_backend_closed(&view, tab_id, pane_id, cx);
             if is_single {
-                self.wire_close_tab_on_backend_closed(&view, tab_id, cx);
                 self.register_cwd_changed_callback(&view, cx);
-            } else {
-                let app_handle = cx.entity().downgrade();
-                view.update(cx, |v, _| {
-                    v.set_on_backend_closed(move |cx| {
-                        if let Some(app) = app_handle.upgrade() {
-                            app.update(cx, |app, cx| {
-                                app.close_pane(tab_id, pane_id, cx);
-                            });
-                        } else {
-                            crate::app::remove_parked_pane_or_tab(tab_id, Some(pane_id), cx);
-                        }
-                    });
-                });
             }
             if allow_sftp {
                 self.wire_sftp_transfer_toasts(&view, cx);

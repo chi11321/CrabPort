@@ -68,9 +68,9 @@ fn render_nav_item(
     let row_id = ElementId::Name(format!("sidebar-{item:?}").into());
     let pill_id = ElementId::Name(format!("sidebar-pill-{item:?}").into());
     let rest_bg = rgba((surface_active() << 8) | 0x00);
-    let selected_bg = rgb(surface_active());
+    let selected_bg = surface_active_rgba();
     let hover_bg = rgba((surface_active() << 8) | 0xCC);
-    let selected_hover_bg = rgb(btn_bg_hover());
+    let selected_hover_bg = btn_bg_hover_rgba();
     let rest_text = rgb(if is_selected {
         text_primary()
     } else {
@@ -246,8 +246,8 @@ pub fn render_sidebar(
                 .w(px(SIDEBAR_WIDTH))
                 .h_full()
                 .border_r_1()
-                .border_color(rgb(border()))
-                .bg(sidebar_bg_color())
+                .border_color(border_rgba())
+                .bg(bg_sidebar_rgba())
                 .flex()
                 .flex_col()
                 // Primary Workspace navigation with active accent pills.

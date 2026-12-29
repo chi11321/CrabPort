@@ -103,7 +103,6 @@ pub(crate) fn remove_parked_pane_or_tab(tab_id: u64, pane_id: Option<u64>, cx: &
     match pane_id {
         Some(pid) => {
             parked.pane_views.remove(&pid);
-            parked.ai_panels.remove(&pid);
             if parked.last_focused_pane == Some(pid) {
                 parked.last_focused_pane = None;
             }
@@ -117,7 +116,8 @@ pub(crate) fn remove_parked_pane_or_tab(tab_id: u64, pane_id: Option<u64>, cx: &
                     return;
                 }
             }
-            // Last pane in tab closed → remove the whole tab.
+            // Last pane in tab closed → remove the whole tab (including its AI panel).
+            parked.ai_panels.remove(&tab_id);
             parked.terminal_views.remove(&tab_id);
             parked.panel_active_tab.remove(&tab_id);
             parked.panel_open.remove(&tab_id);
@@ -130,12 +130,12 @@ pub(crate) fn remove_parked_pane_or_tab(tab_id: u64, pane_id: Option<u64>, cx: &
             if let Some(tree) = parked.split_trees.remove(&tab_id) {
                 for pid in tree.pane_ids() {
                     parked.pane_views.remove(&pid);
-                    parked.ai_panels.remove(&pid);
                     if parked.last_focused_pane == Some(pid) {
                         parked.last_focused_pane = None;
                     }
                 }
             }
+            parked.ai_panels.remove(&tab_id);
             parked.terminal_views.remove(&tab_id);
             parked.panel_active_tab.remove(&tab_id);
             parked.panel_open.remove(&tab_id);
@@ -223,10 +223,10 @@ pub struct CrabportApp {
     /// tunnel-borrow logic in `content.rs` keeps working without per-pane
     /// lookups.
     pub pane_views: HashMap<u64, Entity<TerminalView>>,
-    /// Per-terminal AI assistant panels, keyed by pane id. Each terminal
-    /// session owns its own conversation (and its own agent session), so
-    /// switching panes switches the AI panel with it. Entries are created on
-    /// demand in `render` and dropped when the pane (or its tab) closes.
+    /// Per-tab AI assistant panels, keyed by **tab id**. A single AI
+    /// conversation spans all split panes inside a terminal tab so the agent
+    /// can inspect and drive every connected terminal in that window. Entries
+    /// are created on demand in `render` and dropped when the tab closes.
     pub ai_panels: HashMap<u64, Entity<crate::views::panel::ai::AiPanel>>,
     /// Monotonic pane-id counter, so pane ids are unique across the whole app
     /// (avoids id collisions in the gpui element-id space when a pane is
@@ -251,6 +251,11 @@ pub struct CrabportApp {
     pub connection_form: Option<ConnectionFormState>,
     /// OpenSSH import preview state; `None` while the dialog is closed.
     pub ssh_import: Option<SshImportState>,
+    /// Overlay host picker for "Split & Connect Host" (allows connecting any
+    /// saved SSH / Telnet / Serial host or Local Terminal into a split pane).
+    pub split_host_selector: Option<Entity<crate::components::host_selector::HostSelectorOverlay>>,
+    /// Pending split target `(tab_id, target_pane_id, dir)` for `split_host_selector`.
+    pub split_host_target: Option<(u64, u64, crate::views::terminal::split::SplitDir)>,
     /// Which right-hand panel pane the user last selected, keyed by tab id
     /// so each terminal connection keeps its own panel selection (e.g. one
     /// tab can show SFTP while another shows Tunnels). Stored as a semantic
@@ -422,6 +427,8 @@ impl CrabportApp {
                 hosts,
                 connection_form: None,
                 ssh_import: None,
+                split_host_selector: None,
+                split_host_target: None,
                 panel_active_tab: parked.panel_active_tab,
                 panel_open: parked.panel_open,
                 panel_drag: None,
@@ -494,6 +501,8 @@ impl CrabportApp {
             hosts,
             connection_form: None,
             ssh_import: None,
+            split_host_selector: None,
+            split_host_target: None,
             panel_active_tab: HashMap::new(),
             panel_open: HashMap::new(),
             panel_drag: None,
@@ -563,6 +572,8 @@ impl CrabportApp {
         self.hosts.shrink_to_fit();
         self.connection_form = None;
         self.ssh_import = None;
+        self.split_host_selector = None;
+        self.split_host_target = None;
         self.tunnel_form = None;
         self.snippet_form = None;
         self.group_form = None;
@@ -808,15 +819,14 @@ impl Render for CrabportApp {
             .get(&self.active_tab_id)
             .copied()
             .unwrap_or(panel_open_default);
-        // The AI panel belongs to a terminal session, so resolve the active
-        // tab's active pane and hand *its* panel to the layout. Created on
-        // first use (and dropped when the pane closes), which keeps the map
-        // free of entries for panes the user never opened the panel on.
+        // The AI panel belongs to a terminal tab and can access every split
+        // pane inside that tab. Created on first use and dropped when the tab
+        // closes.
         let active_ai_panel = self
             .split_trees
-            .get(&self.active_tab_id)
-            .map(|tree| tree.active_pane)
-            .and_then(|pane_id| self.ai_panel_for(pane_id, cx));
+            .contains_key(&self.active_tab_id)
+            .then(|| self.ai_panel_for(self.active_tab_id, cx))
+            .flatten();
 
         let content = crate::layouts::content::render_content(
             self.sidebar_item,
@@ -882,7 +892,7 @@ impl Render for CrabportApp {
         div()
             .id("app-root")
             .size_full()
-            .when(cfg!(not(target_os = "macos")), |el| el.bg(rgb(bg_base())))
+            .bg(bg_base_rgba())
             .flex()
             .flex_col()
             .key_context("App")
@@ -933,6 +943,10 @@ impl Render for CrabportApp {
                     &state,
                     handle.clone(),
                 ))
+            })
+            // -- Split & Connect Host selector overlay --
+            .when_some(self.split_host_selector.clone(), |el, selector| {
+                el.child(selector)
             })
     }
 }
@@ -1004,14 +1018,12 @@ pub fn open_main_window_with_path(initial_path: Option<PathBuf>, cx: &mut App) {
             traffic_light_position: Some(point(px(12.0), px(14.0))),
             ..Default::default()
         }),
-        // macOS: request a blurred (vibrancy) window background so the
-        // sidebar can paint a translucent tint and let the system-provided
-        // `NSVisualEffectView` show through (Finder/Mail "毛玻璃" look). The
-        // content area stays opaque via `opaque_base_bg()` so vibrancy only
-        // reads from the sidebar. See `color::enable_vibrancy` /
-        // `color::sidebar_bg_color`.
+        // macOS: tell AppKit that CrabPort owns titlebar dragging so dragging
+        // a tab chip in the top bar never fights native window movement (and
+        // eliminates macOS's titlebar click delay). Empty tab-bar space drives
+        // window dragging explicitly via `Window::start_window_move`.
         #[cfg(target_os = "macos")]
-        window_background: WindowBackgroundAppearance::Blurred,
+        app_owns_titlebar_drag: true,
         // On Linux we request client-side decorations so the compositor
         // stops drawing its server-side title bar, letting our in-app
         // tab bar fill the full window height.

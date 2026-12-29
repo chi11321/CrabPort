@@ -138,8 +138,8 @@ pub fn render_panel(
                 .h_full()
                 .w(px(width))
                 .border_l_1()
-                .border_color(rgb(border()))
-                .bg(sidebar_bg_color())
+                .border_color(border_rgba())
+                .bg(bg_sidebar_rgba())
                 // The pane content yields on its own behind the drawer frame:
                 // it fades and glides subtly (`10px`) from the right edge so
                 // the reveal feels weightless and coordinated instead of

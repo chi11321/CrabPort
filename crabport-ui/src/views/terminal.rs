@@ -65,6 +65,7 @@ mod selection;
 /// shared `Arc`s, so a snapshot taken with [`TerminalView::agent_handles`]
 /// keeps working without an entity read, and keeps pointing at the session
 /// that was current when it was taken.
+#[derive(Clone)]
 pub struct AgentTerminalHandles {
     /// The session's grid + input/output plumbing (dump, write, exec,
     /// SFTP).
@@ -201,6 +202,10 @@ pub struct TerminalView {
     /// `close_pane`, which collapses the split — or closes the tab when this
     /// was the last pane (#89).
     on_close_request: Option<Rc<dyn Fn(&mut App)>>,
+    /// Invoked whenever the user directly types, commits IME text, or pastes
+    /// bytes into this pane. Used by `CrabportApp` to broadcast input to
+    /// sibling panes when tab-scoped sync input is enabled.
+    on_user_input: Option<Rc<dyn Fn(&[u8], &mut App)>>,
     /// Invoked when the user right-clicks inside the terminal pane.
     /// Receives the click position (window-relative pixels) and the pane
     /// id, so the app can show a context menu with Copy/Paste/etc. actions
@@ -654,6 +659,7 @@ impl TerminalView {
             on_focused: None,
             on_split_request: None,
             on_close_request: None,
+            on_user_input: None,
             on_context_menu: None,
             sftp_progress: None,
             on_sftp_progress_changed: None,
@@ -1614,6 +1620,32 @@ impl TerminalView {
         self.on_close_request = Some(Rc::new(f));
     }
 
+    /// Set the callback invoked when the user types or pastes into this pane.
+    /// Used for tab-scoped sync input broadcast across split panes.
+    pub fn set_on_user_input(&mut self, f: impl Fn(&[u8], &mut App) + 'static) {
+        self.on_user_input = Some(Rc::new(f));
+    }
+
+    /// Write bytes received from a sibling pane's sync-input broadcast.
+    /// Deliberately does NOT fire `on_user_input` so broadcasts cannot loop.
+    pub fn write_synced_bytes(&mut self, data: &[u8], cx: &mut Context<Self>) {
+        if data.is_empty() {
+            return;
+        }
+        self.session.write(data);
+        self.session.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Write user-originated input bytes to the PTY and notify the sync-input
+    /// broadcast hook (if wired).
+    fn write_user_bytes(&self, data: &[u8], cx: &mut App) {
+        self.session.write(data);
+        if let Some(cb) = self.on_user_input.clone() {
+            cb(data, cx);
+        }
+    }
+
     /// Set the callback invoked when the user right-clicks inside this
     /// terminal pane. The app uses it to show a context menu with
     /// Copy/Paste/Select-All actions scoped to this pane. The callback
@@ -2136,7 +2168,13 @@ impl Render for TerminalView {
         if self.pending_paste {
             self.pending_paste = false;
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.session.write(text.as_bytes());
+                let bytes = text.into_bytes();
+                self.session.write(&bytes);
+                if let Some(cb) = self.on_user_input.clone() {
+                    cx.defer(move |cx| {
+                        cb(&bytes, cx);
+                    });
+                }
             }
         }
         if self.pending_copy {
@@ -2315,12 +2353,12 @@ impl Render for TerminalView {
             .track_focus(&focus_handle)
             .key_context("CrabPortTerminal")
             .on_action(cx.listener(|this, _: &TerminalTab, _window, cx| {
-                this.session.write(b"	");
+                this.write_user_bytes(b"	", cx);
                 this.session.scroll_to_bottom();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TerminalShiftTab, _window, cx| {
-                this.session.write(b"\x1b[Z");
+                this.write_user_bytes(b"\x1b[Z", cx);
                 this.session.scroll_to_bottom();
                 cx.notify();
             }))
@@ -2387,7 +2425,7 @@ impl Render for TerminalView {
                     // opencode) is active.
                     if !event.keystroke.modifiers.platform {
                         if let Some(bytes) = encode_kitty_key(&event.keystroke) {
-                            this.session.write(&bytes);
+                            this.write_user_bytes(&bytes, cx);
                             this.session.scroll_to_bottom();
                             cx.notify();
                             cx.stop_propagation();
@@ -2421,7 +2459,7 @@ impl Render for TerminalView {
                     && let Some(ch) = event.keystroke.key_char.as_deref()
                     && !ch.is_empty()
                 {
-                    this.session.write(ch.as_bytes());
+                    this.write_user_bytes(ch.as_bytes(), cx);
                     this.session.scroll_to_bottom();
                     cx.notify();
                     cx.stop_propagation();
@@ -2462,7 +2500,7 @@ impl Render for TerminalView {
                         if composing && is_editing_key {
                             return;
                         }
-                        this.session.write(&bytes);
+                        this.write_user_bytes(&bytes, cx);
                         this.session.scroll_to_bottom();
                         cx.notify();
                         // Stop propagation so the platform's IME input context
@@ -2508,7 +2546,7 @@ impl Render for TerminalView {
                                     )
                                 });
                             if let Some(bytes) = bytes {
-                                this.session.write(&bytes);
+                                this.write_user_bytes(&bytes, cx);
                                 this.session.scroll_to_bottom();
                                 cx.notify();
                                 // Stop propagation so the platform's IME input
@@ -3462,7 +3500,7 @@ impl EntityInputHandler for TerminalView {
         // The range is ignored — the terminal has no editable buffer, so we
         // always insert at the cursor regardless of what the platform passes.
         if !text.is_empty() {
-            self.session.write(text.as_bytes());
+            self.write_user_bytes(text.as_bytes(), cx);
             self.session.scroll_to_bottom();
         }
         let had_marked = self.marked_text.lock().take().is_some();

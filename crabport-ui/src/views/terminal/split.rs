@@ -28,6 +28,30 @@
 
 use std::collections::HashMap;
 
+/// Which edge of a target pane a dragged tab or new split attaches to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SplitSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl SplitSide {
+    /// Underlying split axis (`Left`/`Right` → `Vertical`, `Top`/`Bottom` → `Horizontal`).
+    pub fn dir(self) -> SplitDir {
+        match self {
+            SplitSide::Left | SplitSide::Right => SplitDir::Vertical,
+            SplitSide::Top | SplitSide::Bottom => SplitDir::Horizontal,
+        }
+    }
+
+    /// `true` when the inserted subtree goes into child `a` (before the target pane).
+    pub fn insert_first(self) -> bool {
+        matches!(self, SplitSide::Left | SplitSide::Top)
+    }
+}
+
 /// A binary split direction.
 ///
 /// `Vertical` → children laid out left/right (a vertical divider line).
@@ -148,7 +172,7 @@ impl SplitNode {
     }
 }
 
-/// The per-tab split state: the layout tree + which pane is active.
+/// The per-tab split state: the layout tree + which pane is active + sync-input mode.
 #[derive(Clone, Debug)]
 pub struct SplitTree {
     pub root: SplitNode,
@@ -159,6 +183,9 @@ pub struct SplitTree {
     /// lightweight directional enter animation when a new pane appears).
     /// Initial single-pane tabs have no entry so normal tab opens don't slide.
     pub enter_dirs: HashMap<u64, SplitDir>,
+    /// When `true`, keyboard / IME / paste input typed into any pane in this
+    /// tab is simultaneously broadcast to all sibling panes in this tab.
+    pub sync_input: bool,
 }
 
 impl SplitTree {
@@ -168,6 +195,7 @@ impl SplitTree {
             root: SplitNode::Pane(pane_id),
             active_pane: pane_id,
             enter_dirs: HashMap::new(),
+            sync_input: false,
         }
     }
 
@@ -190,15 +218,75 @@ impl SplitTree {
     /// as the second child of the fresh split. Falls back to `active_pane` if
     /// `target_pane` is not found in the tree.
     pub fn split_target(&mut self, target_pane: u64, dir: SplitDir, new_pane_id: u64) {
+        self.splice_subtree(
+            target_pane,
+            dir,
+            SplitNode::Pane(new_pane_id),
+            new_pane_id,
+        );
+    }
+
+    /// Splice an entire [`SplitNode`] subtree (single pane or merged multi-pane
+    /// tab) onto `target_pane` in `dir`, making `focus_pane` active and
+    /// recording enter slide directions for every newly inserted pane.
+    pub fn splice_subtree(
+        &mut self,
+        target_pane: u64,
+        dir: SplitDir,
+        subtree: SplitNode,
+        focus_pane: u64,
+    ) {
+        let side = match dir {
+            SplitDir::Vertical => SplitSide::Right,
+            SplitDir::Horizontal => SplitSide::Bottom,
+        };
+        self.splice_subtree_at(target_pane, side, subtree, focus_pane);
+    }
+
+    /// Splice `subtree` onto a specific edge (`Left` / `Right` / `Top` / `Bottom`)
+    /// of `target_pane`, making `focus_pane` active and recording enter slide
+    /// directions for every newly inserted pane.
+    pub fn splice_subtree_at(
+        &mut self,
+        target_pane: u64,
+        side: SplitSide,
+        subtree: SplitNode,
+        focus_pane: u64,
+    ) {
         let target = if self.root.find_pane(target_pane) {
             target_pane
         } else {
             self.active_pane
         };
-        let old_leaf = std::mem::replace(&mut self.root, SplitNode::Pane(new_pane_id));
-        self.root = splice_pane(old_leaf, target, dir, new_pane_id);
-        self.active_pane = new_pane_id;
-        self.enter_dirs.insert(new_pane_id, dir);
+        let dir = side.dir();
+        let added_ids = subtree.pane_ids();
+        let old_leaf = std::mem::replace(&mut self.root, SplitNode::Pane(focus_pane));
+        self.root = splice_node(old_leaf, target, side, subtree);
+        self.active_pane = focus_pane;
+        for pid in added_ids {
+            self.enter_dirs.insert(pid, dir);
+        }
+    }
+
+    /// Move an existing pane (`source_pane`) from its current position in this
+    /// tree onto `side` (`Left` / `Right` / `Top` / `Bottom`) of `target_pane`.
+    /// Returns `true` if the tree was rearranged.
+    pub fn move_pane(&mut self, source_pane: u64, target_pane: u64, side: SplitSide) -> bool {
+        if source_pane == target_pane
+            || !self.root.find_pane(source_pane)
+            || !self.root.find_pane(target_pane)
+        {
+            return false;
+        }
+        let old_root = std::mem::replace(&mut self.root, SplitNode::Pane(target_pane));
+        let Some(without_source) = old_root.remove_pane(source_pane) else {
+            self.root = SplitNode::Pane(source_pane);
+            return false;
+        };
+        self.root = splice_node(without_source, target_pane, side, SplitNode::Pane(source_pane));
+        self.active_pane = source_pane;
+        self.enter_dirs.insert(source_pane, side.dir());
+        true
     }
 
     /// Remove a pane. If the tree becomes empty, returns `None` (caller
@@ -220,6 +308,9 @@ impl SplitTree {
             .remove_pane(id)
             .unwrap_or(SplitNode::Pane(remaining[0]));
         self.enter_dirs.remove(&id);
+        if remaining.len() <= 1 {
+            self.sync_input = false;
+        }
         if self.active_pane == id {
             self.active_pane = remaining[0];
         }
@@ -235,17 +326,23 @@ impl SplitTree {
     }
 }
 
-/// Replace the `target` Pane node inside `tree` with a `Split` whose `a` is
-/// the old pane and `b` is `new_pane`. Returns the rebuilt tree.
-fn splice_pane(tree: SplitNode, target: u64, dir: SplitDir, new_pane: u64) -> SplitNode {
+/// Replace the `target` Pane node inside `tree` with a `Split` placing
+/// `subtree` on `side` (`Left`/`Top` puts `subtree` in `a`, `Right`/`Bottom`
+/// puts `subtree` in `b`). Returns the rebuilt tree.
+fn splice_node(tree: SplitNode, target: u64, side: SplitSide, subtree: SplitNode) -> SplitNode {
     match tree {
         SplitNode::Pane(id) => {
             if id == target {
+                let (a, b) = if side.insert_first() {
+                    (subtree, SplitNode::Pane(target))
+                } else {
+                    (SplitNode::Pane(target), subtree)
+                };
                 SplitNode::Split {
-                    dir,
+                    dir: side.dir(),
                     ratio: 0.5,
-                    a: Box::new(SplitNode::Pane(target)),
-                    b: Box::new(SplitNode::Pane(new_pane)),
+                    a: Box::new(a),
+                    b: Box::new(b),
                 }
             } else {
                 SplitNode::Pane(id)
@@ -256,12 +353,30 @@ fn splice_pane(tree: SplitNode, target: u64, dir: SplitDir, new_pane: u64) -> Sp
             ratio,
             a,
             b,
-        } => SplitNode::Split {
-            dir: d,
-            ratio,
-            a: Box::new(splice_pane(*a, target, dir, new_pane)),
-            b: Box::new(splice_pane(*b, target, dir, new_pane)),
-        },
+        } => {
+            if a.find_pane(target) {
+                SplitNode::Split {
+                    dir: d,
+                    ratio,
+                    a: Box::new(splice_node(*a, target, side, subtree)),
+                    b,
+                }
+            } else if b.find_pane(target) {
+                SplitNode::Split {
+                    dir: d,
+                    ratio,
+                    a,
+                    b: Box::new(splice_node(*b, target, side, subtree)),
+                }
+            } else {
+                SplitNode::Split {
+                    dir: d,
+                    ratio,
+                    a,
+                    b,
+                }
+            }
+        }
     }
 }
 
@@ -309,4 +424,61 @@ pub struct SplitDrag {
     /// so we can convert the cursor position into a `[0,1]` ratio.
     pub origin: f32,
     pub extent: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splice_subtree_preserves_nested_panes_and_sets_focus() {
+        let mut target = SplitTree::single(1);
+        let mut source = SplitTree::single(2);
+        source.split_target(2, SplitDir::Horizontal, 3);
+
+        target.splice_subtree(1, SplitDir::Vertical, source.root, 3);
+
+        assert_eq!(target.pane_ids(), vec![1, 2, 3]);
+        assert_eq!(target.active_pane, 3);
+        assert_eq!(target.enter_dirs.get(&2), Some(&SplitDir::Vertical));
+        assert_eq!(target.enter_dirs.get(&3), Some(&SplitDir::Vertical));
+    }
+
+    #[test]
+    fn splice_subtree_at_left_and_top_places_new_subtree_first() {
+        let mut target = SplitTree::single(1);
+        target.splice_subtree_at(1, SplitSide::Left, SplitNode::Pane(2), 2);
+        assert_eq!(target.pane_ids(), vec![2, 1]);
+
+        target.splice_subtree_at(1, SplitSide::Top, SplitNode::Pane(3), 3);
+        assert_eq!(target.pane_ids(), vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn move_pane_rearranges_to_requested_edge() {
+        let mut tree = SplitTree::single(1);
+        tree.split_target(1, SplitDir::Vertical, 2);
+        tree.split_target(2, SplitDir::Horizontal, 3);
+        assert_eq!(tree.pane_ids(), vec![1, 2, 3]);
+
+        // Move pane 3 to the Left of pane 1.
+        assert!(tree.move_pane(3, 1, SplitSide::Left));
+        assert_eq!(tree.pane_ids(), vec![3, 1, 2]);
+        assert_eq!(tree.active_pane, 3);
+
+        // Moving onto itself is a no-op.
+        assert!(!tree.move_pane(3, 3, SplitSide::Bottom));
+    }
+
+    #[test]
+    fn remove_pane_resets_sync_input_when_collapsing_to_single_pane() {
+        let mut tree = SplitTree::single(10);
+        tree.split_target(10, SplitDir::Vertical, 20);
+        tree.sync_input = true;
+
+        let collapsed = tree.remove_pane(20).expect("one pane left");
+        assert_eq!(collapsed.pane_ids(), vec![10]);
+        assert!(!collapsed.sync_input);
+        assert_eq!(collapsed.active_pane, 10);
+    }
 }

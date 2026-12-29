@@ -1,11 +1,281 @@
 use crate::color::*;
 use crate::motion::{
-    EASE_STANDARD, RADIUS_MD, RADIUS_XS, SPRING_TACTILE, duration_fast, duration_slow,
+    EASE_FLUID, EASE_STANDARD, RADIUS_MD, RADIUS_XS, SPRING_TACTILE, duration_fast,
+    duration_moderate,
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::preset::pop::{PopOriginExt, PopTarget};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------------
+// Animated morphing label (inactive <-> active expand/collapse)
+// ---------------------------------------------------------------------------
+
+struct AnimatedLabelCache {
+    inactive: SharedString,
+    active: SharedString,
+    font_size_bits: u32,
+    inactive_w: f32,
+    active_w: f32,
+    suffix_w: f32,
+}
+
+struct AnimatedLabelState {
+    active: bool,
+    from: f32,
+    to: f32,
+    cur: f32,
+    started_at: Instant,
+    duration: Duration,
+    running: bool,
+    cache: Option<AnimatedLabelCache>,
+}
+
+impl AnimatedLabelState {
+    fn new(active: bool) -> Self {
+        let v = if active { 1.0 } else { 0.0 };
+        Self {
+            active,
+            from: v,
+            to: v,
+            cur: v,
+            started_at: Instant::now(),
+            duration: Duration::ZERO,
+            running: false,
+            cache: None,
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        if !self.running {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if self.duration.is_zero() || elapsed >= self.duration {
+            self.cur = self.to;
+            self.running = false;
+            return;
+        }
+        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        // EaseOutCubic: crisp initial reveal, silky settle.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.cur = self.from + (self.to - self.from) * eased;
+    }
+}
+
+fn measure_label_width(
+    text: &SharedString,
+    font_size: Pixels,
+    font_weight: FontWeight,
+    window: &mut Window,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let mut style = window.text_style();
+    style.font_weight = font_weight;
+    let run = TextRun {
+        len: text.len(),
+        font: style.font(),
+        color: style.color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(text.clone(), font_size, &[run], None);
+    f32::from(shaped.width).ceil() + 1.0
+}
+
+/// Split `(inactive, active)` when `active` extends `inactive` as a prefix
+/// (e.g. `("", "同步输入")` or `("A", "ABCD")`), returning the animated suffix.
+fn prefix_suffix<'a>(inactive: &str, active: &'a str) -> Option<&'a str> {
+    active.strip_prefix(inactive)
+}
+
+/// Smoothly expands/collapses a button's label between `inactive` and `active`
+/// text (e.g. `""` ↔ `"同步输入"` or `"A"` ↔ `"ABCD"`).
+#[derive(IntoElement)]
+pub struct AnimatedButtonLabel {
+    id: ElementId,
+    inactive: SharedString,
+    active: SharedString,
+    is_active: bool,
+    font_size: Pixels,
+    font_weight: FontWeight,
+    /// Leading gap before the text when the button also renders an icon.
+    /// Animates smoothly from `0` to `icon_gap` when expanding from an empty
+    /// inactive label so the icon stays perfectly centered while collapsed.
+    icon_gap: f32,
+}
+
+impl RenderOnce for AnimatedButtonLabel {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let init_active = self.is_active;
+        let state = window.use_keyed_state(self.id, cx, |_, _| AnimatedLabelState::new(init_active));
+        let font_size = self.font_size;
+        let font_weight = self.font_weight;
+        let inactive = self.inactive;
+        let active = self.active;
+        let font_size_bits = f32::from(font_size).to_bits();
+
+        let (p, running, inactive_w, active_w, suffix_w) = state.update(cx, |s, _| {
+            let now = Instant::now();
+            s.advance(now);
+            if s.active != self.is_active {
+                s.active = self.is_active;
+                s.from = s.cur;
+                s.to = if self.is_active { 1.0 } else { 0.0 };
+                s.started_at = now;
+                let frac = (s.to - s.from).abs().clamp(0.0, 1.0);
+                let base_dur = duration_moderate();
+                s.duration = Duration::from_secs_f32(
+                    (base_dur.as_secs_f32() * frac.max(0.1)).max(0.0),
+                );
+                s.running = frac > f32::EPSILON && !s.duration.is_zero();
+                if !s.running {
+                    s.cur = s.to;
+                }
+            }
+
+            let cache_hit = s.cache.as_ref().is_some_and(|c| {
+                c.inactive == inactive
+                    && c.active == active
+                    && c.font_size_bits == font_size_bits
+            });
+            if !cache_hit {
+                let iw = measure_label_width(&inactive, font_size, font_weight, window);
+                let aw = measure_label_width(&active, font_size, font_weight, window);
+                let sw = if let Some(suf) = prefix_suffix(&inactive, &active) {
+                    if inactive.is_empty() {
+                        aw
+                    } else {
+                        let suf_ss: SharedString = suf.to_string().into();
+                        measure_label_width(&suf_ss, font_size, font_weight, window)
+                    }
+                } else {
+                    0.0
+                };
+                s.cache = Some(AnimatedLabelCache {
+                    inactive: inactive.clone(),
+                    active: active.clone(),
+                    font_size_bits,
+                    inactive_w: iw,
+                    active_w: aw,
+                    suffix_w: sw,
+                });
+            }
+            let c = s.cache.as_ref().unwrap();
+            (
+                s.cur.clamp(0.0, 1.0),
+                s.running,
+                c.inactive_w,
+                c.active_w,
+                c.suffix_w,
+            )
+        });
+
+        if running {
+            window.request_animation_frame();
+        }
+
+        // Compute leading gap beside the icon:
+        // - If both states have text, always keep full `icon_gap`.
+        // - If inactive is empty (icon-only at rest), animate gap `0 -> icon_gap`.
+        // - If active is empty, animate gap `icon_gap -> 0`.
+        let gap_factor = match (inactive.is_empty(), active.is_empty()) {
+            (true, true) => 0.0,
+            (true, false) => p,
+            (false, true) => 1.0 - p,
+            (false, false) => 1.0,
+        };
+        let ml_px = self.icon_gap * gap_factor;
+
+        if let Some(suffix) = prefix_suffix(&inactive, &active) {
+            if inactive.is_empty() && p <= 0.001 && !running {
+                return div().w_0().overflow_hidden().into_any_element();
+            }
+            let suffix_ss: SharedString = suffix.to_string().into();
+            let cur_suffix_w = (suffix_w * p).max(0.0);
+            let slide_x = -(1.0 - p) * 4.0;
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .whitespace_nowrap()
+                .ml(px(ml_px))
+                .when(!inactive.is_empty(), |el| el.child(inactive))
+                .when(!suffix_ss.is_empty() && (p > 0.001 || running), |el| {
+                    el.child(
+                        div()
+                            .w(px(cur_suffix_w))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .relative()
+                                    .left(px(slide_x))
+                                    .opacity(p)
+                                    .whitespace_nowrap()
+                                    .child(suffix_ss),
+                            ),
+                    )
+                })
+                .into_any_element();
+        }
+
+        // Distinct strings (e.g. "Off" <-> "Syncing"): morph width + cross-fade.
+        let cur_w = (inactive_w + (active_w - inactive_w) * p).max(0.0);
+        if cur_w <= 0.5 && !running {
+            return div().w_0().overflow_hidden().into_any_element();
+        }
+        div()
+            .relative()
+            .w(px(cur_w))
+            .ml(px(ml_px))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .whitespace_nowrap()
+            // Invisible spacer establishes line height cleanly.
+            .child(div().opacity(0.0).child(if active_w >= inactive_w {
+                active.clone()
+            } else {
+                inactive.clone()
+            }))
+            .when(!inactive.is_empty() && p < 0.999, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .left(px(-p * 4.0))
+                        .opacity(1.0 - p)
+                        .whitespace_nowrap()
+                        .child(inactive),
+                )
+            })
+            .when(!active.is_empty() && p > 0.001, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .left(px((1.0 - p) * 4.0))
+                        .opacity(p)
+                        .whitespace_nowrap()
+                        .child(active),
+                )
+            })
+            .into_any_element()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Button
@@ -45,11 +315,20 @@ pub struct Button {
     bg_selected: u32,
     bg_disabled: u32,
     border: u32,
+    border_selected: Option<u32>,
     text_disabled: u32,
     /// Override for the icon's `text_color`. When `Some`, the svg uses this
     /// instead of the default selected/muted heuristic — used by `.primary()`
     /// so the icon stays light on a colored background.
     icon_color: Option<u32>,
+    /// Optional explicit size for `.icon(...)` (defaults to `16px` / `size_4`).
+    icon_size: Option<Pixels>,
+    /// Optional override for selected text color (defaults to `text_primary()`).
+    text_selected: Option<u32>,
+    /// Optional `(inactive, active)` label pair that smoothly expands/collapses
+    /// its width and text when `.selected(...)` toggles (e.g. `"A"` ↔ `"ABCD"`
+    /// or `""` ↔ `"同步输入"`).
+    animated_label: Option<(SharedString, SharedString)>,
     /// Whether to make the root div's hitbox block mouse interaction for
     /// elements behind it (without blocking scroll). See
     /// [`Self::occlude_mouse`].
@@ -97,8 +376,12 @@ impl Button {
             bg_selected: btn_bg_selected(),
             bg_disabled: btn_bg_disabled(),
             border: btn_border(),
+            border_selected: None,
             text_disabled: btn_text_disabled(),
             icon_color: None,
+            icon_size: None,
+            text_selected: None,
+            animated_label: None,
             occlude_mouse: false,
             window_control: None,
             is_tab: false,
@@ -229,6 +512,37 @@ impl Button {
         self
     }
 
+    /// Override the icon's rendered width/height (defaults to `16px`).
+    pub fn icon_size(mut self, size: Pixels) -> Self {
+        self.icon_size = Some(size);
+        self
+    }
+
+    /// Override the border color used when `.selected(true)` so border
+    /// opacity/hue transitions smoothly together with the background.
+    pub fn border_selected_color(mut self, color: u32) -> Self {
+        self.border_selected = Some(color);
+        self
+    }
+
+    /// Override the text color used when `.selected(true)`.
+    pub fn text_selected_color(mut self, color: u32) -> Self {
+        self.text_selected = Some(color);
+        self
+    }
+
+    /// Render a label that smoothly expands/collapses between `inactive` (when
+    /// unselected) and `active` (when selected) — e.g. `("A", "ABCD")` or
+    /// `("", "同步输入")`.
+    pub fn animated_label(
+        mut self,
+        inactive: impl Into<SharedString>,
+        active: impl Into<SharedString>,
+    ) -> Self {
+        self.animated_label = Some((inactive.into(), active.into()));
+        self
+    }
+
     /// Register this button as a click-origin launcher for any modal/popover
     /// keyed by `target_id` (`gpui_animation::pop::PopOriginExt`).
     pub fn pop_origin(mut self, target_id: impl Into<ElementId>) -> Self {
@@ -325,17 +639,35 @@ impl RenderOnce for Button {
         let bg_selected = self.bg_selected;
         let bg_disabled = self.bg_disabled;
         let border = self.border;
+        let border_selected = self.border_selected.unwrap_or(border);
         let text_disabled = self.text_disabled;
         let text_rest = if is_tab {
             text_muted()
         } else {
             text_primary()
         };
-        let text_active = text_primary();
+        let text_active = self.text_selected.unwrap_or_else(text_primary);
+        let text_hover = text_primary();
         // Interpret each color as rgba() so the alpha channel is respected.
         // Constants ≤ 0xFFFFFF (3-byte RGB) get an implicit opaque alpha
         // (0xff) appended; 4-byte 0xRRGGBBAA constants use their own alpha.
         let to_color = |c: u32| rgba(if c <= 0xFFFFFF { (c << 8) | 0xFF } else { c });
+
+        let initial_bg = if is_selected {
+            to_color(bg_selected)
+        } else {
+            to_color(bg)
+        };
+        let initial_border = if is_selected {
+            to_color(border_selected)
+        } else {
+            to_color(border)
+        };
+        let initial_text = if is_selected {
+            rgb(text_active)
+        } else {
+            rgb(text_rest)
+        };
 
         let mut root = div()
             .id(self.id.clone())
@@ -348,11 +680,12 @@ impl RenderOnce for Button {
             )
             .w_full()
             .border_1()
-            .border_color(to_color(border))
+            .border_color(initial_border)
             .rounded(RADIUS_MD)
             .h_8()
             .overflow_hidden()
-            .bg(to_color(bg))
+            .bg(initial_bg)
+            .text_color(initial_text)
             .when(!self.disabled.unwrap_or(false), |el| el.cursor_pointer())
             .when(self.occlude_mouse, |el| el.occlude())
             .when_some(self.window_control, |el, area| el.window_control_area(area))
@@ -373,11 +706,27 @@ impl RenderOnce for Button {
             }
         });
 
+        let has_animated_label = self.animated_label.is_some();
+        let has_icon = self.icon.is_some();
+        let rem_size = window.rem_size();
+        let label_font_size = self
+            .style
+            .text
+            .font_size
+            .unwrap_or_else(|| window.text_style().font_size)
+            .to_pixels(rem_size);
+        let label_font_weight = self
+            .style
+            .text
+            .font_weight
+            .unwrap_or_else(|| window.text_style().font_weight);
+        let icon_px = self.icon_size.unwrap_or(px(16.0));
+
         // Icon
         let icon_el = self.icon.map(|path| {
             svg()
                 .path(path)
-                .size_4()
+                .size(icon_px)
                 .flex_shrink_0()
                 .text_color(rgb(icon_color))
                 .into_any_element()
@@ -386,7 +735,7 @@ impl RenderOnce for Button {
         // Content area
         let mut content = div()
             .items_center()
-            .gap_2()
+            .when(!has_animated_label, |el| el.gap_2())
             .min_w_0()
             .overflow_hidden()
             .when_else(
@@ -407,6 +756,18 @@ impl RenderOnce for Button {
 
         if let Some(icon) = icon_el {
             content = content.child(icon);
+        }
+
+        if let Some((inactive_label, active_label)) = self.animated_label {
+            content = content.child(AnimatedButtonLabel {
+                id: ElementId::Name(format!("{}-anim-label", self.id).into()),
+                inactive: inactive_label,
+                active: active_label,
+                is_active: is_selected,
+                font_size: label_font_size,
+                font_weight: label_font_weight,
+                icon_gap: if has_icon { 5.0 } else { 0.0 },
+            });
         }
 
         let content = content.children(self.children);
@@ -496,7 +857,10 @@ impl RenderOnce for Button {
             root = root.child(close);
         }
 
-        // State transitions — use `move` closures so u32 values are captured by value ('static)
+        // Single unified hover+selection transition (never chain separate
+        // `transition_when_else` + `transition_on_hover` on the same `bg`
+        // property, or leaving hover while selected snaps briefly back to the
+        // unselected base color).
         let user_on_hover = self.on_hover;
         let has_hover_cb = user_on_hover.is_some() || hover_state.is_some();
         root.with_transition(self.id).when_else(
@@ -506,41 +870,62 @@ impl RenderOnce for Button {
                     .text_color(to_color(text_disabled))
             },
             move |this| {
-                this.text_color(rgb(text_rest))
-                    .when(has_hover_cb, |this| {
-                        this.on_hover(move |h, w, cx| {
-                            if let Some(ref state) = hover_state {
-                                state.update(cx, |v, _| *v = *h);
-                                cx.notify(view_id);
-                            }
-                            if let Some(ref on_hover) = user_on_hover {
-                                (on_hover)(h, w, cx);
-                            }
-                        })
-                    })
-                    .when_some(self.on_click, |this, on_click| {
-                        this.on_click(move |e, w, a| {
-                            (on_click)(e, w, a);
-                            // Prevent the click from bubbling to parent
-                            // elements (e.g. row double-click handlers).
-                            a.stop_propagation();
-                        })
-                    })
-                    .transition_when_else(
-                        is_selected,
-                        duration_slow(),
-                        EASE_STANDARD,
-                        move |this| this.bg(to_color(bg_selected)).text_color(rgb(text_active)),
-                        move |this| this.bg(to_color(bg)).text_color(rgb(text_rest)),
-                    )
-                    .transition_on_hover(duration_slow(), EASE_STANDARD, move |hovered, this| {
-                        if *hovered {
-                            this.bg(to_color(bg_hover)).text_color(rgb(text_active))
-                        } else {
-                            this
+                this.when(has_hover_cb, |this| {
+                    this.on_hover(move |h, w, cx| {
+                        if let Some(ref state) = hover_state {
+                            state.update(cx, |v, _| *v = *h);
+                            cx.notify(view_id);
+                        }
+                        if let Some(ref on_hover) = user_on_hover {
+                            (on_hover)(h, w, cx);
                         }
                     })
+                })
+                .when_some(self.on_click, |this, on_click| {
+                    this.on_click(move |e, w, a| {
+                        (on_click)(e, w, a);
+                        // Prevent the click from bubbling to parent
+                        // elements (e.g. row double-click handlers).
+                        a.stop_propagation();
+                    })
+                })
+                .transition_on_hover(duration_moderate(), EASE_FLUID, move |hovered, this| {
+                    let target_bg = if *hovered {
+                        to_color(bg_hover)
+                    } else if is_selected {
+                        to_color(bg_selected)
+                    } else {
+                        to_color(bg)
+                    };
+                    let target_border = if is_selected {
+                        to_color(border_selected)
+                    } else {
+                        to_color(border)
+                    };
+                    let target_txt = if is_selected {
+                        rgb(text_active)
+                    } else if *hovered {
+                        rgb(text_hover)
+                    } else {
+                        rgb(text_rest)
+                    };
+                    this.bg(target_bg)
+                        .border_color(target_border)
+                        .text_color(target_txt)
+                })
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefix_suffix;
+
+    #[test]
+    fn prefix_suffix_detects_extensions() {
+        assert_eq!(prefix_suffix("", "同步输入"), Some("同步输入"));
+        assert_eq!(prefix_suffix("A", "ABCD"), Some("BCD"));
+        assert_eq!(prefix_suffix("Off", "On"), None);
     }
 }

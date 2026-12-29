@@ -9,7 +9,47 @@ use crate::app::{CrabportApp, Tab, TabKind};
 use crate::color::*;
 use crate::components::button::Button;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
-use crate::motion::{EASE_OUT, SPRING_TACTILE, duration_base, duration_moderate};
+use crate::motion::{EASE_OUT, RADIUS_MD, SPRING_TACTILE, duration_base, duration_moderate};
+use crate::views::terminal::split::SplitDir;
+
+/// Drag payload for dragging a terminal tab chip onto another terminal tab
+/// chip or onto any edge (top/bottom/left/right) of a terminal pane to merge
+/// them into a single split window.
+#[derive(Clone, Debug)]
+pub(crate) struct TabDragValue {
+    pub tab_id: u64,
+    pub title: SharedString,
+}
+
+impl Render for TabDragValue {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .rounded(RADIUS_MD)
+            .bg(rgb(surface_active()))
+            .border_1()
+            .border_color(rgb(input_border_focused()))
+            .shadow_md()
+            .child(
+                svg()
+                    .path("icons/square-terminal.svg")
+                    .size(px(13.0))
+                    .text_color(rgb(text_primary())),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(text_primary()))
+                    .child(self.title.clone()),
+            )
+    }
+}
 
 #[derive(Clone)]
 struct TabSlot {
@@ -203,28 +243,28 @@ impl RenderOnce for AnimatedScrollTabs {
             // Empty trailing drag strip inside the tab bar so the user
             // can drag / double-click-maximize from the blank space after
             // the tabs without sitting behind the tab chips themselves.
-            .when(cfg!(not(target_os = "macos")), |el| {
-                el.child(
-                    div()
-                        .id("tabbar-drag-spacer")
-                        .flex_1()
-                        .h_full()
-                        .min_w_0()
-                        .window_control_area(WindowControlArea::Drag)
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_: &MouseDownEvent, window, _cx| {
-                                crate::components::window_controls::start_window_move(window);
-                            },
-                        )
-                        .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, _| {
-                            if event.click_count == 2 {
-                                crate::components::window_controls::toggle_maximize(window);
-                            }
-                        }),
-                )
-            })
+            .child(
+                div()
+                    .id("tabbar-drag-spacer")
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .window_control_area(WindowControlArea::Drag)
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |_: &MouseDownEvent, window, cx| {
+                            crate::components::window_controls::start_window_move(window);
+                            cx.stop_propagation();
+                        },
+                    )
+                    .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, cx| {
+                        if event.click_count == 2 {
+                            crate::components::window_controls::toggle_maximize(window);
+                        }
+                        cx.stop_propagation();
+                    }),
+            )
     }
 }
 
@@ -292,6 +332,38 @@ fn render_animated_tab_slot(
         }
     }
 
+    let drag_id = ElementId::Name(format!("tab-drag-{tab_id}").into());
+    let mut inner = div().id(drag_id).flex().items_center().child(btn);
+
+    if !slot.exiting && slot.kind == TabKind::Terminal {
+        let drag_val = TabDragValue {
+            tab_id,
+            title: slot.title.clone(),
+        };
+        let handle_for_drop = handle.clone();
+        let handle_for_menu = handle.clone();
+        inner = inner
+            .on_drag(drag_val, |v, _offset, _w, cx| cx.new(|_| v.clone()))
+            .on_drop::<TabDragValue>(move |drag, _w, cx| {
+                if drag.tab_id != tab_id {
+                    handle_for_drop.update(cx, |app, cx| {
+                        app.merge_tab_into(drag.tab_id, tab_id, SplitDir::Vertical, cx);
+                    });
+                }
+            })
+            .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _w, cx| {
+                let pos = event.position;
+                handle_for_menu.update(cx, |app, cx| {
+                    app.show_tab_context_menu(tab_id, pos, cx);
+                });
+                cx.stop_propagation();
+            });
+    }
+
+    // Outer wrapper stops Left mouse-down/up propagation AFTER the child's
+    // `Button` click and `on_drag` listeners have run in Bubble phase, so
+    // clicking, double-clicking, or dragging a tab chip never bubbles up to
+    // `#tabbar` to trigger a window drag or titlebar maximize.
     div()
         .id(wrapper_id)
         .relative()
@@ -303,7 +375,13 @@ fn render_animated_tab_slot(
         .mr(px(anim_mr))
         .overflow_hidden()
         .opacity(p_clamped)
-        .child(btn)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_up(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(inner)
 }
 
 /// Render one tab chip with clear, restrained active-vs-inactive contrast:
@@ -370,6 +448,12 @@ fn render_tab_chip(
         .items_center()
         .flex_shrink_0()
         .w(tab_width)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_up(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(btn)
 }
 
@@ -408,9 +492,9 @@ pub fn render_tab_bar(
         .w_full()
         .h_11()
         .flex_shrink_0()
-        .bg(rgb(bg_tab_bar()))
+        .bg(bg_tab_bar_rgba())
         .border_b_1()
-        .border_color(rgb(border()))
+        .border_color(border_rgba())
         .relative()
         .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, _cx| {
             // Cross-platform: on Linux this fires `_NET_WM_MOVERESIZE` /
@@ -548,6 +632,12 @@ pub fn render_tab_bar(
                 .pr_1()
                 .py_1()
                 .bg(rgb(bg_tab_bar()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .child(
                     Button::new("tab-add")
                         .tab()

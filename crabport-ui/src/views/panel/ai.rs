@@ -46,8 +46,8 @@ use rust_i18n::t;
 use crabport_agent::limits::EXEC_CAPTURE_TIMEOUT;
 use crabport_agent::{
     Agent, AgentSession, COMPACTED_HEADER, COMPACTION_PROMPT, CompactCall, CompactTurn, Executed,
-    RegistryTunnel, ToolKind, ToolOutcome, ToolTable, TurnRole, agent_tools, compaction_cut,
-    compaction_transcript, system_prompt,
+    RegistryTunnel, TerminalDescriptor, ToolKind, ToolOutcome, ToolTable, TurnRole, agent_tools,
+    compaction_cut, compaction_transcript, system_prompt_with_terminals,
 };
 use crabport_ai::{
     AiError, ChatMessage, ChatRequest, ChatResponse, ChatStream, StreamEvent, ToolCall,
@@ -84,6 +84,7 @@ enum ToolDecision {
 /// The card's title for one tool.
 pub(crate) fn tool_title(name: &str) -> String {
     match name {
+        "terminal_list" => t!("ai_panel.tool_terminal_list_title").to_string(),
         "terminal_read" => t!("ai_panel.tool_read_title").to_string(),
         "terminal_exec" | "terminal_run" => t!("ai_panel.tool_exec_title").to_string(),
         "fetch" => t!("ai_panel.tool_fetch_title").to_string(),
@@ -219,28 +220,26 @@ const COMPACT_AT: f32 = 0.75;
 /// the summary replaces everything older.
 const COMPACT_KEEP: f32 = 0.4;
 
-/// Terminal session an AI panel is bound to.
+/// Terminal tab an AI panel is bound to.
 ///
-/// One panel instance exists per terminal pane (see
-/// `CrabportApp::ai_panels`), so every terminal keeps its own conversation —
-/// and the agent's terminal tools act on *this* session, never on another
-/// tab's. The handle is weak so a closed pane doesn't keep its view alive;
-/// tool calls on a dead session report "terminal closed".
+/// One panel instance exists per terminal tab (see `CrabportApp::ai_panels`),
+/// so a single conversation spans all split panes inside that tab — the agent
+/// can list every open terminal and target any pane via `terminal`. The app
+/// handle is weak so a closed window never leaks `CrabportApp`.
 #[derive(Clone)]
 pub struct AiSession {
-    /// The pane's terminal view. Tool calls take a cx-free snapshot of it
-    /// (see [`UiAgentSession`]) so the agent can work off the UI thread.
-    pub terminal: WeakEntity<TerminalView>,
+    /// Tab id this AI panel belongs to.
+    pub tab_id: u64,
+    /// Weak handle to `CrabportApp` used to snapshot all split panes belonging
+    /// to `tab_id` whenever a turn or tool call runs.
+    pub app: WeakEntity<crate::app::CrabportApp>,
     /// The app's tunnel registry — lets `tunnel_list` also report the
     /// tunnels the Tunnels page started *borrowing this terminal's*
-    /// connection. Read-only here: the agent manages only the tunnels it
-    /// created itself.
+    /// connection.
     pub tunnels: Arc<TunnelRegistry>,
     /// Where registry-tunnel mutations go: the UI thread drains it and calls
     /// the app's own start/stop/delete machinery, so the store and the
-    /// Tunnels page stay consistent. A channel rather than the app entity
-    /// because the agent's tools call this from background threads, where no
-    /// `cx` exists.
+    /// Tunnels page stay consistent.
     pub registry_commands: async_channel::Sender<RegistryCommand>,
 }
 
@@ -260,27 +259,21 @@ pub enum RegistryCommand {
     Delete(i64),
 }
 
-/// The UI side of the agent's session boundary: one terminal pane's shared
-/// handles plus the panel's tunnel plumbing, as the agent's tools see them.
-///
-/// `crabport-agent` defines its `AgentSession` trait free of GPUI — that is
-/// what lets the tools (command capture, output polling, SFTP waits, tunnel
-/// lifecycle) run on background threads while this side only awaits their
-/// result — and this implements it over handles the terminal view hands out
-/// without an entity read. Two things cannot travel through those handles,
-/// because they are panel state rather than terminal state:
-///
-/// - the agent's *own* [`TunnelManager`], kept on the panel so `tunnel_open`
-///   and `tunnel_close` hit the same manager across calls (and so the
-///   panel's `Drop` can stop everything it started);
-/// - the [`RegistryCommand`] channel, because registry mutations must run on
-///   the UI thread (see the enum's doc).
-struct UiAgentSession {
+/// Per-pane cx-free handles + tunnel manager bundled inside [`UiAgentSession`].
+#[derive(Clone)]
+struct PaneSnapshot {
     handles: AgentTerminalHandles,
-    /// The manager the agent's own tunnels live in. `None` on terminals with
-    /// no SSH source, which is what makes `allow_tunnels` false and blocks
-    /// the tunnel tools.
     manager: Option<Arc<TunnelManager>>,
+}
+
+/// The UI side of the agent's session boundary: the active pane's shared
+/// handles PLUS every peer pane in the same tab, as the agent's tools see
+/// them.
+#[derive(Clone)]
+struct UiAgentSession {
+    tab_id: u64,
+    active: PaneSnapshot,
+    peers: Vec<(TerminalDescriptor, PaneSnapshot)>,
     /// The app's tunnel registry, read live (cx-free) so `tunnel_list` and
     /// the `t…` handlers see the current state, not the panel's last render.
     registry: Arc<TunnelRegistry>,
@@ -291,14 +284,16 @@ struct UiAgentSession {
 
 impl UiAgentSession {
     fn new(
-        handles: AgentTerminalHandles,
+        tab_id: u64,
+        active: PaneSnapshot,
+        peers: Vec<(TerminalDescriptor, PaneSnapshot)>,
         registry: Arc<TunnelRegistry>,
         commands: async_channel::Sender<RegistryCommand>,
-        manager: Option<Arc<TunnelManager>>,
     ) -> Self {
         Self {
-            handles,
-            manager,
+            tab_id,
+            active,
+            peers,
             registry,
             commands,
         }
@@ -307,39 +302,39 @@ impl UiAgentSession {
 
 impl AgentSession for UiAgentSession {
     fn allow_exec_capture(&self) -> bool {
-        self.handles.session.allow_exec_capture()
+        self.active.handles.session.allow_exec_capture()
     }
 
     fn allow_sftp(&self) -> bool {
-        self.handles.session.allow_sftp()
+        self.active.handles.session.allow_sftp()
     }
 
     fn allow_tunnels(&self) -> bool {
-        self.manager.is_some()
+        self.active.manager.is_some()
     }
 
     fn cwd(&self) -> Option<String> {
-        self.handles.cwd.clone()
+        self.active.handles.cwd.clone()
     }
 
     fn host_id(&self) -> Option<i64> {
-        self.handles.host_id
+        self.active.handles.host_id
     }
 
     fn dump_text(&self, lines: usize) -> String {
-        self.handles.session.dump_text(lines)
+        self.active.handles.session.dump_text(lines)
     }
 
     fn try_dump_text(&self, lines: usize) -> Option<String> {
-        self.handles.session.try_dump_text(lines)
+        self.active.handles.session.try_dump_text(lines)
     }
 
     fn grid_revision(&self) -> Option<u64> {
-        Some(self.handles.session.grid_revision())
+        Some(self.active.handles.session.grid_revision())
     }
 
     fn write_raw(&self, data: &[u8]) {
-        self.handles.session.write_raw(data);
+        self.active.handles.session.write_raw(data);
     }
 
     fn exec_capture(
@@ -349,39 +344,46 @@ impl AgentSession for UiAgentSession {
         cancel: ExecCancel,
         done: ExecCallback,
     ) {
-        self.handles
+        self.active
+            .handles
             .backend
             .exec_capture(command, timeout, cancel, done);
     }
 
     fn subscribe_events(&self) -> Option<Receiver<BackendEvent>> {
-        Some(self.handles.session.subscribe_backend())
+        Some(self.active.handles.session.subscribe_backend())
     }
 
     fn sftp_listing(&self) -> Option<(String, Arc<Vec<FileEntry>>)> {
-        let cwd = self.handles.session.sftp_cwd()?;
-        let entries = self.handles.session.sftp_entries()?;
+        let cwd = self.active.handles.session.sftp_cwd()?;
+        let entries = self.active.handles.session.sftp_entries()?;
         Some((cwd.as_str().to_string(), entries))
     }
 
     fn sftp_navigate(&self, path: &str) {
-        self.handles.session.sftp_navigate(path);
+        self.active.handles.session.sftp_navigate(path);
     }
 
     fn sftp_download(&self, remote_path: &str, local_path: &str) {
-        self.handles.session.sftp_download(remote_path, local_path);
+        self.active
+            .handles
+            .session
+            .sftp_download(remote_path, local_path);
     }
 
     fn sftp_upload(&self, local_path: &str, remote_path: &str) {
-        self.handles.session.sftp_upload(local_path, remote_path);
+        self.active
+            .handles
+            .session
+            .sftp_upload(local_path, remote_path);
     }
 
     fn tunnel_manager(&self) -> Option<Arc<TunnelManager>> {
-        self.manager.clone()
+        self.active.manager.clone()
     }
 
     fn registry_tunnels(&self) -> Vec<RegistryTunnel> {
-        let Some(host_id) = self.handles.host_id else {
+        let Some(host_id) = self.active.handles.host_id else {
             return Vec::new();
         };
         self.registry
@@ -420,7 +422,7 @@ impl AgentSession for UiAgentSession {
     fn registry_open(&self, config_id: i64) {
         let _ = self.commands.try_send(RegistryCommand::Open {
             config_id,
-            tab_id: self.handles.pane_id,
+            tab_id: self.tab_id,
         });
     }
 
@@ -430,6 +432,80 @@ impl AgentSession for UiAgentSession {
 
     fn registry_delete(&self, config_id: i64) {
         let _ = self.commands.try_send(RegistryCommand::Delete(config_id));
+    }
+
+    fn list_terminals(&self) -> Vec<TerminalDescriptor> {
+        self.peers.iter().map(|(d, _)| d.clone()).collect()
+    }
+
+    fn target_session(&self, target: Option<&str>) -> Result<Option<Arc<dyn AgentSession>>, String> {
+        let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let normalized_id = raw
+            .strip_prefix("pane-")
+            .or_else(|| raw.strip_prefix('#'))
+            .unwrap_or(raw);
+
+        // 1. Exact pane id match.
+        if let Some((_, snap)) = self.peers.iter().find(|(d, _)| d.id == normalized_id) {
+            return Ok(Some(Arc::new(UiAgentSession {
+                tab_id: self.tab_id,
+                active: snap.clone(),
+                peers: self.peers.clone(),
+                registry: self.registry.clone(),
+                commands: self.commands.clone(),
+            })));
+        }
+
+        // 2. Case-insensitive exact label match (unambiguous).
+        let exact_labels: Vec<&(TerminalDescriptor, PaneSnapshot)> = self
+            .peers
+            .iter()
+            .filter(|(d, _)| d.label.eq_ignore_ascii_case(raw))
+            .collect();
+        if exact_labels.len() == 1 {
+            return Ok(Some(Arc::new(UiAgentSession {
+                tab_id: self.tab_id,
+                active: exact_labels[0].1.clone(),
+                peers: self.peers.clone(),
+                registry: self.registry.clone(),
+                commands: self.commands.clone(),
+            })));
+        }
+
+        // 3. Case-insensitive substring label match (must be unique).
+        let needle = raw.to_ascii_lowercase();
+        let substr_matches: Vec<&(TerminalDescriptor, PaneSnapshot)> = self
+            .peers
+            .iter()
+            .filter(|(d, _)| d.label.to_ascii_lowercase().contains(&needle))
+            .collect();
+        if substr_matches.len() == 1 {
+            return Ok(Some(Arc::new(UiAgentSession {
+                tab_id: self.tab_id,
+                active: substr_matches[0].1.clone(),
+                peers: self.peers.clone(),
+                registry: self.registry.clone(),
+                commands: self.commands.clone(),
+            })));
+        }
+
+        let roster: String = self
+            .peers
+            .iter()
+            .map(|(d, _)| format!("#{} ({})", d.id, d.label))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if substr_matches.len() > 1 || exact_labels.len() > 1 {
+            Err(format!(
+                "Ambiguous terminal '{raw}'. Specify an exact pane id from: {roster}"
+            ))
+        } else {
+            Err(format!(
+                "Unknown terminal '{raw}'. Available terminals in this window: {roster}"
+            ))
+        }
     }
 }
 
@@ -546,10 +622,12 @@ pub struct AiPanel {
     /// supplied per call as a cx-free snapshot, so a reconnect or split
     /// cannot leave the agent holding a stale session.
     agent: Agent,
-    /// This terminal's tunnel manager — created from the terminal's SSH
-    /// source on first use, so every tunnel tool acts only on tunnels this
-    /// panel started. `None` on terminals without an SSH source.
-    tunnel_manager: Option<Arc<TunnelManager>>,
+    /// Per-pane tunnel managers for agent-created tunnels, keyed by pane id
+    /// so every SSH pane in this tab can host its own temporary tunnels.
+    tunnel_managers: HashMap<u64, Arc<TunnelManager>>,
+    /// Latest snapshotted roster of terminals in this tab, injected into the
+    /// system prompt whenever 2+ panes are open.
+    cached_terminals: Vec<TerminalDescriptor>,
     /// Context windows learned from the endpoints' `/models` responses,
     /// keyed `"{provider_id}|{model}"`. A missing entry falls back to
     /// [`FALLBACK_CONTEXT_WINDOW`].
@@ -619,7 +697,8 @@ impl AiPanel {
             session_id: new_session_id(),
             session,
             agent: Agent::new(),
-            tunnel_manager: None,
+            tunnel_managers: HashMap::new(),
+            cached_terminals: Vec::new(),
             model_windows: HashMap::new(),
             context_used: 0,
             compaction: None,
@@ -1171,11 +1250,12 @@ impl AiPanel {
         // retry while the user watches (terminal_run on a Serial connection,
         // the tunnel/SFTP tools on a local terminal, …).
         let session = self.agent_session(cx);
-        let blocked = |name: &str| -> Option<String> {
+        let blocked = |name: &str, args: Option<&serde_json::Value>| -> Option<String> {
             let Some(session) = session.as_ref() else {
                 return Some(t!("ai_panel.tool_terminal_closed").to_string());
             };
-            self.agent.blocked_reason(session.as_ref(), name)
+            self.agent
+                .blocked_reason_for_args(session.as_ref(), name, args)
         };
 
         let mut auto_resolved = false;
@@ -1198,7 +1278,7 @@ impl AiPanel {
                     expanded: true,
                     cancelled: false,
                 };
-                if let Some(reason) = blocked(&state.call.name) {
+                if let Some(reason) = blocked(&state.call.name, state.args.as_ref()) {
                     state.decision = ToolDecision::Unavailable;
                     state.result = Some(reason);
                     auto_resolved = true;
@@ -1296,7 +1376,9 @@ impl AiPanel {
     /// is pending.
     fn wire_history(&self) -> Vec<ChatMessage> {
         let mut wire: Vec<ChatMessage> = Vec::with_capacity(self.messages.len() + 1);
-        wire.push(ChatMessage::system(system_prompt()));
+        wire.push(ChatMessage::system(system_prompt_with_terminals(
+            &self.cached_terminals,
+        )));
         for msg in &self.messages {
             match msg.role {
                 DisplayRole::User => wire.push(ChatMessage::user(msg.content.to_string())),
@@ -1515,22 +1597,82 @@ impl AiPanel {
             .count()
     }
 
-    /// A cx-free snapshot of this panel's terminal for the agent's tools,
-    /// plus the panel-scoped tunnel plumbing: the manager the agent's own
-    /// tunnels live in (created on first use from the terminal's SSH source)
-    /// and the registry-command channel. `None` when the terminal is gone.
+    /// Snapshot all terminal panes currently belonging to this panel's tab.
+    /// Must NOT be called while `CrabportApp` is mutably borrowed (i.e. not
+    /// from `set_state`).
+    fn snapshot_terminals(
+        &self,
+        cx: &App,
+    ) -> Vec<(u64, TerminalDescriptor, AgentTerminalHandles)> {
+        let Some(app) = self.session.app.upgrade() else {
+            return Vec::new();
+        };
+        let Some((active_pane, panes)) = app.read(cx).tab_terminal_views(self.session.tab_id)
+        else {
+            return Vec::new();
+        };
+        panes
+            .into_iter()
+            .map(|(pane_id, view)| {
+                let (handles, label) = view.read_with(cx, |v, _| {
+                    let remote = v.remote_host();
+                    let label = if remote.is_empty() {
+                        t!("terminal.local_label").to_string()
+                    } else {
+                        remote.to_string()
+                    };
+                    (v.agent_handles(), label)
+                });
+                let desc = TerminalDescriptor {
+                    id: pane_id.to_string(),
+                    label,
+                    cwd: handles.cwd.clone(),
+                    is_active: pane_id == active_pane,
+                    allow_exec_capture: handles.session.allow_exec_capture(),
+                    allow_sftp: handles.session.allow_sftp(),
+                    allow_tunnels: handles.tunnel_source.is_some(),
+                };
+                (pane_id, desc, handles)
+            })
+            .collect()
+    }
+
+    /// A cx-free snapshot of all terminal panes in this tab for the agent's
+    /// tools, plus per-pane tunnel managers and the registry-command channel.
+    /// `None` when the tab has no live terminal panes left.
     fn agent_session(&mut self, cx: &mut Context<Self>) -> Option<Arc<dyn AgentSession>> {
-        let handles = self.session.terminal.upgrade()?.read(cx).agent_handles();
-        if self.tunnel_manager.is_none()
-            && let Some(source) = handles.tunnel_source.clone()
-        {
-            self.tunnel_manager = Some(Arc::new(TunnelManager::new(source, Arc::new(|| {}))));
+        let snapped = self.snapshot_terminals(cx);
+        if snapped.is_empty() {
+            return None;
         }
+        self.cached_terminals = snapped.iter().map(|(_, d, _)| d.clone()).collect();
+        let mut peers: Vec<(TerminalDescriptor, PaneSnapshot)> = Vec::with_capacity(snapped.len());
+        let mut active_snap: Option<PaneSnapshot> = None;
+
+        for (pane_id, desc, handles) in snapped {
+            let manager = if let Some(existing) = self.tunnel_managers.get(&pane_id) {
+                Some(existing.clone())
+            } else if let Some(source) = handles.tunnel_source.clone() {
+                let mgr = Arc::new(TunnelManager::new(source, Arc::new(|| {})));
+                self.tunnel_managers.insert(pane_id, mgr.clone());
+                Some(mgr)
+            } else {
+                None
+            };
+            let snap = PaneSnapshot { handles, manager };
+            if desc.is_active {
+                active_snap = Some(snap.clone());
+            }
+            peers.push((desc, snap));
+        }
+
+        let active = active_snap.or_else(|| peers.first().map(|(_, s)| s.clone()))?;
         Some(Arc::new(UiAgentSession::new(
-            handles,
+            self.session.tab_id,
+            active,
+            peers,
             self.session.tunnels.clone(),
             self.session.registry_commands.clone(),
-            self.tunnel_manager.clone(),
         )))
     }
 
@@ -1630,6 +1772,11 @@ impl AiPanel {
             cx.notify();
             return;
         };
+        self.cached_terminals = self
+            .snapshot_terminals(cx)
+            .into_iter()
+            .map(|(_, d, _)| d)
+            .collect();
         let model = config::snapshot().ai.model;
         let request = ChatRequest::new(model)
             .with_messages(self.wire_history())
@@ -2005,7 +2152,12 @@ impl AiPanel {
     /// approve/deny callbacks) and the assistant rows carry theirs (for the
     /// thinking toggle) — mixing the two is what made every approval after
     /// the first one land on a message that doesn't exist.
-    fn message_items(&self, cwd: Option<&str>) -> Vec<MessageItem> {
+    fn message_items(&self, terminals: &[TerminalDescriptor]) -> Vec<MessageItem> {
+        let multi_pane = terminals.len() > 1;
+        let active_term = terminals
+            .iter()
+            .find(|t| t.is_active)
+            .or_else(|| terminals.first());
         let mut items: Vec<MessageItem> = Vec::with_capacity(self.list_row_count());
         for (message_ix, msg) in self.messages.iter().enumerate() {
             items.push(match msg.role {
@@ -2029,14 +2181,71 @@ impl AiPanel {
             // they get their own row rather than being buried in the assistant
             // bubble.
             for (call_ix, call) in msg.tool_calls.iter().enumerate() {
-                let tunnel = if ToolKind::of(&call.call.name) == ToolKind::Tunnel {
+                let kind = ToolKind::of(&call.call.name);
+                let is_terminal_scoped = call.call.name != "terminal_list"
+                    && matches!(
+                        kind,
+                        ToolKind::TerminalRead
+                            | ToolKind::ExecCapture
+                            | ToolKind::Run
+                            | ToolKind::Tunnel
+                            | ToolKind::Sftp
+                    );
+                let explicit_target = call
+                    .arg_str("terminal")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let matched_term = explicit_target
+                    .and_then(|raw| {
+                        let norm = raw
+                            .strip_prefix("pane-")
+                            .or_else(|| raw.strip_prefix('#'))
+                            .unwrap_or(raw);
+                        terminals
+                            .iter()
+                            .find(|d| d.id == norm || d.label.eq_ignore_ascii_case(raw))
+                            .or_else(|| {
+                                let needle = raw.to_ascii_lowercase();
+                                let mut matches = terminals
+                                    .iter()
+                                    .filter(|d| d.label.to_ascii_lowercase().contains(&needle));
+                                let first = matches.next()?;
+                                if matches.next().is_none() {
+                                    Some(first)
+                                } else {
+                                    None
+                                }
+                            })
+                    })
+                    .or(active_term);
+                let target_terminal = if is_terminal_scoped && (multi_pane || explicit_target.is_some())
+                {
+                    match (explicit_target, matched_term) {
+                        (_, Some(desc)) => Some(SharedString::from(format!(
+                            "#{} · {}",
+                            desc.id, desc.label
+                        ))),
+                        (Some(raw), None) => Some(SharedString::from(raw.to_string())),
+                        (None, None) => None,
+                    }
+                } else {
+                    None
+                };
+                let target_pane_id = matched_term.and_then(|d| d.id.parse::<u64>().ok());
+                let target_cwd = matched_term
+                    .and_then(|d| d.cwd.as_deref())
+                    .map(SharedString::new);
+                let tunnel = if kind == ToolKind::Tunnel {
+                    let mgr = target_pane_id
+                        .and_then(|pid| self.tunnel_managers.get(&pid))
+                        .or_else(|| self.tunnel_managers.values().next());
                     call.arg_str("tunnel_id").map(|token| {
                         // `a…` ids resolve against this panel's own agent (the
                         // tunnels it defined); `t…` ids against the Tunnels-page
                         // registry (host-scoped; anything else shows the token
                         // untouched).
                         self.agent
-                            .describe_tunnel_token(self.tunnel_manager.as_ref(), token)
+                            .describe_tunnel_token(mgr, token)
                             .unwrap_or_else(|| {
                                 let known = token
                                     .strip_prefix('t')
@@ -2063,7 +2272,8 @@ impl AiPanel {
                     message_ix,
                     call_ix,
                     state: Rc::clone(call),
-                    cwd: cwd.map(SharedString::new),
+                    cwd: target_cwd,
+                    target_terminal,
                     tunnel,
                 });
             }
@@ -2289,15 +2499,14 @@ impl Render for AiPanel {
         // The list's render closure cannot borrow the view, so rows are
         // built from a per-frame snapshot plus a weak handle (used by the
         // thinking disclosures).
-        // The terminal's last-reported cwd, for the execute card's
-        // "execution path" line. Read once per frame — the handle is weak, so
-        // a closed pane simply yields `None`.
-        let terminal_cwd = self
-            .session
-            .terminal
-            .upgrade()
-            .and_then(|view| view.read(cx).cwd().map(str::to_string));
-        let items: Rc<Vec<MessageItem>> = Rc::new(self.message_items(terminal_cwd.as_deref()));
+        // Snapshot the tab's live terminals (id, label, cwd, active) so tool
+        // approval cards show the exact target host and working directory.
+        let terminals: Vec<TerminalDescriptor> = self
+            .snapshot_terminals(cx)
+            .into_iter()
+            .map(|(_, d, _)| d)
+            .collect();
+        let items: Rc<Vec<MessageItem>> = Rc::new(self.message_items(&terminals));
         let item_entity = cx.entity().downgrade();
         let item_style = md_style.clone();
         let list_el = list(self.list_state.clone(), move |ix, window, cx| {
@@ -2568,10 +2777,10 @@ impl Drop for AiPanel {
     /// a few aborts (plus one round trip for a remote forward), bounded, and
     /// only blocks when something is actually running.
     fn drop(&mut self) {
-        if let Some(manager) = self.tunnel_manager.take()
-            && !manager.list().is_empty()
-        {
-            crabport_ssh::TOKIO.block_on(manager.stop_all());
+        for (_, manager) in self.tunnel_managers.drain() {
+            if !manager.list().is_empty() {
+                crabport_ssh::TOKIO.block_on(manager.stop_all());
+            }
         }
     }
 }
@@ -2614,6 +2823,9 @@ enum MessageItem {
         state: Rc<ToolCallState>,
         /// Directory the command would run in, when the shell reports one.
         cwd: Option<SharedString>,
+        /// Target terminal badge (`#2 · root@db-1`) shown when the tab has
+        /// multiple panes or when the model explicitly passed `terminal`.
+        target_terminal: Option<SharedString>,
         /// The tunnel a tunnel_* call refers to, described at snapshot time
         /// (`#2 socks — active on 127.0.0.1:1080`). `None` for every other
         /// tool.
@@ -2714,6 +2926,7 @@ fn render_list_item(
             call_ix,
             state,
             cwd,
+            target_terminal,
             tunnel,
         }) => row
             .child(tool_card(
@@ -2721,6 +2934,7 @@ fn render_list_item(
                 *call_ix,
                 state.clone(),
                 cwd.as_ref().map(SharedString::as_str),
+                target_terminal.as_ref().map(SharedString::as_str),
                 tunnel.as_deref(),
                 entity,
                 md_style,
@@ -2756,6 +2970,7 @@ fn tool_card(
     call_ix: usize,
     state: Rc<ToolCallState>,
     cwd: Option<&str>,
+    target_terminal: Option<&str>,
     tunnel: Option<&str>,
     entity: &WeakEntity<AiPanel>,
     md_style: &TextViewStyle,
@@ -2888,6 +3103,13 @@ fn tool_card(
         .text_size(px(CONVERSATION_TEXT_SIZE))
         .child(header);
     let mut body = div().flex().flex_col().gap_1().w_full();
+    if let Some(target_label) = target_terminal {
+        body = body.child(tool_card_field(
+            t!("ai_panel.tool_field_terminal").as_ref(),
+            target_label.to_string(),
+            true,
+        ));
+    }
 
     // Body: the fields the user asked for, per tool — the arguments spell out
     // exactly what a click would do.
@@ -2916,12 +3138,14 @@ fn tool_card(
         let purpose = state.arg_str("purpose").unwrap_or("");
         match kind {
             ToolKind::TerminalRead => {
-                let lines = state.arg_u64("lines").unwrap_or(200);
-                body = body.child(tool_card_field(
-                    t!("ai_panel.tool_field_read").as_ref(),
-                    t!("ai_panel.tool_field_read_lines", lines = lines).to_string(),
-                    false,
-                ));
+                if state.call.name != "terminal_list" {
+                    let lines = state.arg_u64("lines").unwrap_or(200);
+                    body = body.child(tool_card_field(
+                        t!("ai_panel.tool_field_read").as_ref(),
+                        t!("ai_panel.tool_field_read_lines", lines = lines).to_string(),
+                        false,
+                    ));
+                }
             }
             ToolKind::Fetch => {
                 let url = state.arg_str("url").unwrap_or("");
