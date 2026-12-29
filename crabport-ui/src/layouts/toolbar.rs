@@ -34,73 +34,29 @@
 //! each prefixed with a checkmark when the slot is currently visible.
 
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::preset::reveal::Reveal;
 
 use rust_i18n::t;
 
 use crate::color::*;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
 use crate::components::list_row::mono_font;
-use crate::motion::{SPRING_SMOOTH, duration_drawer, speed_multiplier};
+use crate::motion::{EASE_FLUID, SPRING_SMOOTH, duration_drawer};
 
 pub const TOOLBAR_HEIGHT: f32 = 28.0;
 pub const BAR_WIDTH: f32 = 64.0;
 pub const BAR_HEIGHT: f32 = 4.0;
 
-const TOOLBAR_ITEM_ENTER_MS: f32 = 220.0;
-const TOOLBAR_ITEM_EXIT_MS: f32 = 170.0;
+const TOOLBAR_ITEM_ENTER: Duration = Duration::from_millis(220);
+const TOOLBAR_ITEM_EXIT: Duration = Duration::from_millis(170);
 const TOOLBAR_ITEM_SLIDE_PX: f32 = 20.0;
 
-struct ToolbarSlideState {
-    present: bool,
-    from: f32,
-    to: f32,
-    cur: f32,
-    started_at: Option<Instant>,
-    duration: Duration,
-    running: bool,
-}
-
-impl ToolbarSlideState {
-    fn new(present: bool) -> Self {
-        let v = if present { 1.0 } else { 0.0 };
-        Self {
-            present,
-            from: v,
-            to: v,
-            cur: v,
-            started_at: None,
-            duration: Duration::ZERO,
-            running: false,
-        }
-    }
-
-    fn advance(&mut self, now: Instant) {
-        if !self.running {
-            return;
-        }
-        let Some(started_at) = self.started_at else {
-            self.started_at = Some(now);
-            self.cur = self.from;
-            return;
-        };
-        let elapsed = now.saturating_duration_since(started_at);
-        if self.duration.is_zero() || elapsed >= self.duration {
-            self.cur = self.to;
-            self.running = false;
-            return;
-        }
-        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
-        // EaseOutCubic: responsive lift-in / smooth slide-out.
-        let eased = 1.0 - (1.0 - t).powi(3);
-        self.cur = self.from + (self.to - self.from) * eased;
-    }
-}
-
-/// Animated presence wrapper for any toolbar item: slides strictly along the
+/// Animated presence wrapper for any toolbar item backed by
+/// [`gpui_animation::preset::reveal::Reveal`]: slides strictly along the
 /// Y-axis — UP from below the bottom bar (`+20px → 0px`, `opacity 0 → 1`) when
 /// appearing, and DOWN out the bottom (`0px → +20px`, `opacity 1 → 0`) when
 /// disappearing, with no X-axis motion or horizontal width animation.
@@ -129,82 +85,33 @@ impl ToolbarSlideItem {
 }
 
 impl RenderOnce for ToolbarSlideItem {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let init_present = self.present;
-        let state = window.use_keyed_state(self.id, cx, |_, _| ToolbarSlideState::new(init_present));
-
-        let (p, running) = {
-            let idle = {
-                let r = state.read(cx);
-                (!r.running && r.present == self.present).then_some(r.cur)
-            };
-            if let Some(cur) = idle {
-                (cur, false)
-            } else {
-                state.update(cx, |s, _| {
-                    let now = Instant::now();
-                    s.advance(now);
-                    if s.present != self.present {
-                        s.present = self.present;
-                        s.from = s.cur;
-                        s.to = if self.present { 1.0 } else { 0.0 };
-                        let mult = speed_multiplier();
-                        let frac = (s.to - s.from).abs().clamp(0.0, 1.0);
-                        let base_ms = if self.present {
-                            TOOLBAR_ITEM_ENTER_MS
-                        } else {
-                            TOOLBAR_ITEM_EXIT_MS
-                        };
-                        s.duration = Duration::from_secs_f32(
-                            (base_ms * mult * frac.max(0.08) / 1000.0).max(0.0),
-                        );
-                        s.started_at = if self.present && s.cur <= 0.01 {
-                            None
-                        } else {
-                            Some(now)
-                        };
-                        s.running = frac > f32::EPSILON && !s.duration.is_zero();
-                        if !s.running {
-                            s.cur = s.to;
-                        }
-                    }
-                    (s.cur.clamp(0.0, 1.0), s.running)
-                })
-            }
-        };
-
-        if running {
-            window.request_animation_frame();
-        }
-        if !self.present && p <= 0.001 && !running {
-            return div().w_0().overflow_hidden().into_any_element();
-        }
-        let Some(child) = self.child else {
-            return div().w_0().overflow_hidden().into_any_element();
-        };
-
-        let slide_y = (1.0 - p) * TOOLBAR_ITEM_SLIDE_PX;
-
-        div()
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let mut reveal = Reveal::new(self.id, self.present && self.child.is_some())
+            .slide_y(px(TOOLBAR_ITEM_SLIDE_PX))
+            .enter(TOOLBAR_ITEM_ENTER, EASE_FLUID)
+            .exit(TOOLBAR_ITEM_EXIT, EASE_FLUID)
+            .collapse_inline()
             .h_full()
             .flex()
             .flex_row()
             .items_center()
             .flex_shrink_0()
-            .overflow_hidden()
-            .when(self.gap_right > 0.0, |el| el.mr(px(self.gap_right)))
-            .child(
+            .overflow_hidden();
+
+        if self.gap_right > 0.0 {
+            reveal = reveal.mr(px(self.gap_right));
+        }
+        if let Some(child) = self.child {
+            reveal = reveal.child(
                 div()
-                    .relative()
-                    .top(px(slide_y))
                     .h_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .opacity(p)
                     .child(child),
-            )
-            .into_any_element()
+            );
+        }
+        reveal
     }
 }
 

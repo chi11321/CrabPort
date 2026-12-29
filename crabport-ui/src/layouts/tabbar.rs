@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_animation::MotionScalar;
 use gpui_animation::transition::Transition as _;
 
 use crate::app::{CrabportApp, Tab, TabKind};
@@ -12,12 +13,12 @@ use crate::color::*;
 use crate::components::button::Button;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::motion::{
-    EASE_OUT, RADIUS_MD, SPRING_TACTILE, duration_base, duration_moderate, speed_multiplier,
+    EASE_FLUID, EASE_OUT, RADIUS_MD, SPRING_TACTILE, duration_base, duration_moderate,
 };
 
-/// Baseline duration (ms) for tabs gliding horizontally into their new slots
+/// Baseline duration for tabs gliding horizontally into their new slots
 /// during drag-reorder or pane-detach preview (mirrors the pane FLIP glide).
-const TAB_REORDER_FLIP_MS: f32 = 240.0;
+const TAB_REORDER_FLIP_DURATION: Duration = Duration::from_millis(240);
 
 /// Horizontal margin between adjacent tabs in `#tabbar-scroll`.
 const TAB_SLOT_GAP: f32 = 4.0;
@@ -151,14 +152,9 @@ struct TabSlot {
     start_at: Instant,
     duration: Duration,
     running: bool,
-    // Horizontal FLIP glide offset (relative to the slot's current layout X).
-    x_offset_from: f32,
-    x_offset_cur: f32,
-    /// Latched on the first VSync tick after a layout shift so heavy frames
-    /// never skip the start of the glide.
-    x_start_at: Option<Instant>,
-    x_duration: Duration,
-    x_running: bool,
+    // Horizontal FLIP glide offset (relative to the slot's current layout X),
+    // driven by `gpui_animation::MotionScalar`.
+    x_offset: MotionScalar,
 }
 
 #[derive(Default)]
@@ -264,11 +260,7 @@ impl AnimatedTabStripState {
                     start_at: now,
                     duration: Duration::ZERO,
                     running: false,
-                    x_offset_from: 0.0,
-                    x_offset_cur: 0.0,
-                    x_start_at: None,
-                    x_duration: Duration::ZERO,
-                    x_running: false,
+                    x_offset: MotionScalar::scalar(0.0),
                 })
                 .collect();
             self.seed_steady_layout_x();
@@ -329,30 +321,7 @@ impl AnimatedTabStripState {
                 }
             }
 
-            if slot.x_running {
-                if flip_duration.is_zero() || slot.x_duration.is_zero() {
-                    slot.x_offset_cur = 0.0;
-                    slot.x_running = false;
-                    slot.x_start_at = None;
-                } else if let Some(started_at) = slot.x_start_at {
-                    let elapsed = now.saturating_duration_since(started_at);
-                    if elapsed >= slot.x_duration {
-                        slot.x_offset_cur = 0.0;
-                        slot.x_running = false;
-                        slot.x_start_at = None;
-                    } else {
-                        let t = (elapsed.as_secs_f32() / slot.x_duration.as_secs_f32())
-                            .clamp(0.0, 1.0);
-                        // EaseOutCubic: matches the split-pane FLIP layout glide.
-                        let eased = 1.0 - (1.0 - t).powi(3);
-                        slot.x_offset_cur = slot.x_offset_from * (1.0 - eased);
-                    }
-                } else {
-                    // Latch start time on the first VSync tick after the shift.
-                    slot.x_start_at = Some(now);
-                    slot.x_offset_cur = slot.x_offset_from;
-                }
-            }
+            slot.x_offset.advance(now);
         }
 
         // 2. Mark removed tabs (or departed pane preview) as exiting, or
@@ -417,11 +386,7 @@ impl AnimatedTabStripState {
                         Duration::ZERO
                     },
                     running: animate,
-                    x_offset_from: 0.0,
-                    x_offset_cur: 0.0,
-                    x_start_at: None,
-                    x_duration: Duration::ZERO,
-                    x_running: false,
+                    x_offset: MotionScalar::scalar(0.0),
                 });
             }
         }
@@ -444,21 +409,16 @@ impl AnimatedTabStripState {
                 continue;
             }
             let new_x = cursor_x;
-            if let Some(&prev_x) = self.last_layout_x.get(&slot.id) {
-                if (prev_x - new_x).abs() > 0.5 {
-                    let prev_visual_x = prev_x + slot.x_offset_cur;
-                    let jump = prev_visual_x - new_x;
-                    if jump.abs() > 0.5 && !flip_duration.is_zero() {
-                        slot.x_offset_from = jump;
-                        slot.x_offset_cur = jump;
-                        slot.x_start_at = None;
-                        slot.x_duration = flip_duration;
-                        slot.x_running = true;
-                    } else {
-                        slot.x_offset_cur = 0.0;
-                        slot.x_running = false;
-                        slot.x_start_at = None;
-                    }
+            if let Some(&prev_x) = self.last_layout_x.get(&slot.id)
+                && (prev_x - new_x).abs() > 0.5
+            {
+                let prev_visual_x = prev_x + slot.x_offset.value();
+                let jump = prev_visual_x - new_x;
+                if jump.abs() > 0.5 && !flip_duration.is_zero() {
+                    slot.x_offset
+                        .start_from([jump], [0.0], flip_duration, EASE_FLUID, now, true);
+                } else {
+                    slot.x_offset.snap_value(0.0);
                 }
             }
             new_layout_x.insert(slot.id, new_x);
@@ -475,7 +435,10 @@ impl AnimatedTabStripState {
                 (slot, is_ph)
             })
             .collect();
-        let animating = self.slots.iter().any(|s| s.running || s.x_running);
+        let animating = self
+            .slots
+            .iter()
+            .any(|s| s.running || s.x_offset.is_running());
         (display, animating)
     }
 
@@ -589,7 +552,7 @@ fn render_animated_tab_slot(
     let anim_w = (base_w * p.clamp(0.0, 1.04)).max(0.0);
     let anim_mr = TAB_SLOT_GAP * p_clamped;
     let y_offset = (1.0 - p_clamped) * 3.0;
-    let x_offset = slot.x_offset_cur;
+    let x_offset = slot.x_offset.value();
     let is_synthetic_pane = (slot.id & DETACH_PREVIEW_ID_BIT) != 0;
 
     let tab_icon = match slot.kind {
@@ -873,8 +836,6 @@ impl RenderOnce for TabBarElement {
         let now = Instant::now();
         let enter_dur = duration_moderate();
         let exit_dur = duration_base();
-        let flip_dur =
-            Duration::from_secs_f32((TAB_REORDER_FLIP_MS * speed_multiplier() / 1000.0).max(0.0));
         let (display_slots, animating) = strip_state.update(cx, |s, _| {
             s.sync_and_step(
                 &scroll_tabs,
@@ -882,7 +843,7 @@ impl RenderOnce for TabBarElement {
                 now,
                 enter_dur,
                 exit_dur,
-                flip_dur,
+                TAB_REORDER_FLIP_DURATION,
             )
         });
         if animating {
@@ -1152,7 +1113,7 @@ mod tests {
         };
         let (d, anim) = state.sync_and_step(&tabs, Some(&reorder), t0, dur, dur, dur);
         assert!(anim);
-        let tab2 = d.iter().find(|(s, _)| s.id == 2).unwrap().0.x_offset_cur;
+        let tab2 = d.iter().find(|(s, _)| s.id == 2).unwrap().0.x_offset.value();
         assert!((tab2 - 172.0).abs() < 1e-3);
 
         // Settle back to steady.
@@ -1185,7 +1146,8 @@ mod tests {
             .find(|(s, _)| s.id == preview_id)
             .unwrap()
             .0
-            .x_offset_cur;
+            .x_offset
+            .value();
         assert!((px_off - 344.0).abs() < 1e-3);
 
         // Latch + finish glide, then verify seamless drop handoff to real tab id 42.

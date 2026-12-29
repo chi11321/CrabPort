@@ -1,3 +1,4 @@
+pub mod active_pill;
 pub mod button;
 pub mod color_picker;
 pub mod context_menu;

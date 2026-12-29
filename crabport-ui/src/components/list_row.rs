@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::lerp_hsla;
 use gpui_animation::presence::{Presence, PresencePhase};
 use gpui_animation::preset::backdrop::BackdropDrawExt;
 use gpui_animation::preset::pop::PopOriginExt;
@@ -24,33 +25,6 @@ use crate::motion::{
     EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, Spring,
     duration_base, duration_drawer, duration_fast, duration_slower, speed_multiplier,
 };
-
-#[inline]
-fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0.0, 1.0);
-    let h_from = if a.s <= 0.0 || a.l <= 0.0 || a.l >= 1.0 {
-        b.h
-    } else {
-        a.h
-    };
-    let h_to = if b.s <= 0.0 || b.l <= 0.0 || b.l >= 1.0 {
-        a.h
-    } else {
-        b.h
-    };
-    let mut dh = h_to - h_from;
-    if dh > 0.5 {
-        dh -= 1.0;
-    } else if dh < -0.5 {
-        dh += 1.0;
-    }
-    Hsla {
-        h: (h_from + dh * t).rem_euclid(1.0),
-        s: (a.s + (b.s - a.s) * t).clamp(0.0, 1.0),
-        l: (a.l + (b.l - a.l) * t).clamp(0.0, 1.0),
-        a: (a.a + (b.a - a.a) * t).clamp(0.0, 1.0),
-    }
-}
 
 /// Monospace font family for technical readouts (host addresses, ports,
 /// tunnel routes, snippet commands).

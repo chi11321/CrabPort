@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_animation::presence::Presence;
 use gpui_animation::preset::popover::{Popover, PopoverAlign, PopoverConfig, PopoverExt};
 use rust_i18n::t;
 
@@ -20,12 +19,11 @@ use crabport_terminal::terminal::{DiskEntry, DiskStats};
 
 use crate::app::CrabportApp;
 use crate::color::*;
+use crate::components::active_pill::ActivePill;
 use crate::components::list_row::mono_font;
 use crate::components::scroll::ScrollbarOverlay;
 use crate::layouts::toolbar::human_bytes;
-use crate::motion::{
-    EASE_FLUID, RADIUS_LG, RADIUS_SM, SPRING_TACTILE, duration_moderate, duration_popover,
-};
+use crate::motion::{EASE_FLUID, RADIUS_LG, RADIUS_SM, duration_moderate, duration_popover};
 use crate::views::terminal::toolbar::disk_pressure_color;
 
 const PANEL_W: f32 = 328.0;
@@ -147,38 +145,6 @@ impl DiskPopover {
     }
 }
 
-/// Animated active left accent pill for a disk row, matching the sidebar's
-/// `ActiveNavPill` spring expansion from the vertical center.
-#[derive(IntoElement)]
-struct ActiveDiskPill {
-    id: ElementId,
-    active: bool,
-}
-
-impl RenderOnce for ActiveDiskPill {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let sample = Presence::new(self.id, self.active, duration_moderate(), SPRING_TACTILE)
-            .sample(window, cx);
-        if !sample.is_mounted() {
-            return div().absolute().size_0().into_any_element();
-        }
-        let p = sample.progress;
-        let h = (26.0 * p).max(2.0);
-        // Inner height of the 1px-bordered row is `ROW_H - 2.0`.
-        let inner_h = ROW_H - 2.0;
-        div()
-            .absolute()
-            .left(px(1.0))
-            .top(px((inner_h - h) * 0.5))
-            .w(px(3.0))
-            .h(px(h))
-            .rounded_full()
-            .bg(rgb(term_blue()))
-            .opacity(p)
-            .into_any_element()
-    }
-}
-
 fn format_ratio(used: u64, total: u64) -> String {
     let (u_val, u_unit) = human_bytes(used);
     let (t_val, t_unit) = human_bytes(total);
@@ -245,12 +211,9 @@ fn render_disk_row(
         .justify_center()
         .gap_1p5()
         .when(selectable, |el| el.cursor_pointer())
-        // Left accent pill: spring-animated from vertical center, matching
-        // sidebar's `ActiveNavPill` (absolute so zero horizontal shift).
-        .child(ActiveDiskPill {
-            id: pill_id,
-            active: is_active,
-        })
+        // Left accent pill: shared spring-animated `ActivePill` centered in
+        // the 1px-bordered row (`ROW_H - 2.0`).
+        .child(ActivePill::centered(pill_id, is_active, 26.0, ROW_H - 2.0))
         // Top line: mount point / name on left, ratio + % on right.
         .child(
             div()

@@ -1,50 +1,20 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_animation::presence::Presence;
 use rust_i18n::t;
 
 use crate::app::{CrabportApp, SidebarItem};
 use crate::app_state::AppState;
 use crate::color::*;
+use crate::components::active_pill::ActivePill;
 use crate::components::list_row::mono_font;
 use crate::motion::{
-    EASE_FLUID, RADIUS_MD, SPRING_SMOOTH, SPRING_TACTILE, content_follow, duration_drawer,
-    duration_moderate,
+    EASE_FLUID, RADIUS_MD, SPRING_SMOOTH, content_follow, duration_drawer, duration_moderate,
 };
 use crate::windows::AuxWindowKind;
 
 /// Resting width of the Home navigation sidebar in pixels.
 const SIDEBAR_WIDTH: f32 = 196.0;
-
-/// Animated active left accent pill for a primary sidebar navigation item.
-#[derive(IntoElement)]
-struct ActiveNavPill {
-    id: ElementId,
-    active: bool,
-}
-
-impl RenderOnce for ActiveNavPill {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let sample = Presence::new(self.id, self.active, duration_moderate(), SPRING_TACTILE)
-            .sample(window, cx);
-        if !sample.is_mounted() {
-            return div().absolute().size_0().into_any_element();
-        }
-        let p = sample.progress;
-        let h = (16.0 * p).max(2.0);
-        div()
-            .absolute()
-            .left(px(1.0))
-            .top(px((36.0 - h) * 0.5))
-            .w(px(3.0))
-            .h(px(h))
-            .rounded_full()
-            .bg(rgb(term_blue()))
-            .opacity(p)
-            .into_any_element()
-    }
-}
 
 fn section_label(label: impl Into<SharedString>) -> Div {
     div()
@@ -118,10 +88,7 @@ fn render_nav_item(
                 el.bg(rest_bg).text_color(rest_text)
             }
         })
-        .child(ActiveNavPill {
-            id: pill_id,
-            active: is_selected,
-        })
+        .child(ActivePill::centered(pill_id, is_selected, 16.0, 36.0))
         .child(
             div()
                 .flex()
