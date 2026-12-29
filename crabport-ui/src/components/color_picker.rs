@@ -7,10 +7,9 @@
 //!   (`42 × 24 px`) with inset frame and hover/active border feedback.
 //! - [`ColorPickerPopover`]: a floating, origin-anchored spring popover
 //!   (`gpui_animation::preset::pop`) with a 2D Saturation/Value pad, Hue
-//!   spectrum slider, Alpha (opacity) slider with checkerboard backing,
-//!   inline editable HEX / RGBA text input, `HEX` ↔ `RGBA` format switch,
-//!   quick opacity stops (`100% / 75% / 50% / 0%`), and curated preset
-//!   swatches.
+//!   spectrum slider, Alpha (opacity) slider with checkerboard backing, a
+//!   [`Tabs`] group switching between a single `HEX` input and three `R / G / B`
+//!   inputs for `RGBA`, and curated preset swatches.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -18,30 +17,28 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_animation::preset::pop::{PopConfig, PopTarget, PopTransitionExt, record_pop_origin};
+use gpui_animation::presence::Presence;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Sizable, Size as ComponentSize};
-use rust_i18n::t;
 
 use crate::color::*;
 use crate::components::list_row::mono_font;
+use crate::components::tabs::{TabPane, Tabs};
 use crate::motion::{
-    EASE_LINEAR, EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPRING_POPOVER, duration_base,
-    duration_fast, speed_multiplier,
+    EASE_LINEAR, EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, duration_base, duration_fast,
 };
 
 const POPOVER_ID: &str = "color-picker-popover";
+const FORMAT_TABS_ID: &str = "color-picker-format-tabs";
 const POPOVER_W: f32 = 264.0;
-const POPOVER_H: f32 = 336.0;
+const POPOVER_H: f32 = 318.0;
 const SV_HEIGHT: f32 = 132.0;
 const SLIDER_HEIGHT: f32 = 12.0;
-const DISMISS_MS: u64 = 240;
+const INPUT_PANE_H: f32 = 28.0;
 
 const PRESET_SWATCHES: &[&str] = &[
     "#111216", "#181a22", "#262936", "#6e7ae2", "#38bdf8", "#34d399", "#fbbf24", "#f87171",
 ];
-
-const QUICK_ALPHAS: &[(u8, &str)] = &[(255, "100%"), (191, "75%"), (128, "50%"), (0, "0%")];
 
 /// Output string format emitted by [`ColorPickerPopover`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,6 +54,22 @@ enum PickerDrag {
     Sv,
     Hue,
     Alpha,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PickerInputField {
+    Hex,
+    R,
+    G,
+    B,
+}
+
+#[derive(Clone)]
+struct PickerInputs {
+    hex: Entity<InputState>,
+    r: Entity<InputState>,
+    g: Entity<InputState>,
+    b: Entity<InputState>,
 }
 
 /// Paint a crisp alternating transparency checkerboard across `bounds`.
@@ -169,12 +182,10 @@ pub fn render_color_swatch_trigger(
         .into_any_element()
 }
 
-/// Floating interactive RGBA color picker popover backed by
-/// `gpui_animation::preset::pop` spring motion.
+/// Floating interactive RGBA color picker with plain opacity fade-in/out.
 pub struct ColorPickerPopover {
     open: bool,
     anchor: Option<Point<Pixels>>,
-    generation: u64,
     hue: f32,
     sat: f32,
     val: f32,
@@ -184,13 +195,14 @@ pub struct ColorPickerPopover {
     sv_bounds: Rc<Cell<Bounds<Pixels>>>,
     hue_bounds: Rc<Cell<Bounds<Pixels>>>,
     alpha_bounds: Rc<Cell<Bounds<Pixels>>>,
-    input: Option<Entity<InputState>>,
-    input_focused: bool,
-    input_invalid: bool,
-    /// Last value pushed programmatically into `input` via `set_value`.
-    /// Prevents the resulting `InputEvent::Change` from feeding back into
-    /// slider state or double-emitting `on_change`.
-    last_synced_text: Option<String>,
+    inputs: Option<PickerInputs>,
+    focused_input: Option<PickerInputField>,
+    hex_invalid: bool,
+    rgb_invalid: [bool; 3],
+    /// Last programmatic values written via `set_value`. Prevents resulting
+    /// `InputEvent::Change` callbacks from feeding back into slider state.
+    last_synced_hex: Option<String>,
+    last_synced_rgb: [Option<String>; 3],
     on_change: Option<Rc<dyn Fn(String, &mut App) + 'static>>,
 }
 
@@ -199,7 +211,6 @@ impl ColorPickerPopover {
         Self {
             open: false,
             anchor: None,
-            generation: 0,
             hue: 230.0,
             sat: 0.5,
             val: 0.9,
@@ -209,10 +220,12 @@ impl ColorPickerPopover {
             sv_bounds: Rc::new(Cell::new(Bounds::default())),
             hue_bounds: Rc::new(Cell::new(Bounds::default())),
             alpha_bounds: Rc::new(Cell::new(Bounds::default())),
-            input: None,
-            input_focused: false,
-            input_invalid: false,
-            last_synced_text: None,
+            inputs: None,
+            focused_input: None,
+            hex_invalid: false,
+            rgb_invalid: [false; 3],
+            last_synced_hex: None,
+            last_synced_rgb: [None, None, None],
             on_change: None,
         }
     }
@@ -226,25 +239,28 @@ impl ColorPickerPopover {
         self.anchor.is_some()
     }
 
-    fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
-        if let Some(ref input) = self.input {
-            return input.clone();
+    fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> PickerInputs {
+        if let Some(ref inputs) = self.inputs {
+            return inputs.clone();
         }
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t!("window.theme_editor.color_placeholder").to_string())
-        });
-        cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
+        let hex = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb"));
+        let r = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+        let g = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+        let b = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+
+        cx.subscribe(&hex, |this, input, event: &InputEvent, cx| match event {
             InputEvent::Focus => {
-                this.input_focused = true;
+                this.focused_input = Some(PickerInputField::Hex);
                 cx.notify();
             }
             InputEvent::Blur => {
-                this.input_focused = false;
+                if this.focused_input == Some(PickerInputField::Hex) {
+                    this.focused_input = None;
+                }
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                if !this.input_invalid {
+                if !this.hex_invalid {
                     this.close(cx);
                 }
             }
@@ -253,32 +269,102 @@ impl ColorPickerPopover {
                     return;
                 }
                 let raw = input.read(cx).value().to_string();
-                if this.last_synced_text.as_deref() == Some(raw.as_str()) {
+                if this.last_synced_hex.as_deref() == Some(raw.as_str()) {
                     return;
                 }
-                this.last_synced_text = None;
-                this.handle_text_edit(raw, cx);
+                this.last_synced_hex = None;
+                this.handle_hex_edit(raw, cx);
             }
         })
         .detach();
-        self.input = Some(input.clone());
-        input
-    }
 
-    fn sync_input_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(input) = self.input.clone() {
-            self.last_synced_text = Some(text.clone());
-            input.update(cx, |state, cx| {
-                state.set_value(text, window, cx);
-            });
-            self.input_invalid = false;
+        for (channel, field, entity) in [
+            (0usize, PickerInputField::R, &r),
+            (1usize, PickerInputField::G, &g),
+            (2usize, PickerInputField::B, &b),
+        ] {
+            cx.subscribe(
+                entity,
+                move |this, input, event: &InputEvent, cx| match event {
+                    InputEvent::Focus => {
+                        this.focused_input = Some(field);
+                        cx.notify();
+                    }
+                    InputEvent::Blur => {
+                        if this.focused_input == Some(field) {
+                            this.focused_input = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        if !this.rgb_invalid.iter().any(|&v| v) {
+                            this.close(cx);
+                        }
+                    }
+                    InputEvent::Change { .. } => {
+                        if !this.open {
+                            return;
+                        }
+                        let raw = input.read(cx).value().to_string();
+                        if this.last_synced_rgb[channel].as_deref() == Some(raw.as_str()) {
+                            return;
+                        }
+                        this.last_synced_rgb[channel] = None;
+                        this.handle_rgb_channel_edit(channel, raw, cx);
+                    }
+                },
+            )
+            .detach();
         }
+
+        let inputs = PickerInputs { hex, r, g, b };
+        self.inputs = Some(inputs.clone());
+        inputs
     }
 
-    fn handle_text_edit(&mut self, raw: String, cx: &mut Context<Self>) {
+    fn sync_all_inputs(
+        &mut self,
+        hex_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inputs) = self.inputs.clone() else {
+            return;
+        };
+        let (r, g, b, a) = self.current_rgba();
+        let hex_text = hex_override.unwrap_or_else(|| format_hex_rgba(r, g, b, a));
+        let r_text = r.to_string();
+        let g_text = g.to_string();
+        let b_text = b.to_string();
+
+        self.last_synced_hex = Some(hex_text.clone());
+        self.last_synced_rgb = [
+            Some(r_text.clone()),
+            Some(g_text.clone()),
+            Some(b_text.clone()),
+        ];
+
+        inputs
+            .hex
+            .update(cx, |state, cx| state.set_value(hex_text, window, cx));
+        inputs
+            .r
+            .update(cx, |state, cx| state.set_value(r_text, window, cx));
+        inputs
+            .g
+            .update(cx, |state, cx| state.set_value(g_text, window, cx));
+        inputs
+            .b
+            .update(cx, |state, cx| state.set_value(b_text, window, cx));
+
+        self.hex_invalid = false;
+        self.rgb_invalid = [false; 3];
+    }
+
+    fn handle_hex_edit(&mut self, raw: String, cx: &mut Context<Self>) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            self.input_invalid = false;
+            self.hex_invalid = false;
             if let Some(cb) = self.on_change.clone() {
                 cb(String::new(), cx);
             }
@@ -286,11 +372,6 @@ impl ColorPickerPopover {
             return;
         }
         if let Some((r, g, b, a)) = parse_color_parts(trimmed) {
-            self.format = if trimmed.to_ascii_lowercase().starts_with("rgb") {
-                ColorFormat::Rgba
-            } else {
-                ColorFormat::Hex
-            };
             let (h, s, v, af) = rgba_to_hsva(r, g, b, a);
             // Keep current hue when saturation is ~0 (achromatic grays/black/white)
             // so the hue slider doesn't jump to 0° while editing grayscale colors.
@@ -300,17 +381,46 @@ impl ColorPickerPopover {
             self.sat = s;
             self.val = v;
             self.alpha = af;
-            self.input_invalid = false;
+            self.hex_invalid = false;
             if let Some(cb) = self.on_change.clone() {
                 cb(trimmed.to_string(), cx);
             }
         } else {
-            self.input_invalid = true;
+            self.hex_invalid = true;
         }
         cx.notify();
     }
 
-    /// Open the picker emerging from `anchor`, seeded from `initial` color
+    fn handle_rgb_channel_edit(&mut self, channel: usize, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        match trimmed.parse::<u8>() {
+            Ok(val) => {
+                self.rgb_invalid[channel] = false;
+                let (mut r, mut g, mut b, _) = self.current_rgba();
+                match channel {
+                    0 => r = val,
+                    1 => g = val,
+                    _ => b = val,
+                }
+                let a = (self.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let (h, s, v, _) = rgba_to_hsva(r, g, b, a);
+                if s > 0.005 {
+                    self.hue = h;
+                }
+                self.sat = s;
+                self.val = v;
+                if let Some(cb) = self.on_change.clone() {
+                    cb(format_css_rgba(r, g, b, a), cx);
+                }
+            }
+            Err(_) => {
+                self.rgb_invalid[channel] = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open the picker anchored near `anchor`, seeded from `initial` color
     /// text (accepts `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`, or empty).
     pub fn open(
         &mut self,
@@ -320,7 +430,6 @@ impl ColorPickerPopover {
         on_change: impl Fn(String, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.generation = self.generation.wrapping_add(1);
         let trimmed = initial.trim();
         self.format = if trimmed.to_ascii_lowercase().starts_with("rgb") {
             ColorFormat::Rgba
@@ -338,41 +447,29 @@ impl ColorPickerPopover {
         self.on_change = Some(Rc::new(on_change));
         self.open = true;
 
-        let _ = self.ensure_input(window, cx);
-        let invalid = !trimmed.is_empty() && parse_color_parts(trimmed).is_none();
-        self.sync_input_text(trimmed.to_string(), window, cx);
-        self.input_invalid = invalid;
+        let _ = self.ensure_inputs(window, cx);
+        let hex_invalid = !trimmed.is_empty() && parse_color_parts(trimmed).is_none();
+        let hex_initial = if self.format == ColorFormat::Hex {
+            Some(trimmed.to_string())
+        } else {
+            None
+        };
+        self.sync_all_inputs(hex_initial, window, cx);
+        self.hex_invalid = hex_invalid;
 
-        record_pop_origin(POPOVER_ID, anchor);
+        Tabs::cleanup_animation(&ElementId::Name(FORMAT_TABS_ID.into()), 2);
         cx.notify();
     }
 
-    /// Begin the spring shrink-out dismiss animation.
+    /// Begin the fade-out dismiss animation.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if !self.open {
             return;
         }
-        self.generation = self.generation.wrapping_add(1);
-        let dismiss_gen = self.generation;
         self.open = false;
         self.drag = None;
-        self.input_focused = false;
+        self.focused_input = None;
         cx.notify();
-
-        let dismiss_ms = ((DISMISS_MS as f32) * speed_multiplier())
-            .round()
-            .max(40.0) as u64;
-        let entity = cx.entity().downgrade();
-        cx.spawn(async move |_this, cx| {
-            smol::Timer::after(std::time::Duration::from_millis(dismiss_ms)).await;
-            let _ = entity.update(cx, |this, cx| {
-                if this.generation == dismiss_gen {
-                    this.anchor = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     pub fn current_rgba(&self) -> (u8, u8, u8, u8) {
@@ -388,8 +485,8 @@ impl ColorPickerPopover {
     }
 
     fn emit_from_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_all_inputs(None, window, cx);
         let formatted = self.formatted_value();
-        self.sync_input_text(formatted.clone(), window, cx);
         if let Some(cb) = self.on_change.clone() {
             cb(formatted, cx);
         }
@@ -463,21 +560,86 @@ impl Default for ColorPickerPopover {
     }
 }
 
+/// Compact monospace input shell used inside the HEX and RGBA tab panes.
+fn render_picker_input_shell(
+    id: &'static str,
+    state: &Entity<InputState>,
+    focused: bool,
+    invalid: bool,
+    prefix: impl IntoElement,
+) -> impl IntoElement {
+    let shell_id = ElementId::Name(id.into());
+    let bg_col = if focused {
+        input_bg_focused()
+    } else {
+        input_bg()
+    };
+    let border_col = if invalid {
+        input_border_error()
+    } else if focused {
+        input_border_focused()
+    } else {
+        input_border()
+    };
+
+    div()
+        .id(shell_id.clone())
+        .flex_1()
+        .min_w_0()
+        .h(px(INPUT_PANE_H))
+        .flex()
+        .flex_row()
+        .items_center()
+        .rounded(RADIUS_MD)
+        .bg(rgb(bg_col))
+        .border_1()
+        .border_color(rgb(border_col))
+        .overflow_hidden()
+        .with_transition(shell_id)
+        .transition_on_hover(duration_fast(), EASE_LINEAR, move |hovered, el| {
+            if invalid || focused {
+                el
+            } else if *hovered {
+                el.border_color(rgb(input_border_hover()))
+            } else {
+                el.border_color(rgb(input_border()))
+            }
+        })
+        .child(prefix)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .font_family(mono_font())
+                .child(
+                    Input::new(state)
+                        .appearance(false)
+                        .bordered(false)
+                        .with_size(ComponentSize::XSmall),
+                ),
+        )
+}
+
 impl Render for ColorPickerPopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let presence =
+            Presence::new(POPOVER_ID, self.open, duration_base(), EASE_STANDARD).sample(window, cx);
+        if !presence.is_mounted() {
+            if self.anchor.take().is_some() {
+                Tabs::cleanup_animation(&ElementId::Name(FORMAT_TABS_ID.into()), 2);
+            }
+            return div().absolute().size_0().into_any_element();
+        }
         let Some(anchor) = self.anchor else {
             return div().absolute().size_0().into_any_element();
         };
 
         let open = self.open;
-        let input_state = self.ensure_input(window, cx);
+        let inputs = self.ensure_inputs(window, cx);
         let pos = Self::compute_position(anchor, window.viewport_size());
-
-        let pop_config = PopConfig::new(size(px(POPOVER_W), px(POPOVER_H)))
-            .target(PopTarget::Point(pos))
-            .viewport_margin(px(12.0))
-            .initial_scale_xy(0.42, 0.32)
-            .spring(SPRING_POPOVER);
 
         let (r, g, b, a) = self.current_rgba();
         let current_col = parts_to_rgba(r, g, b, a);
@@ -485,10 +647,11 @@ impl Render for ColorPickerPopover {
         let (hr, hg, hb, _) = hsva_to_rgba(self.hue, 1.0, 1.0, 1.0);
         let pure_hue = parts_to_rgba(hr, hg, hb, 255);
         let alpha_pct = ((a as f32 / 255.0) * 100.0).round() as u32;
-        let formatted = self.formatted_value();
-        let format = self.format;
-        let input_focused = self.input_focused;
-        let input_invalid = self.input_invalid;
+        let hex_preview = format_hex_rgba(r, g, b, a);
+        let active_tab = match self.format {
+            ColorFormat::Hex => 0,
+            ColorFormat::Rgba => 1,
+        };
 
         let sv_bounds_cell = self.sv_bounds.clone();
         let hue_bounds_cell = self.hue_bounds.clone();
@@ -499,8 +662,7 @@ impl Render for ColorPickerPopover {
         let entity_for_sv = entity.clone();
         let entity_for_hue = entity.clone();
         let entity_for_alpha = entity.clone();
-        let entity_for_fmt_hex = entity.clone();
-        let entity_for_fmt_rgba = entity.clone();
+        let entity_for_tabs = entity.clone();
 
         // Hue rainbow segments (6 equal stops across 0..360°).
         let hue_stops: &[(u32, u32)] = &[
@@ -522,23 +684,98 @@ impl Render for ColorPickerPopover {
 
         let overlay_id = ElementId::Name("color-picker-overlay".into());
         let panel_id = ElementId::Name(POPOVER_ID.into());
-        let input_shell_id = ElementId::Name("color-picker-input-shell".into());
 
-        let input_bg_col = if input_focused {
-            input_bg_focused()
-        } else {
-            input_bg()
+        // HEX pane: single full-width hex input with live swatch preview prefix.
+        let hex_pane = div().w_full().flex().flex_row().child(
+            render_picker_input_shell(
+                "color-picker-hex-shell",
+                &inputs.hex,
+                self.focused_input == Some(PickerInputField::Hex),
+                self.hex_invalid,
+                div()
+                    .flex()
+                    .items_center()
+                    .pl(px(6.0))
+                    .pr(px(4.0))
+                    .flex_shrink_0()
+                    .child(render_color_swatch(&hex_preview, 16.0)),
+            ),
+        );
+
+        // RGBA pane: three compact R / G / B inputs (0..255); alpha is driven by
+        // the dedicated opacity slider directly above.
+        let rgb_label = |ch: &'static str| {
+            div()
+                .pl(px(6.0))
+                .pr(px(1.0))
+                .flex_shrink_0()
+                .font_family(mono_font())
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(text_muted()))
+                .child(ch)
         };
-        let input_border_col = if input_invalid {
-            input_border_error()
-        } else if input_focused {
-            input_border_focused()
-        } else {
-            input_border()
-        };
+        let rgba_pane = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(render_picker_input_shell(
+                "color-picker-r-shell",
+                &inputs.r,
+                self.focused_input == Some(PickerInputField::R),
+                self.rgb_invalid[0],
+                rgb_label("R"),
+            ))
+            .child(render_picker_input_shell(
+                "color-picker-g-shell",
+                &inputs.g,
+                self.focused_input == Some(PickerInputField::G),
+                self.rgb_invalid[1],
+                rgb_label("G"),
+            ))
+            .child(render_picker_input_shell(
+                "color-picker-b-shell",
+                &inputs.b,
+                self.focused_input == Some(PickerInputField::B),
+                self.rgb_invalid[2],
+                rgb_label("B"),
+            ));
+
+        let format_tabs = Tabs::new(FORMAT_TABS_ID)
+            .active(active_tab)
+            .on_change(move |idx, window, cx| {
+                entity_for_tabs.update(cx, |this, cx| {
+                    let next = if idx == 0 {
+                        ColorFormat::Hex
+                    } else {
+                        ColorFormat::Rgba
+                    };
+                    if this.format != next {
+                        this.format = next;
+                        this.emit_from_controls(window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .pane(
+                TabPane::new(
+                    div().font_family(mono_font()).text_xs().child("HEX"),
+                    hex_pane,
+                )
+                .height(px(INPUT_PANE_H)),
+            )
+            .pane(
+                TabPane::new(
+                    div().font_family(mono_font()).text_xs().child("RGBA"),
+                    rgba_pane,
+                )
+                .height(px(INPUT_PANE_H)),
+            );
 
         div()
-            .id(overlay_id.clone())
+            .id(overlay_id)
             .absolute()
             .top_0()
             .left_0()
@@ -549,14 +786,6 @@ impl Render for ColorPickerPopover {
                         entity_for_close.update(cx, |this, cx| this.close(cx));
                     })
             })
-            .with_transition(overlay_id)
-            .transition_when_else(
-                open,
-                duration_base(),
-                EASE_STANDARD,
-                |el| el.bg(rgba(0x00000000)),
-                |el| el.bg(rgba(0x00000000)),
-            )
             // Window-level drag listener for smooth SV / Hue / Alpha scrubbing.
             .child(
                 canvas(
@@ -589,10 +818,14 @@ impl Render for ColorPickerPopover {
                 .absolute()
                 .size_0(),
             )
-            // Origin-anchored spring popover card
+            // Floating color picker card (plain opacity fade)
             .child(
                 div()
-                    .id(panel_id.clone())
+                    .id(panel_id)
+                    .absolute()
+                    .left(pos.x)
+                    .top(pos.y)
+                    .w(px(POPOVER_W))
                     .h(px(POPOVER_H))
                     .p_3()
                     .rounded(RADIUS_LG)
@@ -600,6 +833,7 @@ impl Render for ColorPickerPopover {
                     .border_1()
                     .border_color(command_border_rgba())
                     .shadow_lg()
+                    .opacity(presence.progress)
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -609,7 +843,6 @@ impl Render for ColorPickerPopover {
                             cx.stop_propagation();
                         })
                     })
-                    .with_pop_origin(panel_id, open, window, pop_config)
                     // ---- 1. 2D Saturation / Value gradient pad ----
                     .child(
                         div()
@@ -811,170 +1044,9 @@ impl Render for ColorPickerPopover {
                                     .child(format!("{alpha_pct}%")),
                             ),
                     )
-                    // ---- 4. Live editable HEX / RGBA text input with preview swatch ----
-                    .child(
-                        div()
-                            .id(input_shell_id.clone())
-                            .w_full()
-                            .h(px(28.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .rounded(RADIUS_MD)
-                            .bg(rgb(input_bg_col))
-                            .border_1()
-                            .border_color(rgb(input_border_col))
-                            .overflow_hidden()
-                            .with_transition(input_shell_id)
-                            .transition_on_hover(duration_fast(), EASE_LINEAR, move |hovered, el| {
-                                if input_invalid || input_focused {
-                                    el
-                                } else if *hovered {
-                                    el.border_color(rgb(input_border_hover()))
-                                } else {
-                                    el.border_color(rgb(input_border()))
-                                }
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .pl(px(6.0))
-                                    .pr(px(4.0))
-                                    .flex_shrink_0()
-                                    .child(render_color_swatch(&formatted, 16.0)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .font_family(mono_font())
-                                    .child(
-                                        Input::new(&input_state)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .with_size(ComponentSize::XSmall),
-                                    ),
-                            ),
-                    )
-                    // ---- 5. RGB readout (or invalid hint) + HEX/RGBA format toggle ----
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .child(if input_invalid {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(input_border_error()))
-                                    .child(t!("window.theme_editor.invalid_color").to_string())
-                            } else {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono_font())
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(text_muted()))
-                                    .child(format!("R {r}  G {g}  B {b}"))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .p_0p5()
-                                    .rounded(RADIUS_SM)
-                                    .bg(rgb(bg_base()))
-                                    .border_1()
-                                    .border_color(rgb(border()))
-                                    .child(format_pill(
-                                        "cp-fmt-hex",
-                                        "HEX",
-                                        format == ColorFormat::Hex,
-                                        move |w, cx| {
-                                            entity_for_fmt_hex.update(cx, |this, cx| {
-                                                this.format = ColorFormat::Hex;
-                                                this.emit_from_controls(w, cx);
-                                                cx.notify();
-                                            });
-                                        },
-                                    ))
-                                    .child(format_pill(
-                                        "cp-fmt-rgba",
-                                        "RGBA",
-                                        format == ColorFormat::Rgba,
-                                        move |w, cx| {
-                                            entity_for_fmt_rgba.update(cx, |this, cx| {
-                                                this.format = ColorFormat::Rgba;
-                                                this.emit_from_controls(w, cx);
-                                                cx.notify();
-                                            });
-                                        },
-                                    )),
-                            ),
-                    )
-                    // ---- 6. Quick alpha stops ----
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .children(QUICK_ALPHAS.iter().map(|&(alpha_byte, label)| {
-                                let is_cur = (a as i16 - alpha_byte as i16).abs() <= 2;
-                                let ent = entity.clone();
-                                div()
-                                    .id(ElementId::Name(format!("cp-alpha-{alpha_byte}").into()))
-                                    .flex_1()
-                                    .h(px(20.0))
-                                    .rounded(RADIUS_SM)
-                                    .bg(rgb(if is_cur {
-                                        surface_active()
-                                    } else {
-                                        bg_base()
-                                    }))
-                                    .border_1()
-                                    .border_color(rgb(if is_cur {
-                                        input_border_focused()
-                                    } else {
-                                        border()
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .font_family(mono_font())
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(if is_cur {
-                                        text_primary()
-                                    } else {
-                                        text_muted()
-                                    }))
-                                    .on_mouse_down(MouseButton::Left, move |_e, w, cx| {
-                                        ent.update(cx, |this, cx| {
-                                            this.alpha = alpha_byte as f32 / 255.0;
-                                            this.emit_from_controls(w, cx);
-                                            cx.notify();
-                                        });
-                                        cx.stop_propagation();
-                                    })
-                                    .child(label)
-                            })),
-                    )
-                    // ---- 7. Curated preset swatches ----
+                    // ---- 4. HEX / RGBA segmented Tabs with live inputs ----
+                    .child(div().w_full().flex_shrink_0().child(format_tabs))
+                    // ---- 5. Curated preset swatches ----
                     .child(
                         div()
                             .flex()
@@ -1009,38 +1081,4 @@ impl Render for ColorPickerPopover {
             )
             .into_any_element()
     }
-}
-
-fn format_pill(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_1p5()
-        .h(px(18.0))
-        .rounded(px(3.0))
-        .bg(if active {
-            rgb(surface_active())
-        } else {
-            rgba(0x0000_0000)
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .font_family(mono_font())
-        .text_size(px(9.5))
-        .text_color(rgb(if active {
-            text_primary()
-        } else {
-            text_muted()
-        }))
-        .on_mouse_down(MouseButton::Left, move |_e, w, cx| {
-            on_click(w, cx);
-            cx.stop_propagation();
-        })
-        .child(label)
 }

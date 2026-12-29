@@ -13,7 +13,6 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::presence::Presence;
-use gpui_animation::preset::pop::{PopConfig, PopTarget, PopTransitionExt, record_pop_origin};
 use rust_i18n::t;
 
 use crabport_terminal::terminal::{DiskEntry, DiskStats};
@@ -24,8 +23,8 @@ use crate::components::list_row::mono_font;
 use crate::components::scroll::ScrollbarOverlay;
 use crate::layouts::toolbar::human_bytes;
 use crate::motion::{
-    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, SPRING_TACTILE,
-    duration_base, duration_moderate, speed_multiplier,
+    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_SM, SPRING_TACTILE, duration_base,
+    duration_moderate,
 };
 use crate::views::terminal::toolbar::disk_pressure_color;
 
@@ -35,7 +34,6 @@ const HEADER_H: f32 = 34.0;
 const ROW_H: f32 = 50.0;
 const DIVIDER_H: f32 = 9.0;
 const LIST_PAD_Y: f32 = 8.0;
-const DISMISS_MS: u64 = 240;
 
 const POPOVER_ID: &str = "toolbar-disk-popover";
 
@@ -47,7 +45,6 @@ pub struct DiskPopover {
     app: WeakEntity<CrabportApp>,
     anchor: Option<Point<Pixels>>,
     open: bool,
-    generation: u64,
     tab_id: u64,
     disk: Option<DiskStats>,
     /// Per-tab pinned mount point. `None` (absent or `Some(None)`) means the
@@ -62,7 +59,6 @@ impl DiskPopover {
             app,
             anchor: None,
             open: false,
-            generation: 0,
             tab_id: 0,
             disk: None,
             selected_mounts: HashMap::new(),
@@ -111,37 +107,20 @@ impl DiskPopover {
         if disk.is_none() {
             return;
         }
-        self.generation = self.generation.wrapping_add(1);
         self.anchor = Some(anchor);
         self.tab_id = tab_id;
         self.disk = disk;
         self.open = true;
-        record_pop_origin(POPOVER_ID, anchor);
         cx.notify();
     }
 
-    /// Begin the spring shrink-out dismiss animation.
+    /// Begin the fade-out dismiss animation.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         if !self.open {
             return;
         }
-        self.generation = self.generation.wrapping_add(1);
-        let dismiss_gen = self.generation;
         self.open = false;
         cx.notify();
-
-        let dismiss_ms = ((DISMISS_MS as f32) * speed_multiplier()).round().max(40.0) as u64;
-        let entity = cx.entity().downgrade();
-        cx.spawn(async move |_this, cx| {
-            smol::Timer::after(std::time::Duration::from_millis(dismiss_ms)).await;
-            let _ = entity.update(cx, |this, cx| {
-                if this.generation == dismiss_gen {
-                    this.anchor = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     /// Keep the open popover's live metrics in sync with the active tab.
@@ -401,6 +380,12 @@ fn secondary_for_disk(entry: &DiskEntry) -> Option<String> {
 
 impl Render for DiskPopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let presence =
+            Presence::new(POPOVER_ID, self.open, duration_base(), EASE_STANDARD).sample(window, cx);
+        if !presence.is_mounted() {
+            self.anchor = None;
+            return div().into_any_element();
+        }
         let Some(anchor) = self.anchor else {
             return div().into_any_element();
         };
@@ -441,12 +426,6 @@ impl Render for DiskPopover {
         if y < margin {
             y = (f32::from(anchor.y) + 18.0).clamp(margin, (win_h - panel_h - margin).max(margin));
         }
-
-        let pop_config = PopConfig::new(size(px(PANEL_W), px(panel_h)))
-            .target(PopTarget::Point(point(px(x), px(y))))
-            .viewport_margin(px(margin))
-            .initial_scale_xy(0.42, 0.32)
-            .spring(SPRING_POPOVER);
 
         let overlay_id = ElementId::Name("toolbar-disk-popover-overlay".into());
         let panel_id = ElementId::Name(POPOVER_ID.into());
@@ -514,7 +493,7 @@ impl Render for DiskPopover {
         }
 
         div()
-            .id(overlay_id.clone())
+            .id(overlay_id)
             .absolute()
             .top_0()
             .left_0()
@@ -527,17 +506,13 @@ impl Render for DiskPopover {
                     })
                 }
             })
-            .with_transition(overlay_id)
-            .transition_when_else(
-                open,
-                duration_base(),
-                EASE_STANDARD,
-                |el| el.bg(rgba(0x00000000)),
-                |el| el.bg(rgba(0x00000000)),
-            )
             .child(
                 div()
-                    .id(panel_id.clone())
+                    .id(panel_id)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(PANEL_W))
                     .h(px(panel_h))
                     .flex()
                     .flex_col()
@@ -546,8 +521,8 @@ impl Render for DiskPopover {
                     .border_color(rgb(command_border()))
                     .rounded(RADIUS_LG)
                     .shadow_lg()
+                    .opacity(presence.progress)
                     .overflow_hidden()
-                    .with_pop_origin(panel_id, open, window, pop_config)
                     .when(open, |el| {
                         el.on_click(|_e, _w, cx| {
                             cx.stop_propagation();

@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -5,24 +6,23 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_animation::transition::Transition;
 use rust_i18n::t;
 
 use crate::app::AppCtx;
 use crate::app::{CrabportApp, SidebarItem, Tab, TabKind};
 use crate::color::*;
+use crate::components::button::Button;
 use crate::components::dialog::{AlertSeverity, AlertState};
 use crate::layouts::panel::{render_panel, render_panel_divider, render_panel_drag_canvas};
-use crate::motion::{
-    EASE_FLUID, EASE_STANDARD, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_fast,
-    duration_moderate, speed_multiplier,
-};
-use crate::components::button::Button;
 use crate::layouts::tabbar::TabDragValue;
 use crate::layouts::toolbar::ToolbarSlideItem;
-use crate::views::panel::{MountedPanel, PanelKind};
+use crate::motion::{
+    EASE_FLUID, EASE_STANDARD, RADIUS_MD, RADIUS_SM, duration_fast, duration_moderate,
+    speed_multiplier,
+};
 use crate::views::panel::ai::AiPanel;
 use crate::views::panel::sftp::SftpDragValue;
+use crate::views::panel::{MountedPanel, PanelKind};
 use crate::views::sessions::{ConnectionFormState, ConnectionHost};
 use crate::views::terminal::TerminalView;
 use crate::views::terminal::split::{SplitDir, SplitNode, SplitSide};
@@ -277,18 +277,16 @@ pub fn render_content(
                 // otherwise fall back to the single terminal view.
                 let inner: AnyElement = if let Some(tree) = split_trees.get(&tab_id) {
                     let multi_pane = tree.root.pane_ids().len() > 1;
-                    render_split_node(
-                        &tree.root,
-                        tree.active_pane,
-                        multi_pane,
-                        multi_pane && tree.sync_input,
-                        search_visible,
-                        &tree.enter_dirs,
+                    SplitContainer {
                         tab_id,
-                        pane_views,
-                        &ctx.tooltip,
-                        handle,
-                    )
+                        tree: tree.clone(),
+                        multi_pane,
+                        sync_input: multi_pane && tree.sync_input,
+                        search_visible,
+                        pane_views: pane_views.clone(),
+                        tooltip: ctx.tooltip.clone(),
+                        handle: handle.clone(),
+                    }
                     .into_any_element()
                 } else if let Some(terminal_entity) = terminal_views.get(&tab_id) {
                     div()
@@ -385,7 +383,8 @@ pub fn render_content(
                                         let handle = handle.clone();
                                         move |dir, _w, cx| {
                                             handle.update(cx, |app, cx| {
-                                                if let Some(view) = app.terminal_views.get(&tab_id) {
+                                                if let Some(view) = app.terminal_views.get(&tab_id)
+                                                {
                                                     view.update(cx, |v, cx| {
                                                         v.advance_match(*dir, cx);
                                                     });
@@ -397,7 +396,8 @@ pub fn render_content(
                                         let handle = handle.clone();
                                         move |_w, cx| {
                                             handle.update(cx, |app, cx| {
-                                                if let Some(view) = app.terminal_views.get(&tab_id) {
+                                                if let Some(view) = app.terminal_views.get(&tab_id)
+                                                {
                                                     view.update(cx, |v, cx| {
                                                         v.close_search(_w, cx);
                                                     });
@@ -625,8 +625,7 @@ pub fn render_content(
     // available on any terminal tab while AI is enabled in settings. A pane
     // must exist too: panels are per terminal session, so the Home page (and
     // any tab without a terminal) has none.
-    let cap_ai =
-        crabport_core::config::with(|cfg| cfg.ai.enabled) && ai_panel.is_some();
+    let cap_ai = crabport_core::config::with(|cfg| cfg.ai.enabled) && ai_panel.is_some();
     // Only push state into right-hand panel views whose capability is active
     // for the current tab; on Home / Sessions / Snippets / Tunnels / History
     // tabs all `cap_*` flags are false so zero hidden panel updates run.
@@ -733,9 +732,7 @@ pub fn render_content(
     }
 
     // ---- AI assistant panel ----
-    if cap_ai
-        && let Some(ai_panel) = &ai_panel
-    {
+    if cap_ai && let Some(ai_panel) = &ai_panel {
         ai_panel.update(cx, |panel, cx| {
             panel.set_state(window, cx);
         });
@@ -933,7 +930,13 @@ pub fn render_content(
                 {
                     let (multi_pane, sync_input, active_pane_id) = split_trees
                         .get(&active_tab_id)
-                        .map(|t| (t.root.pane_ids().len() > 1, t.sync_input, Some(t.active_pane)))
+                        .map(|t| {
+                            (
+                                t.root.pane_ids().len() > 1,
+                                t.sync_input,
+                                Some(t.active_pane),
+                            )
+                        })
                         .unwrap_or((false, false, None));
                     let handle_split_r = handle.clone();
                     let handle_split_d = handle.clone();
@@ -1019,13 +1022,7 @@ pub fn render_content(
                                     .into_any_element()
                                 }),
                             ))
-                            .child(
-                                div()
-                                    .w_px()
-                                    .h(px(14.0))
-                                    .mx_0p5()
-                                    .bg(rgb(border())),
-                            )
+                            .child(div().w_px().h(px(14.0)).mx_0p5().bg(rgb(border())))
                             .child(render_toolbar_action_button(
                                 "term-toggle-panel",
                                 "icons/panel-right.svg",
@@ -1092,17 +1089,368 @@ pub fn render_content(
 /// Recursively render a split node into a full-size element using
 /// gpui-component's `ResizablePanelGroup` for drag-to-resize dividers.
 #[allow(clippy::too_many_arguments)]
+/// Baseline duration (ms) for panes to smoothly glide and fill vacated space
+/// after a split rearrangement (drag-move, detach, or close).
+const SPLIT_LAYOUT_ANIM_MS: f32 = 240.0;
+
+type PaneBoundsMap = Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>;
+
+struct SplitMoveAnim {
+    /// Latched on the first VSync tick so a heavy drop frame never skips the
+    /// beginning of the glide.
+    started_at: Option<Instant>,
+    duration: Duration,
+    /// Root-relative starting rects for panes that existed before the move.
+    from_rects: HashMap<u64, Bounds<Pixels>>,
+    /// Pane being moved (painted on top of shifting siblings).
+    moved_pane: Option<u64>,
+}
+
+struct SplitLayoutAnimState {
+    last_gen: u64,
+    root_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pane_bounds: PaneBoundsMap,
+    anim: Option<SplitMoveAnim>,
+}
+
+impl SplitLayoutAnimState {
+    fn new(initial_gen: u64) -> Self {
+        Self {
+            last_gen: initial_gen,
+            root_bounds: Rc::new(Cell::new(Bounds::default())),
+            pane_bounds: Rc::new(RefCell::new(HashMap::new())),
+            anim: None,
+        }
+    }
+}
+
+/// Compute root-relative leaf pane rectangles for `node` inside `bounds`.
+fn compute_split_rects(
+    node: &SplitNode,
+    bounds: Bounds<Pixels>,
+    out: &mut HashMap<u64, Bounds<Pixels>>,
+) {
+    match node {
+        SplitNode::Pane(id) => {
+            out.insert(*id, bounds);
+        }
+        SplitNode::Split { dir, ratio, a, b } => {
+            let r = ratio.clamp(0.05, 0.95);
+            match dir {
+                SplitDir::Vertical => {
+                    let w_a = px(f32::from(bounds.size.width) * r);
+                    let w_b = bounds.size.width - w_a;
+                    compute_split_rects(
+                        a,
+                        Bounds::new(bounds.origin, size(w_a, bounds.size.height)),
+                        out,
+                    );
+                    compute_split_rects(
+                        b,
+                        Bounds::new(
+                            point(bounds.origin.x + w_a, bounds.origin.y),
+                            size(w_b, bounds.size.height),
+                        ),
+                        out,
+                    );
+                }
+                SplitDir::Horizontal => {
+                    let h_a = px(f32::from(bounds.size.height) * r);
+                    let h_b = bounds.size.height - h_a;
+                    compute_split_rects(
+                        a,
+                        Bounds::new(bounds.origin, size(bounds.size.width, h_a)),
+                        out,
+                    );
+                    compute_split_rects(
+                        b,
+                        Bounds::new(
+                            point(bounds.origin.x, bounds.origin.y + h_a),
+                            size(bounds.size.width, h_b),
+                        ),
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn lerp_bounds(a: Bounds<Pixels>, b: Bounds<Pixels>, t: f32) -> Bounds<Pixels> {
+    let x = f32::from(a.origin.x) + (f32::from(b.origin.x) - f32::from(a.origin.x)) * t;
+    let y = f32::from(a.origin.y) + (f32::from(b.origin.y) - f32::from(a.origin.y)) * t;
+    let w = (f32::from(a.size.width) + (f32::from(b.size.width) - f32::from(a.size.width)) * t)
+        .max(1.0);
+    let h = (f32::from(a.size.height) + (f32::from(b.size.height) - f32::from(a.size.height)) * t)
+        .max(1.0);
+    Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+}
+
+/// Top-level split-pane container for a terminal tab.
+///
+/// Tracks steady-state pane bounds and, whenever `tree.layout_gen` advances
+/// (pane drag-rearrange, split, detach, or close), smoothly interpolates
+/// existing panes from their previous rectangles into their new slots so the
+/// vacated sibling visibly expands/fills the space instead of snapping.
+#[derive(IntoElement)]
+struct SplitContainer {
+    tab_id: u64,
+    tree: crate::views::terminal::split::SplitTree,
+    multi_pane: bool,
+    sync_input: bool,
+    search_visible: bool,
+    pane_views: HashMap<u64, Entity<TerminalView>>,
+    tooltip: Entity<crate::components::tooltip::TooltipController>,
+    handle: Entity<CrabportApp>,
+}
+
+impl RenderOnce for SplitContainer {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state_id = ElementId::Name(format!("split-layout-anim-{}", self.tab_id).into());
+        let init_gen = self.tree.layout_gen;
+        let state =
+            window.use_keyed_state(state_id, cx, |_, _| SplitLayoutAnimState::new(init_gen));
+
+        let root_bounds_cell = state.read(cx).root_bounds.clone();
+        let pane_bounds_map = state.read(cx).pane_bounds.clone();
+        let root_bounds = root_bounds_cell.get();
+        let root_valid =
+            f32::from(root_bounds.size.width) > 1.0 && f32::from(root_bounds.size.height) > 1.0;
+
+        let mut target_rects: HashMap<u64, Bounds<Pixels>> = HashMap::new();
+        if root_valid {
+            compute_split_rects(
+                &self.tree.root,
+                Bounds::new(Point::default(), root_bounds.size),
+                &mut target_rects,
+            );
+        }
+
+        // Advance or trigger the FLIP layout transition when `layout_gen` changes.
+        let active_frame: Option<(f32, HashMap<u64, Bounds<Pixels>>, Option<u64>)> = {
+            let idle = {
+                let r = state.read(cx);
+                r.anim.is_none() && r.last_gen == self.tree.layout_gen
+            };
+            if idle {
+                None
+            } else {
+                state.update(cx, |s, _| {
+                    let now = Instant::now();
+                    if s.last_gen != self.tree.layout_gen {
+                        s.last_gen = self.tree.layout_gen;
+                        if root_valid {
+                            let from_rects = if let Some(prev) = s.anim.take() {
+                                // Mid-flight rearrangement: sample current interpolated rects.
+                                let t = prev
+                                    .started_at
+                                    .map(|st| {
+                                        if prev.duration.is_zero() {
+                                            1.0
+                                        } else {
+                                            (now.saturating_duration_since(st).as_secs_f32()
+                                                / prev.duration.as_secs_f32())
+                                            .clamp(0.0, 1.0)
+                                        }
+                                    })
+                                    .unwrap_or(0.0);
+                                let eased = 1.0 - (1.0 - t).powi(3);
+                                prev.from_rects
+                                    .into_iter()
+                                    .map(|(pid, fr)| {
+                                        let cur = target_rects
+                                            .get(&pid)
+                                            .copied()
+                                            .map(|tr| lerp_bounds(fr, tr, eased))
+                                            .unwrap_or(fr);
+                                        (pid, cur)
+                                    })
+                                    .collect()
+                            } else {
+                                // Steady-state -> moving: convert recorded window-space bounds
+                                // into root-relative coordinates.
+                                s.pane_bounds
+                                    .borrow()
+                                    .iter()
+                                    .map(|(&pid, b)| {
+                                        let rel = Bounds::new(
+                                            point(
+                                                b.origin.x - root_bounds.origin.x,
+                                                b.origin.y - root_bounds.origin.y,
+                                            ),
+                                            b.size,
+                                        );
+                                        (pid, rel)
+                                    })
+                                    .collect::<HashMap<_, _>>()
+                            };
+                            let dur = Duration::from_secs_f32(
+                                (SPLIT_LAYOUT_ANIM_MS * speed_multiplier() / 1000.0).max(0.0),
+                            );
+                            let any_delta = target_rects.iter().any(|(pid, to)| {
+                                from_rects.get(pid).is_some_and(|from| {
+                                    (f32::from(from.origin.x) - f32::from(to.origin.x)).abs() > 1.5
+                                        || (f32::from(from.origin.y) - f32::from(to.origin.y)).abs()
+                                            > 1.5
+                                        || (f32::from(from.size.width) - f32::from(to.size.width))
+                                            .abs()
+                                            > 1.5
+                                        || (f32::from(from.size.height) - f32::from(to.size.height))
+                                            .abs()
+                                            > 1.5
+                                })
+                            });
+                            if any_delta && !dur.is_zero() {
+                                s.anim = Some(SplitMoveAnim {
+                                    started_at: None,
+                                    duration: dur,
+                                    from_rects,
+                                    moved_pane: self.tree.last_moved_pane,
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(anim) = s.anim.as_mut() {
+                        let t = match anim.started_at {
+                            None => {
+                                anim.started_at = Some(now);
+                                0.0
+                            }
+                            Some(started) => {
+                                let elapsed = now.saturating_duration_since(started);
+                                if anim.duration.is_zero() || elapsed >= anim.duration {
+                                    1.0
+                                } else {
+                                    (elapsed.as_secs_f32() / anim.duration.as_secs_f32())
+                                        .clamp(0.0, 1.0)
+                                }
+                            }
+                        };
+                        if t >= 1.0 {
+                            s.anim = None;
+                            None
+                        } else {
+                            let eased = 1.0 - (1.0 - t).powi(3);
+                            Some((eased, anim.from_rects.clone(), anim.moved_pane))
+                        }
+                    } else {
+                        None
+                    }
+                })
+            }
+        };
+
+        let root_recorder = canvas(
+            move |bounds, _window, _cx| {
+                root_bounds_cell.set(bounds);
+            },
+            |_bounds, _state, _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+
+        if let Some((eased, from_rects, moved_pane)) = active_frame {
+            window.request_animation_frame();
+            // Paint siblings first (expanding smoothly into vacated space) and
+            // the moved pane last so it glides cleanly above them.
+            let mut ordered_ids = self.tree.root.pane_ids();
+            if let Some(mp) = moved_pane
+                && let Some(pos) = ordered_ids.iter().position(|&id| id == mp)
+            {
+                let id = ordered_ids.remove(pos);
+                ordered_ids.push(id);
+            }
+
+            let mut container = div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .bg(rgb(term_bg()))
+                .child(root_recorder);
+
+            for pid in ordered_ids {
+                let Some(&to_rect) = target_rects.get(&pid) else {
+                    continue;
+                };
+                let from_rect = from_rects.get(&pid).copied().unwrap_or(to_rect);
+                let cur = lerp_bounds(from_rect, to_rect, eased);
+                let pane_el = render_pane(
+                    pid,
+                    self.tree.active_pane,
+                    self.multi_pane,
+                    self.sync_input,
+                    self.search_visible,
+                    self.tab_id,
+                    &self.pane_views,
+                    &self.tooltip,
+                    &self.handle,
+                    None,
+                );
+                container = container.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!("split-anim-pane-{}-{}", self.tab_id, pid).into(),
+                        ))
+                        .absolute()
+                        .left(cur.origin.x)
+                        .top(cur.origin.y)
+                        .w(cur.size.width)
+                        .h(cur.size.height)
+                        .overflow_hidden()
+                        .child(pane_el),
+                );
+            }
+            return container.into_any_element();
+        }
+
+        // Steady-state: prune stale pane IDs from the recorded bounds cache
+        // and render the interactive resizable split tree.
+        {
+            let live_ids = self.tree.root.pane_ids();
+            pane_bounds_map
+                .borrow_mut()
+                .retain(|id, _| live_ids.contains(id));
+        }
+
+        let tree_el = render_split_node(
+            &self.tree.root,
+            self.tree.active_pane,
+            self.multi_pane,
+            self.sync_input,
+            self.search_visible,
+            self.tab_id,
+            self.tree.layout_gen,
+            &self.pane_views,
+            &self.tooltip,
+            &self.handle,
+            Some(&pane_bounds_map),
+        );
+
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(root_recorder)
+            .child(tree_el)
+            .into_any_element()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_split_node(
     node: &SplitNode,
     active_pane: u64,
     multi_pane: bool,
     sync_input: bool,
     search_visible: bool,
-    enter_dirs: &HashMap<u64, SplitDir>,
     tab_id: u64,
+    layout_gen: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
     tooltip: &Entity<crate::components::tooltip::TooltipController>,
     handle: &Entity<CrabportApp>,
+    bounds_sink: Option<&PaneBoundsMap>,
 ) -> AnyElement {
     use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
     match node {
@@ -1112,17 +1460,24 @@ fn render_split_node(
             multi_pane,
             sync_input,
             search_visible,
-            enter_dirs.get(pane_id).copied(),
             tab_id,
             pane_views,
             tooltip,
             handle,
+            bounds_sink.cloned(),
         )
         .into_any_element(),
         SplitNode::Split { dir, a, b, .. } => {
             let dir = *dir;
-            let group_id =
-                ElementId::Name(format!("split-group-{}-{}", tab_id, leaf_pane_id(node)).into());
+            let group_id = ElementId::Name(
+                format!(
+                    "split-group-{}-{}-{}",
+                    tab_id,
+                    layout_gen,
+                    leaf_pane_id(node)
+                )
+                .into(),
+            );
             let axis = match dir {
                 SplitDir::Vertical => gpui::Axis::Horizontal,
                 SplitDir::Horizontal => gpui::Axis::Vertical,
@@ -1135,11 +1490,12 @@ fn render_split_node(
                 multi_pane,
                 sync_input,
                 search_visible,
-                enter_dirs,
                 tab_id,
+                layout_gen,
                 pane_views,
                 tooltip,
                 handle,
+                bounds_sink,
             );
             let child_b = render_split_child(
                 b,
@@ -1147,11 +1503,12 @@ fn render_split_node(
                 multi_pane,
                 sync_input,
                 search_visible,
-                enter_dirs,
                 tab_id,
+                layout_gen,
                 pane_views,
                 tooltip,
                 handle,
+                bounds_sink,
             );
 
             let group = if axis == gpui::Axis::Horizontal {
@@ -1176,11 +1533,12 @@ fn render_split_child(
     multi_pane: bool,
     sync_input: bool,
     search_visible: bool,
-    enter_dirs: &HashMap<u64, SplitDir>,
     tab_id: u64,
+    layout_gen: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
     tooltip: &Entity<crate::components::tooltip::TooltipController>,
     handle: &Entity<CrabportApp>,
+    bounds_sink: Option<&PaneBoundsMap>,
 ) -> AnyElement {
     match node {
         SplitNode::Pane(pane_id) => render_pane(
@@ -1189,11 +1547,11 @@ fn render_split_child(
             multi_pane,
             sync_input,
             search_visible,
-            enter_dirs.get(pane_id).copied(),
             tab_id,
             pane_views,
             tooltip,
             handle,
+            bounds_sink.cloned(),
         )
         .into_any_element(),
         SplitNode::Split { .. } => {
@@ -1204,69 +1562,14 @@ fn render_split_child(
                 multi_pane,
                 sync_input,
                 search_visible,
-                enter_dirs,
                 tab_id,
+                layout_gen,
                 pane_views,
                 tooltip,
                 handle,
+                bounds_sink,
             )
         }
-    }
-}
-
-struct PaneEnterState {
-    started_at: Instant,
-    finished: bool,
-}
-
-/// One-shot visual enter transition for newly created split panes: translates
-/// content by 16px along the split axis and fades opacity 0 → 1 without
-/// changing layout bounds (zero extra PTY `SIGWINCH` resizes).
-#[derive(IntoElement)]
-struct PaneEnterTransition {
-    id: ElementId,
-    enter_dir: Option<SplitDir>,
-    child: AnyElement,
-}
-
-impl RenderOnce for PaneEnterTransition {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Some(dir) = self.enter_dir else {
-            return self.child;
-        };
-        let state = window.use_keyed_state(self.id, cx, |_, _| PaneEnterState {
-            started_at: Instant::now(),
-            finished: false,
-        });
-        if state.read(cx).finished {
-            return self.child;
-        }
-        let (finished, started_at) = state.update(cx, |s, _| {
-            if SPRING_TACTILE.is_finished(s.started_at, Duration::ZERO) {
-                s.finished = true;
-            }
-            (s.finished, s.started_at)
-        });
-        if finished {
-            return self.child;
-        }
-
-        window.request_animation_frame();
-        let raw = SPRING_TACTILE.run(started_at, Duration::ZERO);
-        let opacity = raw.clamp(0.0, 1.0);
-        let offset = (1.0 - raw) * 16.0;
-
-        let mut inner = div().size_full().relative().opacity(opacity);
-        inner = match dir {
-            SplitDir::Vertical => inner.left(px(offset)),
-            SplitDir::Horizontal => inner.top(px(offset)),
-        };
-
-        div()
-            .size_full()
-            .overflow_hidden()
-            .child(inner.child(self.child))
-            .into_any_element()
     }
 }
 
@@ -1653,7 +1956,8 @@ impl RenderOnce for PaneFloatingPill {
         let anim_id =
             ElementId::Name(format!("pane-pill-anim-{}-{}", self.tab_id, self.pane_id).into());
         let init_visible = self.visible;
-        let state = window.use_keyed_state(anim_id, cx, |_, _| PanePillAnimState::new(init_visible));
+        let state =
+            window.use_keyed_state(anim_id, cx, |_, _| PanePillAnimState::new(init_visible));
 
         let (p, running) = {
             let idle = {
@@ -1704,9 +2008,9 @@ impl RenderOnce for PaneFloatingPill {
         if !self.visible && p <= 0.001 && !running {
             return div().absolute().size_0().into_any_element();
         }
-        // 12px vertical drop-in + 4px horizontal settle from top-right.
+        // Pure Y-axis drop-in from top edge (`-4px → 8px`, fixed `right: 8px`).
         let top_px = 8.0 - (1.0 - p) * 12.0;
-        let right_px = 8.0 - (1.0 - p) * 4.0;
+        let right_px = 8.0;
         let tab_id = self.tab_id;
         let pane_id = self.pane_id;
         let h_split_r = self.handle.clone();
@@ -1835,13 +2139,7 @@ impl RenderOnce for PaneFloatingPill {
                     });
                 },
             ))
-            .child(
-                div()
-                    .w_px()
-                    .h(px(12.0))
-                    .mx_0p5()
-                    .bg(rgb(border())),
-            )
+            .child(div().w_px().h(px(12.0)).mx_0p5().bg(rgb(border())))
             .child(render_pane_pill_button(
                 ElementId::Name(format!("pane-detach-{}-{}", tab_id, pane_id).into()),
                 "icons/arrow-up-right.svg",
@@ -1871,8 +2169,9 @@ impl RenderOnce for PaneFloatingPill {
 }
 
 /// Interactive wrapper for a single terminal pane: tracks pane hover (for the
-/// multi-pane floating pill), runs the lightweight directional enter slide,
-/// draws the smooth active-pane focus glow, and handles click-to-focus.
+/// multi-pane floating pill), records steady-state bounds for rearrangement
+/// transitions, draws the smooth active-pane focus glow, and handles
+/// click-to-focus.
 #[derive(IntoElement)]
 struct SplitPaneFrame {
     tab_id: u64,
@@ -1881,10 +2180,10 @@ struct SplitPaneFrame {
     multi_pane: bool,
     sync_input: bool,
     search_visible: bool,
-    enter_dir: Option<SplitDir>,
     view: Option<Entity<TerminalView>>,
     tooltip: Entity<crate::components::tooltip::TooltipController>,
     handle: Entity<CrabportApp>,
+    bounds_sink: Option<PaneBoundsMap>,
 }
 
 /// Partition a pane's bounds along its two diagonals into 4 directional drop
@@ -2013,76 +2312,79 @@ struct PaneDropPreview {
 impl RenderOnce for PaneDropPreview {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let init_side = self.side;
-        let state = window.use_keyed_state(self.id, cx, |_, _| PaneDropPreviewState::new(init_side));
+        let state =
+            window.use_keyed_state(self.id, cx, |_, _| PaneDropPreviewState::new(init_side));
 
-        let (op, rect, display_side, running) = {
-            let idle = {
-                let r = state.read(cx);
-                (!r.op_running && !r.rect_running && r.target_side == self.side)
-                    .then_some((r.op_cur, r.rect_cur, r.last_side))
-            };
-            if let Some((op, rect, side)) = idle {
-                (op, rect, side, false)
-            } else {
-                state.update(cx, |s, _| {
-                    let now = Instant::now();
-                    s.advance(now);
-                    if s.target_side != self.side {
-                        let was_hidden = s.op_cur <= 0.01;
-                        s.target_side = self.side;
-                        let mult = speed_multiplier();
-                        // Opacity target
-                        let new_op = if self.side.is_some() { 1.0 } else { 0.0 };
-                        if (s.op_to - new_op).abs() > f32::EPSILON {
-                            s.op_from = s.op_cur;
-                            s.op_to = new_op;
-                            s.op_start = now;
-                            let frac = (s.op_to - s.op_from).abs().clamp(0.0, 1.0);
-                            let base_ms = if self.side.is_some() {
-                                DROP_PREVIEW_ENTER_MS
-                            } else {
-                                DROP_PREVIEW_EXIT_MS
-                            };
-                            s.op_dur = Duration::from_secs_f32(
-                                (base_ms * mult * frac.max(0.1) / 1000.0).max(0.0),
-                            );
-                            s.op_running = frac > f32::EPSILON && !s.op_dur.is_zero();
-                            if !s.op_running {
-                                s.op_cur = s.op_to;
-                            }
-                        }
-                        // Morphing half-rect target
-                        if let Some(side) = self.side {
-                            let next_rect = side_rect_frac(side);
-                            s.last_side = side;
-                            if was_hidden {
-                                s.rect_from = next_rect;
-                                s.rect_to = next_rect;
-                                s.rect_cur = next_rect;
-                                s.rect_running = false;
-                            } else {
-                                s.rect_from = s.rect_cur;
-                                s.rect_to = next_rect;
-                                s.rect_start = now;
-                                s.rect_dur = Duration::from_secs_f32(
-                                    (DROP_PREVIEW_MORPH_MS * mult / 1000.0).max(0.0),
+        let (op, rect, display_side, running) =
+            {
+                let idle =
+                    {
+                        let r = state.read(cx);
+                        (!r.op_running && !r.rect_running && r.target_side == self.side)
+                            .then_some((r.op_cur, r.rect_cur, r.last_side))
+                    };
+                if let Some((op, rect, side)) = idle {
+                    (op, rect, side, false)
+                } else {
+                    state.update(cx, |s, _| {
+                        let now = Instant::now();
+                        s.advance(now);
+                        if s.target_side != self.side {
+                            let was_hidden = s.op_cur <= 0.01;
+                            s.target_side = self.side;
+                            let mult = speed_multiplier();
+                            // Opacity target
+                            let new_op = if self.side.is_some() { 1.0 } else { 0.0 };
+                            if (s.op_to - new_op).abs() > f32::EPSILON {
+                                s.op_from = s.op_cur;
+                                s.op_to = new_op;
+                                s.op_start = now;
+                                let frac = (s.op_to - s.op_from).abs().clamp(0.0, 1.0);
+                                let base_ms = if self.side.is_some() {
+                                    DROP_PREVIEW_ENTER_MS
+                                } else {
+                                    DROP_PREVIEW_EXIT_MS
+                                };
+                                s.op_dur = Duration::from_secs_f32(
+                                    (base_ms * mult * frac.max(0.1) / 1000.0).max(0.0),
                                 );
-                                s.rect_running = !s.rect_dur.is_zero();
-                                if !s.rect_running {
-                                    s.rect_cur = s.rect_to;
+                                s.op_running = frac > f32::EPSILON && !s.op_dur.is_zero();
+                                if !s.op_running {
+                                    s.op_cur = s.op_to;
+                                }
+                            }
+                            // Morphing half-rect target
+                            if let Some(side) = self.side {
+                                let next_rect = side_rect_frac(side);
+                                s.last_side = side;
+                                if was_hidden {
+                                    s.rect_from = next_rect;
+                                    s.rect_to = next_rect;
+                                    s.rect_cur = next_rect;
+                                    s.rect_running = false;
+                                } else {
+                                    s.rect_from = s.rect_cur;
+                                    s.rect_to = next_rect;
+                                    s.rect_start = now;
+                                    s.rect_dur = Duration::from_secs_f32(
+                                        (DROP_PREVIEW_MORPH_MS * mult / 1000.0).max(0.0),
+                                    );
+                                    s.rect_running = !s.rect_dur.is_zero();
+                                    if !s.rect_running {
+                                        s.rect_cur = s.rect_to;
+                                    }
                                 }
                             }
                         }
-                    }
-                    (
-                        s.op_cur.clamp(0.0, 1.0),
-                        s.rect_cur,
-                        s.last_side,
-                        s.op_running || s.rect_running,
-                    )
-                })
-            }
-        };
+                        (
+                            s.op_cur.clamp(0.0, 1.0),
+                            s.rect_cur,
+                            s.last_side,
+                            s.op_running || s.rect_running,
+                        )
+                    })
+                }
+            };
 
         if running {
             window.request_animation_frame();
@@ -2161,7 +2463,6 @@ impl RenderOnce for SplitPaneFrame {
         let glow_id = ElementId::Name(format!("pane-glow-{}-{}", tab_id, pane_id).into());
         let drop_preview_id =
             ElementId::Name(format!("pane-drop-preview-{}-{}", tab_id, pane_id).into());
-        let enter_id = ElementId::Name(format!("pane-enter-{}-{}", tab_id, pane_id).into());
 
         let mut content = div()
             .id(ElementId::Name(
@@ -2242,14 +2543,7 @@ impl RenderOnce for SplitPaneFrame {
                         .unwrap_or(SplitSide::Right);
                     if !(drag.tab_id == tab_id && drag.pane_id == pane_id) {
                         handle.update(cx, |app, cx| {
-                            app.move_pane_to(
-                                drag.tab_id,
-                                drag.pane_id,
-                                tab_id,
-                                pane_id,
-                                side,
-                                cx,
-                            );
+                            app.move_pane_to(drag.tab_id, drag.pane_id, tab_id, pane_id, side, cx);
                         });
                     }
                 }
@@ -2369,28 +2663,35 @@ impl RenderOnce for SplitPaneFrame {
                                 .child(label),
                         ),
                 )
-            })
+            });
+        if let Some(sink) = self.bounds_sink {
+            content = content.child(
+                canvas(
+                    move |bounds, _window, _cx| {
+                        sink.borrow_mut().insert(pane_id, bounds);
+                    },
+                    |_bounds, _state, _window, _cx| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        content
             .child(PaneFloatingPill {
                 tab_id,
                 pane_id,
                 label: pill_label,
-                visible: self.multi_pane
-                    && is_hovered
-                    && !(self.is_active && self.search_visible),
+                visible: self.multi_pane && is_hovered && !(self.is_active && self.search_visible),
                 tooltip: self.tooltip,
                 handle: self.handle,
-            });
-
-        PaneEnterTransition {
-            id: enter_id,
-            enter_dir: self.enter_dir,
-            child: content.into_any_element(),
-        }
+            })
+            .into_any_element()
     }
 }
 
 /// Render a single terminal pane with click-to-focus, smooth focus glow,
-/// lightweight split-enter slide, and multi-pane hover action pill.
+/// steady-state bounds recording, and multi-pane hover action pill.
 #[allow(clippy::too_many_arguments)]
 fn render_pane(
     pane_id: u64,
@@ -2398,11 +2699,11 @@ fn render_pane(
     multi_pane: bool,
     sync_input: bool,
     search_visible: bool,
-    enter_dir: Option<SplitDir>,
     tab_id: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
     tooltip: &Entity<crate::components::tooltip::TooltipController>,
     handle: &Entity<CrabportApp>,
+    bounds_sink: Option<PaneBoundsMap>,
 ) -> impl IntoElement {
     SplitPaneFrame {
         tab_id,
@@ -2411,10 +2712,10 @@ fn render_pane(
         multi_pane,
         sync_input,
         search_visible,
-        enter_dir,
         view: pane_views.get(&pane_id).cloned(),
         tooltip: tooltip.clone(),
         handle: handle.clone(),
+        bounds_sink,
     }
 }
 
@@ -2486,16 +2787,11 @@ fn render_toolbar_action_button(
                 el.bg(rest_bg)
             }
         })
-        .child(
-            svg()
-                .path(icon)
-                .size(px(14.0))
-                .text_color(rgb(if active {
-                    text_primary()
-                } else {
-                    text_muted()
-                })),
-        )
+        .child(svg().path(icon).size(px(14.0)).text_color(rgb(if active {
+            text_primary()
+        } else {
+            text_muted()
+        })))
 }
 
 /// Sync-input broadcast toggle button in the bottom terminal toolbar (shown

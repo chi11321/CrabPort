@@ -32,7 +32,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_animation::preset::pop::{PopConfig, PopTarget, PopTransitionExt, record_pop_origin};
+use gpui_animation::presence::Presence;
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use rust_i18n::t;
 
@@ -40,10 +40,7 @@ use crate::components::scroll::ScrollbarOverlay;
 use crate::color::*;
 use crate::components::list_row::mono_font;
 use crate::layouts::toolbar::color_accent;
-use crate::motion::{
-    EASE_STANDARD, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, duration_base, duration_fast,
-    speed_multiplier,
-};
+use crate::motion::{EASE_STANDARD, RADIUS_LG, RADIUS_SM, duration_base, duration_fast};
 use crabport_sftp::TransferControl;
 use crabport_terminal::terminal::SftpTransferKind;
 
@@ -52,9 +49,6 @@ const MAX_RECORDS: usize = 200;
 /// Hard cap on simultaneous job rows — a runaway caller can't grow the panel
 /// without bound. Transfers past the cap still run; they just aren't listed.
 const MAX_JOBS: usize = 32;
-/// Base dismiss delay (ms) at 1.0× speed so the `preset::pop` spring shrink-out
-/// completes before unmounting. Scaled by [`speed_multiplier`].
-const DISMISS_MS: u64 = 240;
 
 /// Panel width in px. Wide enough for a two-line job row with two trailing
 /// buttons, narrow enough to read as a popover anchored to the toolbar.
@@ -122,9 +116,6 @@ pub struct TransferCenter {
     /// Where to anchor the panel (button's window-relative position).
     anchor: Option<Point<Pixels>>,
     open: bool,
-    /// Monotonic counter bumped on every show/hide so stale dismiss tasks
-    /// don't clobber a freshly-shown panel.
-    generation: u64,
     /// Id source for [`TransferJob`]s.
     next_id: u64,
 }
@@ -137,7 +128,6 @@ impl TransferCenter {
             scroll_handle: VirtualListScrollHandle::new(),
             anchor: None,
             open: false,
-            generation: 0,
             next_id: 1,
         }
     }
@@ -233,41 +223,18 @@ impl TransferCenter {
 
     /// Show the panel at `anchor`, replacing any currently-showing one.
     pub fn show(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
         self.anchor = Some(anchor);
         self.open = true;
-        // Record the click coordinate as the `preset::pop` launch origin
-        // (covers both the toolbar toggle button and the in-flight progress
-        // chip) and reset any settled transition state so the popover always
-        // grows freshly out of the trigger.
-        record_pop_origin("sftp-transfer-panel", anchor);
         cx.notify();
     }
 
-    /// Begin the dismiss animation. After [`DISMISS_MS`] (scaled by the user's
-    /// animation speed setting) the anchor is dropped so the panel no longer
-    /// captures renders.
+    /// Begin the fade-out dismiss animation.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         if !self.open {
             return;
         }
-        self.generation = self.generation.wrapping_add(1);
-        let dismiss_gen = self.generation;
         self.open = false;
         cx.notify();
-
-        let dismiss_ms = ((DISMISS_MS as f32) * speed_multiplier()).round().max(40.0) as u64;
-        let entity = cx.entity().downgrade();
-        cx.spawn(async move |_this, cx| {
-            smol::Timer::after(std::time::Duration::from_millis(dismiss_ms)).await;
-            let _ = entity.update(cx, |this, cx| {
-                if this.generation == dismiss_gen {
-                    this.anchor = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     pub fn is_open(&self) -> bool {
@@ -277,7 +244,6 @@ impl TransferCenter {
     /// Dismiss any open popover anchor immediately when the macOS main window
     /// closes to the Dock while keeping active transfer jobs & history intact.
     pub fn prepare_for_background(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
         self.open = false;
         self.anchor = None;
     }
@@ -294,11 +260,18 @@ impl TransferCenter {
 }
 
 impl Render for TransferCenter {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Retire completed jobs before the anchor check so a finished job is
         // filed into history even while the panel is closed.
         self.retire_finished();
 
+        let presence =
+            Presence::new("sftp-transfer-panel", self.open, duration_base(), EASE_STANDARD)
+                .sample(window, cx);
+        if !presence.is_mounted() {
+            self.anchor = None;
+            return div().into_any_element();
+        }
         let Some(anchor) = self.anchor else {
             return div().into_any_element();
         };
@@ -368,16 +341,17 @@ impl Render for TransferCenter {
                 .into_any_element()
         };
 
-        render_panel(anchor, open, body, active, _window, entity).into_any_element()
+        render_panel(anchor, open, presence.progress, body, active, window, entity)
+            .into_any_element()
     }
 }
 
-/// Render the panel with an origin-anchored `preset::pop` grow-in / shrink-out
-/// spring animation emerging directly from the clicked trigger button or
-/// progress chip, clamped cleanly inside the window.
+/// Render the transfer panel anchored near the clicked trigger with a plain
+/// opacity fade-in / fade-out, clamped cleanly inside the window.
 fn render_panel(
     anchor: Point<Pixels>,
     open: bool,
+    opacity: f32,
     body: AnyElement,
     active: usize,
     window: &mut Window,
@@ -404,14 +378,8 @@ fn render_panel(
     }
     y = y.clamp(margin, (win_h - PANEL_H - margin).max(margin));
 
-    let pop_config = PopConfig::new(size(px(PANEL_W), px(PANEL_H)))
-        .target(PopTarget::Point(point(px(x), px(y))))
-        .viewport_margin(px(margin))
-        .initial_scale_xy(0.38, 0.30)
-        .spring(SPRING_POPOVER);
-
     div()
-        .id(overlay_id.clone())
+        .id(overlay_id)
         .absolute()
         .top_0()
         .left_0()
@@ -424,17 +392,13 @@ fn render_panel(
                 })
             }
         })
-        .with_transition(overlay_id)
-        .transition_when_else(
-            open,
-            duration_base(),
-            EASE_STANDARD,
-            |el| el.bg(rgba(0x00000000)),
-            |el| el.bg(rgba(0x00000000)),
-        )
         .child(
             div()
-                .id(panel_id.clone())
+                .id(panel_id)
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(PANEL_W))
                 .h(px(PANEL_H))
                 .flex()
                 .flex_col()
@@ -443,8 +407,8 @@ fn render_panel(
                 .border_color(rgb(command_border()))
                 .rounded(RADIUS_LG)
                 .shadow_lg()
+                .opacity(opacity)
                 .overflow_hidden()
-                .with_pop_origin(panel_id, open, window, pop_config)
                 .when(open, |el| {
                     el.on_click(|_e, _w, cx| {
                         cx.stop_propagation();

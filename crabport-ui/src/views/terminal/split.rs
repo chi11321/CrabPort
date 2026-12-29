@@ -26,8 +26,6 @@
 //! the toolbar / right-hand panel / keybindings keep operating on the pane
 //! the user is interacting with.
 
-use std::collections::HashMap;
-
 /// Which edge of a target pane a dragged tab or new split attaches to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SplitSide {
@@ -179,10 +177,13 @@ pub struct SplitTree {
     /// Pane id of the pane that should receive keyboard focus / drive the
     /// toolbar. Updated whenever a pane is clicked or created.
     pub active_pane: u64,
-    /// Direction that created each split pane (used to drive the one-shot
-    /// lightweight directional enter animation when a new pane appears).
-    /// Initial single-pane tabs have no entry so normal tab opens don't slide.
-    pub enter_dirs: HashMap<u64, SplitDir>,
+    /// Monotonically incremented whenever panes are structurally rearranged
+    /// (moved / removed) so the layout layer can smoothly animate existing
+    /// panes from their previous bounds into their new slots.
+    pub layout_gen: u64,
+    /// Pane most recently moved via [`Self::move_pane`], rendered on top of
+    /// shifting siblings during the rearrangement glide.
+    pub last_moved_pane: Option<u64>,
     /// When `true`, keyboard / IME / paste input typed into any pane in this
     /// tab is simultaneously broadcast to all sibling panes in this tab.
     pub sync_input: bool,
@@ -194,7 +195,8 @@ impl SplitTree {
         Self {
             root: SplitNode::Pane(pane_id),
             active_pane: pane_id,
-            enter_dirs: HashMap::new(),
+            layout_gen: 0,
+            last_moved_pane: None,
             sync_input: false,
         }
     }
@@ -218,12 +220,7 @@ impl SplitTree {
     /// as the second child of the fresh split. Falls back to `active_pane` if
     /// `target_pane` is not found in the tree.
     pub fn split_target(&mut self, target_pane: u64, dir: SplitDir, new_pane_id: u64) {
-        self.splice_subtree(
-            target_pane,
-            dir,
-            SplitNode::Pane(new_pane_id),
-            new_pane_id,
-        );
+        self.splice_subtree(target_pane, dir, SplitNode::Pane(new_pane_id), new_pane_id);
     }
 
     /// Splice an entire [`SplitNode`] subtree (single pane or merged multi-pane
@@ -258,14 +255,11 @@ impl SplitTree {
         } else {
             self.active_pane
         };
-        let dir = side.dir();
-        let added_ids = subtree.pane_ids();
         let old_leaf = std::mem::replace(&mut self.root, SplitNode::Pane(focus_pane));
         self.root = splice_node(old_leaf, target, side, subtree);
         self.active_pane = focus_pane;
-        for pid in added_ids {
-            self.enter_dirs.insert(pid, dir);
-        }
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+        self.last_moved_pane = None;
     }
 
     /// Move an existing pane (`source_pane`) from its current position in this
@@ -283,9 +277,15 @@ impl SplitTree {
             self.root = SplitNode::Pane(source_pane);
             return false;
         };
-        self.root = splice_node(without_source, target_pane, side, SplitNode::Pane(source_pane));
+        self.root = splice_node(
+            without_source,
+            target_pane,
+            side,
+            SplitNode::Pane(source_pane),
+        );
         self.active_pane = source_pane;
-        self.enter_dirs.insert(source_pane, side.dir());
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+        self.last_moved_pane = Some(source_pane);
         true
     }
 
@@ -307,7 +307,8 @@ impl SplitTree {
             .root
             .remove_pane(id)
             .unwrap_or(SplitNode::Pane(remaining[0]));
-        self.enter_dirs.remove(&id);
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+        self.last_moved_pane = None;
         if remaining.len() <= 1 {
             self.sync_input = false;
         }
@@ -440,8 +441,7 @@ mod tests {
 
         assert_eq!(target.pane_ids(), vec![1, 2, 3]);
         assert_eq!(target.active_pane, 3);
-        assert_eq!(target.enter_dirs.get(&2), Some(&SplitDir::Vertical));
-        assert_eq!(target.enter_dirs.get(&3), Some(&SplitDir::Vertical));
+        assert!(target.layout_gen > 0);
     }
 
     #[test]
@@ -462,9 +462,12 @@ mod tests {
         assert_eq!(tree.pane_ids(), vec![1, 2, 3]);
 
         // Move pane 3 to the Left of pane 1.
+        let gen_before = tree.layout_gen;
         assert!(tree.move_pane(3, 1, SplitSide::Left));
         assert_eq!(tree.pane_ids(), vec![3, 1, 2]);
         assert_eq!(tree.active_pane, 3);
+        assert_eq!(tree.layout_gen, gen_before + 1);
+        assert_eq!(tree.last_moved_pane, Some(3));
 
         // Moving onto itself is a no-op.
         assert!(!tree.move_pane(3, 3, SplitSide::Bottom));
