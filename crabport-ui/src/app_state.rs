@@ -25,6 +25,12 @@ use crate::windows::AuxWindowKind;
 pub struct AppState {
     /// Shared persistent store. Lock briefly around each DB call.
     pub store: Arc<Mutex<Store>>,
+    /// Global built-in update controller shared between main-window toasts and
+    /// the About window.
+    pub updater: Entity<crate::version_check::UpdateController>,
+    /// Single-instance lock file held for the process lifetime (released early
+    /// right before `cx.quit()` during an in-place self-update restart).
+    single_instance_lock: Mutex<Option<std::fs::File>>,
 }
 
 impl Global for AppState {}
@@ -41,8 +47,11 @@ impl AppState {
                 panic!("failed to open store: {e}");
             }
         };
+        let updater = cx.new(|_| crate::version_check::UpdateController::new());
         cx.set_global(Self {
             store: Arc::new(Mutex::new(store)),
+            updater,
+            single_instance_lock: Mutex::new(None),
         });
     }
 
@@ -50,6 +59,23 @@ impl AppState {
     /// programmer error (the global is set before any window is opened).
     pub fn store(cx: &App) -> Arc<Mutex<Store>> {
         cx.global::<Self>().store.clone()
+    }
+
+    /// Shared built-in updater entity.
+    pub fn updater(cx: &App) -> Entity<crate::version_check::UpdateController> {
+        cx.global::<Self>().updater.clone()
+    }
+
+    /// Transfer ownership of the process-wide single-instance lock into
+    /// `AppState` so self-update restart handoff can release it before exiting.
+    pub fn set_single_instance_lock(lock: std::fs::File, cx: &App) {
+        *cx.global::<Self>().single_instance_lock.lock() = Some(lock);
+    }
+
+    /// Release the single-instance lock immediately (called right before
+    /// `cx.quit()` during an in-place self-update restart).
+    pub fn release_single_instance_lock(cx: &App) {
+        let _ = cx.global::<Self>().single_instance_lock.lock().take();
     }
 
     /// Open (or focus) an auxiliary window of the given kind. Idempotent for

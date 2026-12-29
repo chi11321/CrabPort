@@ -303,6 +303,27 @@ impl NotificationController {
         }
     }
 
+    /// Update an existing open toast with the same non-empty `id` in place
+    /// (preserving its entrance state without flickering), or show it as a new
+    /// toast if no matching open entry exists.
+    pub fn upsert(&mut self, notification: Notification, cx: &mut Context<Self>) {
+        if !notification.id.is_empty()
+            && let Some(entry) = self
+                .entries
+                .iter_mut()
+                .rev()
+                .find(|e| e.open && e.notification.id == notification.id)
+        {
+            entry.notification = notification;
+            // Clear cached height so the card resizes smoothly if the updated
+            // message wraps to a different line count.
+            entry.measured_height.set(0.0);
+            cx.notify();
+            return;
+        }
+        self.show(notification, cx);
+    }
+
     /// Begin the dismiss animation for the toast matching `slot` (the
     /// internal counter). Pass `expected_generation = Some(gen)` to bail out
     /// if the entry's generation has since changed (e.g. the user hovered and

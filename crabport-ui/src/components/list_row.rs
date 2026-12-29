@@ -12,8 +12,9 @@ use std::time::Instant;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use gpui_animation::preset::pop::PopOriginExt;
 use gpui_animation::presence::Presence;
+use gpui_animation::preset::backdrop::BackdropDrawExt;
+use gpui_animation::preset::pop::PopOriginExt;
 
 use crate::color::*;
 use crate::motion::{
@@ -218,85 +219,6 @@ impl RenderOnce for GlowCard {
         let alpha_curve = intensity * intensity;
         let blur_scale = 0.35 + 0.65 * intensity;
 
-        // Under-card GPU glow backdrop painted BEFORE the card surface so the
-        // soft halo blooms cleanly out from underneath the card's edges
-        // without getting clipped, following the pointer at full VSync.
-        let glow_state_for_prepaint = glow_state.clone();
-        let under_glow = canvas(
-            move |bounds, _window, cx| {
-                glow_state_for_prepaint.update(cx, |state, _| {
-                    state.bounds = bounds;
-                });
-            },
-            move |bounds, (), window, _cx| {
-                if alpha_curve <= 0.001 {
-                    return;
-                }
-                let card_radii = Corners::all(RADIUS_LG);
-                let dx = (cur_pos.x - 0.5) * 14.0;
-                let dy = (cur_pos.y - 0.5) * 8.0 + 3.0;
-
-                // Layer 1: subtle grounding elevation shadow + Layer 2: restrained
-                // directional under-card ambient aura biased toward the pointer.
-                window.paint_drop_shadows(
-                    bounds,
-                    card_radii,
-                    &[
-                        BoxShadow {
-                            color: Hsla {
-                                h: 0.0,
-                                s: 0.0,
-                                l: 0.0,
-                                a: 0.28 * intensity,
-                            },
-                            offset: point(px(0.0), px(4.0 * intensity)),
-                            blur_radius: px(16.0 * blur_scale),
-                            spread_radius: px(-2.0),
-                            inset: false,
-                        },
-                        BoxShadow {
-                            color: Hsla {
-                                a: 0.16 * alpha_curve,
-                                ..soft_accent
-                            },
-                            offset: point(px(dx), px(dy)),
-                            blur_radius: px(22.0 * blur_scale),
-                            spread_radius: px(-3.0),
-                            inset: false,
-                        },
-                    ],
-                );
-
-                // Layer 3: focused cursor-following radial glow orb tucked
-                // underneath the card so soft light tracks the pointer along
-                // the card's edges.
-                let orb_w = px(90.0);
-                let orb_h = px(60.0);
-                let cx_px = bounds.origin.x + bounds.size.width * cur_pos.x;
-                let cy_px = bounds.origin.y + bounds.size.height * cur_pos.y;
-                let orb_bounds = Bounds::new(
-                    point(cx_px - orb_w * 0.5, cy_px - orb_h * 0.5),
-                    size(orb_w, orb_h),
-                );
-                window.paint_drop_shadows(
-                    orb_bounds,
-                    Corners::all(px(30.0)),
-                    &[BoxShadow {
-                        color: Hsla {
-                            a: 0.26 * alpha_curve,
-                            ..soft_accent
-                        },
-                        offset: point(px(0.0), px(3.0)),
-                        blur_radius: px(26.0 * blur_scale),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    }],
-                );
-            },
-        )
-        .absolute()
-        .inset_0();
-
         // Subtle inner frosted sheen clipped inside the card's rounded border,
         // moving in lockstep with the outer under-card glow.
         let inner_sheen = canvas(
@@ -332,11 +254,16 @@ impl RenderOnce for GlowCard {
         .inset_0();
 
         let view_id = window.current_view();
+        let glow_state_for_prepaint = glow_state.clone();
         let glow_state_for_move = glow_state;
         let on_hover = self.on_hover;
 
-        let card_surface = self
-            .surface
+        // Emit the outer under-card glow into the enclosing `BackdropLayer`
+        // (mounted once on the collection's scroll body) during `prepaint` so
+        // ALL cards' glows batch cleanly underneath ALL sibling surfaces with
+        // zero 1-frame lag and zero per-card backdrop `canvas` elements.
+        self.surface
+            .w(self.width)
             .on_mouse_move(move |event, _window, cx| {
                 let moved = glow_state_for_move.update(cx, |state, _| {
                     state.update_pointer(event.position)
@@ -360,13 +287,78 @@ impl RenderOnce for GlowCard {
                 |el| el.bg(rgb(surface_hover())).border_color(rgb(border())),
             )
             .child(inner_sheen)
-            .children(self.children);
+            .children(self.children)
+            .with_backdrop_draw(move |bounds, _window, cx| {
+                glow_state_for_prepaint.update(cx, |state, _| {
+                    state.bounds = bounds;
+                });
+                if alpha_curve <= 0.001 {
+                    return None;
+                }
+                Some(Box::new(move |bounds, window, _cx| {
+                    let card_radii = Corners::all(RADIUS_LG);
+                    let dx = (cur_pos.x - 0.5) * 14.0;
+                    let dy = (cur_pos.y - 0.5) * 8.0 + 3.0;
 
-        div()
-            .relative()
-            .w(self.width)
-            .child(under_glow)
-            .child(card_surface)
+                    // Layer 1: subtle grounding elevation shadow + Layer 2:
+                    // restrained directional under-card ambient aura biased
+                    // toward the pointer.
+                    window.paint_drop_shadows(
+                        bounds,
+                        card_radii,
+                        &[
+                            BoxShadow {
+                                color: Hsla {
+                                    h: 0.0,
+                                    s: 0.0,
+                                    l: 0.0,
+                                    a: 0.28 * intensity,
+                                },
+                                offset: point(px(0.0), px(4.0 * intensity)),
+                                blur_radius: px(16.0 * blur_scale),
+                                spread_radius: px(-2.0),
+                                inset: false,
+                            },
+                            BoxShadow {
+                                color: Hsla {
+                                    a: 0.16 * alpha_curve,
+                                    ..soft_accent
+                                },
+                                offset: point(px(dx), px(dy)),
+                                blur_radius: px(22.0 * blur_scale),
+                                spread_radius: px(-3.0),
+                                inset: false,
+                            },
+                        ],
+                    );
+
+                    // Layer 3: focused cursor-following radial glow orb tucked
+                    // underneath the card so soft light tracks the pointer
+                    // along the card's edges.
+                    let orb_w = px(90.0);
+                    let orb_h = px(60.0);
+                    let cx_px = bounds.origin.x + bounds.size.width * cur_pos.x;
+                    let cy_px = bounds.origin.y + bounds.size.height * cur_pos.y;
+                    let orb_bounds = Bounds::new(
+                        point(cx_px - orb_w * 0.5, cy_px - orb_h * 0.5),
+                        size(orb_w, orb_h),
+                    );
+                    window.paint_drop_shadows(
+                        orb_bounds,
+                        Corners::all(px(30.0)),
+                        &[BoxShadow {
+                            color: Hsla {
+                                a: 0.26 * alpha_curve,
+                                ..soft_accent
+                            },
+                            offset: point(px(0.0), px(3.0)),
+                            blur_radius: px(26.0 * blur_scale),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        }],
+                    );
+                }))
+            })
     }
 }
 
@@ -389,7 +381,6 @@ pub fn interactive_card<V: 'static>(
     let base = div()
         .id(card_id.clone())
         .relative()
-        .w_full()
         .overflow_hidden()
         .flex()
         .flex_col()

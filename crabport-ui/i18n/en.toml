@@ -727,3 +727,23 @@ message = "A new version of CrabPort is available: %{current} → %{latest}."
 
 [version_check.action]
 view_details = "Details"
+check_updates = "Check for updates"
+update_now = "Update & Restart"
+release_page = "Release notes"
+manual_download = "Download"
+cancel = "Cancel"
+retry = "Retry"
+
+[version_check.status]
+updating_title = "Updating CrabPort"
+failed_title = "Update failed"
+checking = "Checking for updates..."
+up_to_date = "You're up to date"
+available_short = "New version v%{latest} is available"
+benchmarking = "Benchmarking download mirrors..."
+downloading_mirror = "Downloading via %{mirror}..."
+downloading_progress = "Downloading via %{mirror}: %{progress}"
+installing = "Verifying and installing update..."
+restarting = "Update ready, restarting CrabPort v%{version}..."
+check_failed = "Check failed: %{error}"
+install_failed = "Update failed: %{error}"

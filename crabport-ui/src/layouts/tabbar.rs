@@ -11,7 +11,7 @@ use crate::color::*;
 use crate::components::button::Button;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::motion::{
-    EASE_LINEAR, EASE_OUT, SPRING_TACTILE, duration_base, duration_moderate,
+    EASE_OUT, SPRING_SMOOTH, SPRING_TACTILE, duration_base, duration_drawer, duration_moderate,
 };
 
 #[derive(Clone)]
@@ -480,6 +480,7 @@ pub fn render_tab_bar(
                 .absolute()
                 .top_0()
                 .bottom_0()
+                .left(pad_narrow)
                 .right(right_reserve)
                 .flex()
                 .flex_row()
@@ -490,8 +491,8 @@ pub fn render_tab_bar(
                 .with_transition("tabbar-scroll")
                 .transition_when_else(
                     is_home,
-                    duration_base(),
-                    EASE_LINEAR,
+                    duration_drawer(),
+                    SPRING_SMOOTH,
                     move |el| el.left(pad_narrow),
                     move |el| el.left(pad_wide),
                 )

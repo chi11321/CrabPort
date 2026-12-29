@@ -58,6 +58,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # `flock`, Windows `LockFileEx`). Used in `app_state` to prevent a second
 # process from running while the first is alive.
 fs2 = "0.4"
+# Staging files / temp directories for atomic in-place self-updates.
+tempfile = "3"
+# Pure-Rust DEFLATE + CRC-32 used by `version_check::zip_extract` to unpack
+# `CrabPort.exe` from the Windows release `.zip` (and run its unit tests on
+# all platforms).
+flate2 = "1"
 
 # macOS-only: used by `macos_services.rs` to dynamically add a Service
 # selector (`openInCrabPort:userData:error:`) to GPUI's app delegate
@@ -75,6 +81,7 @@ objc = "0.2"
 raw-window-handle = "0.6"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

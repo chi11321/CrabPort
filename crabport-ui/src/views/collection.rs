@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_animation::preset::backdrop::BackdropLayerExt;
 use gpui_animation::preset::pop::PopTarget;
 use crate::components::scroll::ScrollView;
 use rust_i18n::t;
@@ -573,24 +574,29 @@ pub fn render_grouped_list<V: GroupedListView>(
                         )
                     },
                     |el| {
-                        el.flex()
-                            .flex_col()
-                            .gap_2()
-                            .when(!ungrouped_rows.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap_3()
-                                        .pb_2()
-                                        .children(ungrouped_rows),
-                                )
-                            })
-                            .when_some(favorites_section, |el, (header, body)| {
-                                el.child(header).child(body)
-                            })
-                            .children(group_sections)
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .when(!ungrouped_rows.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_3()
+                                            .pb_2()
+                                            .children(ungrouped_rows),
+                                    )
+                                })
+                                .when_some(favorites_section, |el, (header, body)| {
+                                    el.child(header).child(body)
+                                })
+                                .children(group_sections)
+                                .with_backdrop_layer(),
+                        )
                     },
                 ),
         )
