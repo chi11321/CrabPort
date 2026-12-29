@@ -7,10 +7,13 @@
 //! same element / transition IDs as the original inline copies.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::Presence;
+use gpui_animation::transition::Transition;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::InputState;
 use rust_i18n::t;
@@ -21,7 +24,9 @@ use crate::components::host_selector::PanelSide;
 use crate::components::input::StyledInput;
 use crate::components::list_row::mono_font;
 use crate::components::scroll::ScrollbarOverlay;
-use crate::motion::{EASE_OUT, EASE_STANDARD, RADIUS_SM, duration_fast};
+use crate::motion::{
+    EASE_FLUID, EASE_OUT, RADIUS_SM, SPRING_TACTILE, Spring, duration_fast, duration_moderate,
+};
 
 use super::view::SftpTabView;
 
@@ -140,24 +145,17 @@ pub(crate) fn cmp_remote_listing(
 /// full-screen SFTP tab.
 pub(crate) const SFTP_ROW_HEIGHT: f32 = 28.0;
 
-/// Sort `entries` with `cmp`, prepend the `..` parent-navigation row,
-/// and precompute the uniform 28px row-size table for the virtual list.
+/// Sort `entries` with `cmp` and precompute the uniform 28px row-size table
+/// for the virtual list. The `..` parent-navigation row is rendered pinned
+/// above the scrollable list via [`render_sftp_parent_row`].
 pub(crate) fn build_entry_rows(
     mut entries: Vec<crabport_sftp::FileEntry>,
     cmp: fn(&crabport_sftp::FileEntry, &crabport_sftp::FileEntry) -> std::cmp::Ordering,
 ) -> (Rc<Vec<crabport_sftp::FileEntry>>, Rc<Vec<Size<Pixels>>>) {
     entries.sort_by(cmp);
-    let mut all_entries: Vec<crabport_sftp::FileEntry> = vec![crabport_sftp::FileEntry {
-        name: "..".into(),
-        is_dir: true,
-        size: None,
-        permissions: None,
-        modified: None,
-    }];
-    all_entries.extend(entries);
 
     let item_sizes = Rc::new(
-        all_entries
+        entries
             .iter()
             .map(|_| Size {
                 width: px(0.0),
@@ -165,7 +163,170 @@ pub(crate) fn build_entry_rows(
             })
             .collect::<Vec<_>>(),
     );
-    (Rc::new(all_entries), item_sizes)
+    (Rc::new(entries), item_sizes)
+}
+
+/// Detect whether an SFTP or filesystem error message indicates a permission
+/// failure (POSIX EACCES/EPERM, Windows Access Denied, or SFTP status code 3
+/// `SSH_FX_PERMISSION_DENIED`) so the UI can surface a clear "Permission
+/// denied" toast title.
+pub(crate) fn is_sftp_permission_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("permission denied")
+        || lower.contains("permissiondenied")
+        || lower.contains("access is denied")
+        || lower.contains("access denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("os error 13")
+        || lower.contains("os error 5")
+        || lower.contains("status code 3")
+        || lower.contains("code: 3")
+}
+
+/// Minimum cooldown between consecutive parent-directory double-click triggers
+/// so frantic clicking never leaps multiple levels at once.
+const PARENT_NAV_COOLDOWN: Duration = Duration::from_millis(260);
+/// Extra guard window while waiting for an async remote directory change for
+/// the same `cwd` to complete.
+const PARENT_NAV_SAME_CWD_GUARD: Duration = Duration::from_millis(600);
+
+#[derive(Default)]
+struct ParentRowTriggerState {
+    last_cwd: Option<String>,
+    last_triggered_at: Option<Instant>,
+}
+
+#[derive(IntoElement)]
+struct SftpParentRow {
+    id: ElementId,
+    cwd: String,
+    can_go_up: bool,
+    on_navigate_up: Rc<dyn Fn(&mut Window, &mut App) + 'static>,
+}
+
+impl RenderOnce for SftpParentRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let guard_key = ElementId::NamedChild(self.id.clone().into(), "__parent_nav_guard".into());
+        let guard_state =
+            window.use_keyed_state(guard_key, cx, |_, _| ParentRowTriggerState::default());
+
+        let row_id = self.id;
+        let can_go_up = self.can_go_up;
+        let cwd = self.cwd;
+        let on_navigate_up = self.on_navigate_up;
+        let rest_bg = rgba((surface_hover() << 8) | 0x00);
+        let hover_bg = rgb(surface_hover());
+
+        div()
+            .id(row_id.clone())
+            .w_full()
+            .h(px(SFTP_ROW_HEIGHT))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .border_b_1()
+            .border_color(rgba((border() << 8) | 0x99))
+            .bg(rest_bg)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .when(can_go_up, |el| {
+                el.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |event, w, cx| {
+                        // Only fire on a true OS double-click (`click_count == 2`),
+                        // never on spaced single clicks (`click_count == 1`) or
+                        // triple/quadruple clicks (`click_count >= 3`).
+                        if event.click_count != 2 {
+                            return;
+                        }
+                        let should_fire = guard_state.update(cx, |s, _| {
+                            let now = Instant::now();
+                            if let Some(prev_at) = s.last_triggered_at {
+                                let elapsed = now.saturating_duration_since(prev_at);
+                                if elapsed < PARENT_NAV_COOLDOWN {
+                                    return false;
+                                }
+                                if s.last_cwd.as_deref() == Some(cwd.as_str())
+                                    && elapsed < PARENT_NAV_SAME_CWD_GUARD
+                                {
+                                    return false;
+                                }
+                            }
+                            s.last_cwd = Some(cwd.clone());
+                            s.last_triggered_at = Some(now);
+                            true
+                        });
+                        if should_fire {
+                            (on_navigate_up)(w, cx);
+                        }
+                    })
+            })
+            .when(!can_go_up, |el| el.opacity(0.4))
+            .with_transition(row_id)
+            .transition_on_hover(duration_fast(), EASE_OUT, move |hovered, el| {
+                if can_go_up && *hovered {
+                    el.bg(hover_bg)
+                } else {
+                    el.bg(rest_bg)
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        svg()
+                            .path("icons/arrow-left.svg")
+                            .size(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(if can_go_up {
+                                term_blue()
+                            } else {
+                                text_muted()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono_font())
+                            .text_color(rgb(if can_go_up {
+                                text_primary()
+                            } else {
+                                text_muted()
+                            }))
+                            .child(".."),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(text_muted()))
+                    .opacity(0.65)
+                    .child(t!("sftp.parent_dir").to_string()),
+            )
+    }
+}
+
+/// Pinned parent-directory (`..`) navigation row rendered fixed at the top of
+/// the SFTP file list. Triggers strictly on double-click (`click_count == 2`)
+/// with cooldown + same-cwd in-flight dedup so rapid multi-clicking never
+/// fires duplicate parent jumps.
+pub(crate) fn render_sftp_parent_row(
+    id: impl Into<ElementId>,
+    cwd: impl Into<String>,
+    can_go_up: bool,
+    on_navigate_up: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    SftpParentRow {
+        id: id.into(),
+        cwd: cwd.into(),
+        can_go_up,
+        on_navigate_up: Rc::new(on_navigate_up),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -322,38 +483,309 @@ pub(crate) fn render_drag_exit_canvas(on_exit: impl Fn(&mut App) + 'static) -> i
 }
 
 // ---------------------------------------------------------------------------
+// Directory navigation feedback (directional slide + path flash)
+// ---------------------------------------------------------------------------
+
+/// Crisp critically-damped-leaning spring for SFTP directory list glides.
+const SPRING_SFTP_NAV: Spring = Spring::new(400.0, 32.0);
+/// Duration of the luminous arrival sweep bar along the top of the file list.
+const NAV_SWEEP_DURATION: Duration = Duration::from_millis(280);
+/// Duration of the path input border/wash highlight pulse on directory change.
+const PATH_FLASH_DURATION: Duration = Duration::from_millis(360);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavDirection {
+    /// Navigated deeper into a child folder (slide in from right).
+    Deeper,
+    /// Navigated up to a parent folder (slide in from left).
+    Up,
+    /// Jumped across unrelated paths (subtle upward glide).
+    Jump,
+}
+
+fn classify_nav_direction(prev: &str, next: &str) -> NavDirection {
+    let p = prev.trim_end_matches(['/', '\\']);
+    let n = next.trim_end_matches(['/', '\\']);
+    if n.len() > p.len()
+        && (p.is_empty()
+            || (n.starts_with(p) && matches!(n.as_bytes().get(p.len()), Some(b'/' | b'\\'))))
+    {
+        NavDirection::Deeper
+    } else if p.len() > n.len()
+        && (n.is_empty()
+            || (p.starts_with(n) && matches!(p.as_bytes().get(n.len()), Some(b'/' | b'\\'))))
+    {
+        NavDirection::Up
+    } else {
+        NavDirection::Jump
+    }
+}
+
+struct DirTransitionState {
+    last_cwd: String,
+    started_at: Instant,
+    direction: NavDirection,
+    active: bool,
+}
+
+/// Wraps an SFTP virtual file list and plays a directional glide + fade-in
+/// alongside a subtle top `2px` accent sweep whenever `cwd` changes, giving
+/// clear spatial feedback for entering subfolders vs. stepping up to parent.
+#[derive(IntoElement)]
+pub(crate) struct SftpDirTransition {
+    id: ElementId,
+    cwd: String,
+    child: AnyElement,
+}
+
+impl SftpDirTransition {
+    pub(crate) fn new(
+        id: impl Into<ElementId>,
+        cwd: impl Into<String>,
+        child: AnyElement,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            cwd: cwd.into(),
+            child,
+        }
+    }
+}
+
+impl RenderOnce for SftpDirTransition {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = ElementId::NamedChild(self.id.clone().into(), "__sftp_dir_nav".into());
+        let initial_cwd = self.cwd.clone();
+        let state = window.use_keyed_state(key, cx, |_, _| DirTransitionState {
+            last_cwd: initial_cwd,
+            started_at: Instant::now(),
+            direction: NavDirection::Jump,
+            active: false,
+        });
+
+        // Fast read-only path when idle and cwd has not changed.
+        {
+            let read = state.read(cx);
+            if !read.active && read.last_cwd == self.cwd {
+                return div().size_full().child(self.child).into_any_element();
+            }
+        }
+
+        let (active, started_at, direction) = state.update(cx, |s, _| {
+            if s.last_cwd != self.cwd {
+                s.direction = classify_nav_direction(&s.last_cwd, &self.cwd);
+                s.last_cwd = self.cwd;
+                s.started_at = Instant::now();
+                s.active = true;
+            }
+            let nav_done = SPRING_SFTP_NAV.is_finished(s.started_at, Duration::ZERO);
+            let sweep_done = EASE_FLUID.is_finished(s.started_at, NAV_SWEEP_DURATION);
+            if nav_done && sweep_done {
+                s.active = false;
+            }
+            (s.active, s.started_at, s.direction)
+        });
+
+        if !active {
+            return div().size_full().child(self.child).into_any_element();
+        }
+
+        window.request_animation_frame();
+        let nav_p = SPRING_SFTP_NAV.run(started_at, Duration::ZERO);
+        let sweep_p = EASE_FLUID.run(started_at, NAV_SWEEP_DURATION);
+        let opacity = (0.28 + 0.72 * nav_p).clamp(0.0, 1.0);
+        let (dx, dy) = match direction {
+            NavDirection::Deeper => ((1.0 - nav_p) * 14.0, 0.0),
+            NavDirection::Up => ((1.0 - nav_p) * -14.0, 0.0),
+            NavDirection::Jump => (0.0, (1.0 - nav_p) * 8.0),
+        };
+        let sweep_alpha = ((1.0 - sweep_p) * 0.85).clamp(0.0, 1.0);
+        let accent: Hsla = rgb(term_blue()).into();
+
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .left(px(dx))
+                    .top(px(dy))
+                    .opacity(opacity)
+                    .child(self.child),
+            )
+            .when(sweep_alpha > 0.01, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h(px(2.0))
+                        .w(DefiniteLength::Fraction(sweep_p.clamp(0.05, 1.0)))
+                        .rounded_full()
+                        .bg(Hsla {
+                            a: sweep_alpha,
+                            ..accent
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+struct PathFlashState {
+    last_cwd: String,
+    started_at: Instant,
+    active: bool,
+}
+
+/// Wraps an SFTP path input container and flashes a subtle `term_blue()` halo
+/// whenever `cwd` changes, pairing with [`SftpDirTransition`] so directory
+/// arrival registers immediately in both the toolbar and the file list.
+#[derive(IntoElement)]
+pub(crate) struct SftpPathHighlight {
+    id: ElementId,
+    cwd: String,
+    child: AnyElement,
+}
+
+impl SftpPathHighlight {
+    pub(crate) fn new(
+        id: impl Into<ElementId>,
+        cwd: impl Into<String>,
+        child: AnyElement,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            cwd: cwd.into(),
+            child,
+        }
+    }
+}
+
+impl RenderOnce for SftpPathHighlight {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = ElementId::NamedChild(self.id.into(), "__sftp_path_flash".into());
+        let initial_cwd = self.cwd.clone();
+        let state = window.use_keyed_state(key, cx, |_, _| PathFlashState {
+            last_cwd: initial_cwd,
+            started_at: Instant::now(),
+            active: false,
+        });
+
+        {
+            let read = state.read(cx);
+            if !read.active && read.last_cwd == self.cwd {
+                return div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.child)
+                    .into_any_element();
+            }
+        }
+
+        let (active, started_at) = state.update(cx, |s, _| {
+            if s.last_cwd != self.cwd {
+                s.last_cwd = self.cwd;
+                s.started_at = Instant::now();
+                s.active = true;
+            }
+            if EASE_FLUID.is_finished(s.started_at, PATH_FLASH_DURATION) {
+                s.active = false;
+            }
+            (s.active, s.started_at)
+        });
+
+        if !active {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .child(self.child)
+                .into_any_element();
+        }
+
+        window.request_animation_frame();
+        let p = EASE_FLUID.run(started_at, PATH_FLASH_DURATION);
+        let intensity = (1.0 - p).clamp(0.0, 1.0);
+        let accent: Hsla = rgb(term_blue()).into();
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .relative()
+            .rounded(RADIUS_SM)
+            .child(self.child)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(RADIUS_SM)
+                    .bg(Hsla {
+                        a: 0.14 * intensity,
+                        ..accent
+                    })
+                    .border_1()
+                    .border_color(Hsla {
+                        a: 0.65 * intensity,
+                        ..accent
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Row visuals
 // ---------------------------------------------------------------------------
 
-/// Persistent blue accent bar on the left edge of a selected row. The
-/// bar is always rendered but its opacity is eased in/out via a
-/// transition so selection changes animate smoothly.
+#[derive(IntoElement)]
+struct AnimatedSelectionBar {
+    id: ElementId,
+    selected: bool,
+}
+
+impl RenderOnce for AnimatedSelectionBar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let sample = Presence::new(self.id, self.selected, duration_moderate(), SPRING_TACTILE)
+            .sample(window, cx);
+        if !sample.is_mounted() {
+            // Keep `.absolute().size_0()` even when unmounted so the element
+            // stays out of the parent row's `flex_row().gap_2()` flow and never
+            // shifts the row's icon/label horizontally on select or deselect.
+            return div().absolute().size_0().into_any_element();
+        }
+        let p = sample.progress;
+        // Expand vertically from the center (`10px -> 3px` top/bottom inset)
+        // so selecting a file pops the blue accent pill crisply into place.
+        let inset = 10.0 - 7.0 * p;
+        div()
+            .absolute()
+            .top(px(inset))
+            .bottom(px(inset))
+            .left(px(1.0))
+            .w(px(3.0))
+            .rounded_full()
+            .bg(rgb(term_blue()))
+            .opacity(p)
+            .into_any_element()
+    }
+}
+
+/// Animated blue accent pill on the left edge of a selected row. Expands
+/// smoothly from the vertical center on select and retracts cleanly on
+/// deselect without allocating an `AnimatedWrapper`.
 pub(crate) fn render_selection_bar(bar_id: String, is_selected: bool) -> impl IntoElement {
-    let bar_id = ElementId::Name(SharedString::from(bar_id));
-    div()
-        .id(bar_id.clone())
-        .absolute()
-        .top(px(2.0))
-        .bottom(px(2.0))
-        .left_0()
-        .w(px(2.0))
-        .rounded(px(1.0))
-        .bg(rgb(btn_primary_bg()))
-        .opacity(0.0)
-        .with_transition(bar_id)
-        .transition_when_else(
-            is_selected,
-            duration_fast(),
-            EASE_STANDARD,
-            |el| el.opacity(1.0),
-            |el| el.opacity(0.0),
-        )
+    AnimatedSelectionBar {
+        id: ElementId::Name(SharedString::from(bar_id)),
+        selected: is_selected,
+    }
 }
 
 /// Attach the shared visual tail to an SFTP tab file row, matching the
-/// right-hand SFTP panel's exact visual treatment: blue tinted selection bg +
-/// left accent bar, `term_blue()` folder icons, `arrow-left` parent icon,
-/// dimmed dotfiles, monospace metadata columns, and subtle folder chevrons.
+/// right-hand SFTP panel's exact visual treatment: crisp blue tinted selection
+/// surface + hairline accent border + spring-expanded left pill, `term_blue()`
+/// folder icons, `arrow-left` parent icon, dimmed dotfiles, monospace metadata
+/// columns, and subtle folder chevrons.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn file_row_visuals(
     row: Stateful<Div>,
@@ -381,13 +813,15 @@ pub(super) fn file_row_visuals(
     } else {
         "icons/file.svg"
     };
-    let icon_color = if is_dir && !is_parent {
+    let icon_color = if is_selected || (is_dir && !is_parent) {
         term_blue()
     } else {
         text_muted()
     };
 
-    row.with_transition(transition_id)
+    row.border_1()
+        .border_color(rgba(0x00000000))
+        .with_transition(transition_id)
         .on_hover({
             let name = name.clone();
             move |hovered, _w, cx| {
@@ -407,13 +841,21 @@ pub(super) fn file_row_visuals(
             duration_fast(),
             EASE_OUT,
             move |el| {
-                if is_selected {
-                    el.bg(rgba((term_blue() << 8) | 0x20))
+                if is_selected && is_highlighted {
+                    el.bg(rgba((term_blue() << 8) | 0x42))
+                        .border_color(rgba((term_blue() << 8) | 0x6E))
+                } else if is_selected {
+                    el.bg(rgba((term_blue() << 8) | 0x30))
+                        .border_color(rgba((term_blue() << 8) | 0x52))
                 } else {
                     el.bg(rgb(surface_hover()))
+                        .border_color(rgba(0x00000000))
                 }
             },
-            |el| el.bg(rgba((surface_hover() << 8) | 0x00)),
+            |el| {
+                el.bg(rgba((surface_hover() << 8) | 0x00))
+                    .border_color(rgba(0x00000000))
+            },
         )
         .relative()
         .child(render_selection_bar(
@@ -426,7 +868,7 @@ pub(super) fn file_row_visuals(
                 .size(px(14.0))
                 .flex_shrink_0()
                 .text_color(rgb(icon_color))
-                .when(is_hidden, |el| el.opacity(0.6)),
+                .when(is_hidden && !is_selected, |el| el.opacity(0.6)),
         )
         .when_some(
             if is_renaming { rename_input } else { None },
@@ -457,7 +899,10 @@ pub(super) fn file_row_visuals(
                         div()
                             .min_w_0()
                             .text_xs()
-                            .text_color(rgb(if is_parent || is_hidden {
+                            .when(is_selected, |el| el.font_weight(FontWeight::MEDIUM))
+                            .text_color(rgb(if is_selected {
+                                text_primary()
+                            } else if is_parent || is_hidden {
                                 text_muted()
                             } else {
                                 text_primary()
@@ -473,8 +918,16 @@ pub(super) fn file_row_visuals(
                                 .path("icons/chevron-right.svg")
                                 .size(px(11.0))
                                 .flex_shrink_0()
-                                .text_color(rgb(text_muted()))
-                                .opacity(if is_highlighted { 0.85 } else { 0.35 }),
+                                .text_color(rgb(if is_selected {
+                                    term_blue()
+                                } else {
+                                    text_muted()
+                                }))
+                                .opacity(if is_selected || is_highlighted {
+                                    0.9
+                                } else {
+                                    0.35
+                                }),
                         )
                     }),
             )
@@ -486,31 +939,66 @@ pub(super) fn file_row_visuals(
         })
 }
 
+#[derive(IntoElement)]
+struct SftpStatusFooter {
+    id: ElementId,
+    entry_count: usize,
+    selected_count: usize,
+}
+
+impl RenderOnce for SftpStatusFooter {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let sel_presence = Presence::new(
+            ElementId::NamedChild(self.id.into(), "__sel_text".into()),
+            self.selected_count > 0,
+            duration_moderate(),
+            SPRING_TACTILE,
+        )
+        .sample(window, cx);
+
+        let display_count = self.selected_count.max(1);
+
+        div()
+            .h(px(24.0))
+            .flex_shrink_0()
+            .px_2p5()
+            .border_t_1()
+            .border_color(rgb(border()))
+            .bg(rgb(bg_tab_bar()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .font_family(mono_font())
+            .text_xs()
+            .text_color(rgb(text_muted()))
+            .child(t!("sftp.footer_items", count = self.entry_count).to_string())
+            .when(sel_presence.is_mounted(), |el| {
+                let p = sel_presence.progress;
+                el.child(
+                    div()
+                        .relative()
+                        .left(px((1.0 - p) * 6.0))
+                        .opacity(p)
+                        .text_color(rgb(term_blue()))
+                        .child(t!("sftp.footer_selected", count = display_count).to_string()),
+                )
+            })
+    }
+}
+
 /// Compact Ghostty-style 24px status footer shared between the right-hand SFTP
 /// panel and both panes of the full-screen SFTP tab.
-pub(crate) fn render_sftp_status_footer(entry_count: usize, selected_count: usize) -> Div {
-    div()
-        .h(px(24.0))
-        .flex_shrink_0()
-        .px_2p5()
-        .border_t_1()
-        .border_color(rgb(border()))
-        .bg(rgb(bg_tab_bar()))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .font_family(mono_font())
-        .text_xs()
-        .text_color(rgb(text_muted()))
-        .child(t!("sftp.footer_items", count = entry_count).to_string())
-        .when(selected_count > 0, |el| {
-            el.child(
-                div()
-                    .text_color(rgb(term_blue()))
-                    .child(t!("sftp.footer_selected", count = selected_count).to_string()),
-            )
-        })
+pub(crate) fn render_sftp_status_footer(
+    id: impl Into<ElementId>,
+    entry_count: usize,
+    selected_count: usize,
+) -> impl IntoElement {
+    SftpStatusFooter {
+        id: id.into(),
+        entry_count,
+        selected_count,
+    }
 }
 
 /// Shared inline "new folder" input row used above the file list in both the

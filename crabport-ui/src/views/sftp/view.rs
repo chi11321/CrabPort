@@ -256,29 +256,73 @@ impl SftpTabView {
         out
     }
 
-    /// Navigate the local panel to `path` and refresh entries.
+    /// Surface a Danger toast notification when a local filesystem operation
+    /// fails (especially `PermissionDenied`), falling back cleanly if the app
+    /// handle has not been wired yet.
+    pub(super) fn notify_local_fs_error(
+        &self,
+        fallback_title: String,
+        target: &Path,
+        err: &std::io::Error,
+        cx: &mut App,
+    ) {
+        let Some(ref ah) = self.app else {
+            return;
+        };
+        let title = if err.kind() == std::io::ErrorKind::PermissionDenied
+            || super::pane::is_sftp_permission_error(&err.to_string())
+        {
+            t!("sftp.notif_permission_denied_title").to_string()
+        } else {
+            fallback_title
+        };
+        let message = format!("{}: {}", target.display(), err);
+        let _ = ah.update(cx, |app, cx| {
+            app.app_ctx.notifications.update(cx, |c, cx| {
+                c.show(
+                    crate::components::notification::Notification::new(title)
+                        .level(crate::components::notification::NotificationLevel::Danger)
+                        .message(message)
+                        .duration(std::time::Duration::from_secs(5)),
+                    cx,
+                );
+            });
+        });
+    }
+
+    /// Navigate the local panel to `path` and refresh entries. If the target
+    /// directory cannot be read (e.g. `PermissionDenied`), stay in the current
+    /// directory and surface a toast notification.
     pub(super) fn local_navigate(
         &mut self,
         side: PanelSide,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let panel = self.panel_mut(side);
-        if path.is_dir() {
-            panel.local_cwd = path;
-            panel.local_entries =
-                Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
-            panel.selected.clear();
-            panel.selection_anchor = None;
-            panel.renaming = None;
-            // NOTE: do NOT touch `last_synced_path` here. Leaving it at the
-            // previous cwd lets `sync_path_input` (called next render from
-            // `set_state`) see `last != actual` and overwrite the input text
-            // to match the new cwd. Setting it to the new cwd would trick the
-            // guard into thinking the input is already synced, so the text
-            // would stay stale after navigation.
-            cx.notify();
+        if !path.is_dir() {
+            return;
         }
+        if let Err(err) = std::fs::read_dir(&path) {
+            tracing::warn!("local navigate failed for {}: {err}", path.display());
+            self.notify_local_fs_error(
+                t!("sftp.notif_navigate_failed_title").to_string(),
+                &path,
+                &err,
+                cx,
+            );
+            // Reset `last_synced_path` so the path input snaps back to the real
+            // cwd if the user typed an unreadable path into the input bar.
+            self.panel_mut(side).last_synced_path = None;
+            cx.notify();
+            return;
+        }
+        let panel = self.panel_mut(side);
+        panel.local_cwd = path;
+        panel.local_entries = Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
+        panel.selected.clear();
+        panel.selection_anchor = None;
+        panel.renaming = None;
+        cx.notify();
     }
 
     /// Navigate a remote panel by invoking `on_navigate`.
@@ -724,6 +768,12 @@ impl SftpTabView {
         let new_path = panel.local_cwd.join(&new_name);
         if let Err(e) = std::fs::rename(&old_path, &new_path) {
             tracing::warn!("local rename failed: {e}");
+            self.notify_local_fs_error(
+                t!("sftp.notif_rename_failed_title").to_string(),
+                &old_path,
+                &e,
+                cx,
+            );
         }
         let panel = self.panel_mut(side);
         panel.local_entries = Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
@@ -968,7 +1018,12 @@ impl SftpTabView {
                 // duplicate every row. The remaining kinds don't run as jobs
                 // (`Rename` / `Edit` / `Delete` / `Mkdir`), so record them
                 // directly.
-                if !matches!(kind, SftpTransferKind::Upload | SftpTransferKind::Download) {
+                if !matches!(
+                    kind,
+                    SftpTransferKind::Upload
+                        | SftpTransferKind::Download
+                        | SftpTransferKind::Navigate
+                ) {
                     let record = crate::views::sftp::TransferRecord {
                         kind,
                         success,
@@ -985,8 +1040,9 @@ impl SftpTabView {
                     }
                 }
                 let Some(ref ah) = app_handle else { return };
+                let perm_denied = !success && super::pane::is_sftp_permission_error(&message);
                 let _ = ah.update(cx, |app, cx| {
-                    let (title, message_notif, level, duration) = match (kind, success) {
+                    let (mut title, message_notif, level, duration) = match (kind, success) {
                         (SftpTransferKind::Download, true) => (
                             t!("sftp.notif_download_done_title").to_string(),
                             t!("sftp.notif_download_done_msg", message = message.as_str())
@@ -1058,7 +1114,18 @@ impl SftpTabView {
                             crate::components::notification::NotificationLevel::Danger,
                             std::time::Duration::from_secs(5),
                         ),
+                        (SftpTransferKind::Navigate, true) => return,
+                        (SftpTransferKind::Navigate, false) => (
+                            t!("sftp.notif_navigate_failed_title").to_string(),
+                            t!("sftp.notif_navigate_failed_msg", message = message.as_str())
+                                .to_string(),
+                            crate::components::notification::NotificationLevel::Danger,
+                            std::time::Duration::from_secs(5),
+                        ),
                     };
+                    if perm_denied {
+                        title = t!("sftp.notif_permission_denied_title").to_string();
+                    }
                     app.app_ctx.notifications.update(cx, |c, cx| {
                         c.show(
                             crate::components::notification::Notification::new(title)
@@ -1353,7 +1420,16 @@ impl SftpTabView {
             }
         } else {
             let path = panel.local_cwd.join(&name);
-            let _ = std::fs::create_dir(&path);
+            if let Err(err) = std::fs::create_dir(&path) {
+                tracing::warn!("local mkdir failed for {}: {err}", path.display());
+                self.notify_local_fs_error(
+                    t!("sftp.notif_mkdir_failed_title").to_string(),
+                    &path,
+                    &err,
+                    cx,
+                );
+            }
+            let panel = self.panel_mut(side);
             panel.local_entries =
                 Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
         }

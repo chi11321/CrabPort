@@ -3,16 +3,13 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_animation::animation::TransitionExt;
 use gpui_animation::transition::Transition as _;
 
 use crate::app::{CrabportApp, Tab, TabKind};
 use crate::color::*;
 use crate::components::button::Button;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
-use crate::motion::{
-    EASE_OUT, SPRING_SMOOTH, SPRING_TACTILE, duration_base, duration_drawer, duration_moderate,
-};
+use crate::motion::{EASE_OUT, SPRING_TACTILE, duration_base, duration_moderate};
 
 #[derive(Clone)]
 struct TabSlot {
@@ -261,6 +258,7 @@ fn render_animated_tab_slot(
 
     let tab_id = slot.id;
     let wrapper_id = ElementId::Name(format!("tab-wrapper-{tab_id}").into());
+    let inactive_border = ((bg_tab_bar() & 0x00FF_FFFF) << 8) | 0x00;
     let mut btn = Button::new(ElementId::Name(format!("tab-{tab_id}").into()))
         .tab()
         .selected(is_active)
@@ -269,15 +267,13 @@ fn render_animated_tab_slot(
         .child(slot.title.clone())
         .h_8()
         .w(px(base_w))
-        .when_else(
-            is_active,
-            |b| {
-                b.border_1()
-                    .border_color(input_border_hover())
-                    .font_weight(FontWeight::MEDIUM)
-            },
-            |b| b.border_0(),
-        )
+        .border_1()
+        .border_color(if is_active {
+            input_border_hover()
+        } else {
+            inactive_border
+        })
+        .when(is_active, |b| b.font_weight(FontWeight::MEDIUM))
         .px_2p5()
         .text_xs();
 
@@ -336,6 +332,7 @@ fn render_tab_chip(
         TabKind::Terminal => px(168.0),
     };
 
+    let inactive_border = ((bg_tab_bar() & 0x00FF_FFFF) << 8) | 0x00;
     let mut btn = Button::new(ElementId::Name(format!("tab-{}", tab.id).into()))
         .tab()
         .selected(is_active)
@@ -344,15 +341,13 @@ fn render_tab_chip(
         .child(tab.title.clone())
         .h_8()
         .w_full()
-        .when_else(
-            is_active,
-            |b| {
-                b.border_1()
-                    .border_color(input_border_hover())
-                    .font_weight(FontWeight::MEDIUM)
-            },
-            |b| b.border_0(),
-        )
+        .border_1()
+        .border_color(if is_active {
+            input_border_hover()
+        } else {
+            inactive_border
+        })
+        .when(is_active, |b| b.font_weight(FontWeight::MEDIUM))
         .px_2p5()
         .text_xs()
         .on_click(move |_e, _w, cx| {
@@ -382,27 +377,20 @@ pub fn render_tab_bar(
     handle: &Entity<CrabportApp>,
     tabs: &[Tab],
     active_tab_id: u64,
-    is_home: bool,
     on_close: Rc<dyn Fn(u64, &mut Window, &mut App) + 'static>,
 ) -> impl IntoElement {
     let h = handle.clone();
 
-    // On macOS the transparent titlebar reveals the native traffic-light
-    // buttons at the top-left; we reserve left padding so the tabs don't sit
-    // under them. The reserved space animates between a narrow (home view) and
-    // wide (terminal view) value so tabs slide smoothly when switching contexts.
-    // On Windows/Linux there are no native traffic lights overlapping the tab
-    // bar, so no left padding reservation is needed — tabs start flush at the
-    // left edge, and the terminal view needs no x-axis space reservation.
-    let pad_narrow = if cfg!(target_os = "macos") {
-        px(4.)
+    // The tab bar spans the full window width at the top of the app chrome:
+    // - On macOS, Home sits statically right next to the native traffic lights
+    //   (`left = 78px`) so switching between Home and Terminal/SFTP tabs never
+    //   slides the tab strip.
+    // - On Windows/Linux, a compact CrabPort brand icon sits flush at the far
+    //   left with Home directly beside it, also completely stationary.
+    let left_inset = if cfg!(target_os = "macos") {
+        px(78.0)
     } else {
-        px(0.)
-    };
-    let pad_wide = if cfg!(target_os = "macos") {
-        px(80.)
-    } else {
-        px(0.)
+        px(0.0)
     };
 
     // Width reserved on the right edge for the `+` button (and, on non-macOS,
@@ -419,6 +407,7 @@ pub fn render_tab_bar(
         .id("tabbar")
         .w_full()
         .h_11()
+        .flex_shrink_0()
         .bg(rgb(bg_tab_bar()))
         .border_b_1()
         .border_color(rgb(border()))
@@ -480,7 +469,7 @@ pub fn render_tab_bar(
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(pad_narrow)
+                .left(left_inset)
                 .right(right_reserve)
                 .flex()
                 .flex_row()
@@ -488,14 +477,38 @@ pub fn render_tab_bar(
                 .gap_1()
                 .py_1()
                 .pl_1()
-                .with_transition("tabbar-scroll")
-                .transition_when_else(
-                    is_home,
-                    duration_drawer(),
-                    SPRING_SMOOTH,
-                    move |el| el.left(pad_narrow),
-                    move |el| el.left(pad_wide),
-                )
+                // Compact brand logo on Windows/Linux pinned right before Home.
+                .when(cfg!(not(target_os = "macos")), |el| {
+                    el.child(
+                        div()
+                            .id("tabbar-brand-logo")
+                            .h_full()
+                            .pl_2()
+                            .pr_1p5()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .window_control_area(WindowControlArea::Drag)
+                            .occlude()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |_: &MouseDownEvent, window, _cx| {
+                                    crate::components::window_controls::start_window_move(window);
+                                },
+                            )
+                            .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, _| {
+                                if event.click_count == 2 {
+                                    crate::components::window_controls::toggle_maximize(window);
+                                }
+                            })
+                            .child(
+                                img("app-icon.png")
+                                    .size(px(20.0))
+                                    .rounded(px(5.0))
+                                    .flex_shrink_0(),
+                            ),
+                    )
+                })
                 // Always-left pinned Home tab + subtle vertical separator.
                 .when_some(home_tab, |el, tab| {
                     let is_active = tab.id == active_tab_id;

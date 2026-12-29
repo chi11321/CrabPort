@@ -1,10 +1,12 @@
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::transition::Transition;
 use parking_lot::Mutex;
 use rust_i18n::t;
 use tokio::sync::oneshot;
@@ -12,18 +14,19 @@ use tokio::sync::oneshot;
 use crabport_ssh::backend::{HostKeyInfo, HostKeyVerifier};
 use crabport_terminal::terminal::RemoteStatus;
 
-use std::time::Duration;
-
 use crate::color::{term_bg, term_fg, term_green, term_red, term_yellow};
 use crate::components::button::Button;
-use crate::motion::{EASE_OUT, EASE_STANDARD};
+use crate::motion::{EASE_FLUID, EASE_STANDARD, Spring};
 
 /// Gentle, unhurried fade-out for the SSH connecting screen once connected.
 /// Uses `EASE_STANDARD` (bell-shaped) instead of front-loaded `EASE_OUT` so
 /// opacity doesn't plunge to near-zero in the first 150ms.
 const OVERLAY_FADE_OUT: Duration = Duration::from_millis(360);
-/// Smooth log-line entrance duration (matched by `LOG_FADE_MS` in `terminal.rs`).
-const LOG_ROW_FADE_IN: Duration = Duration::from_millis(380);
+/// Smooth height-unfold duration when a new log row or action button appears.
+const LOG_ROW_HEIGHT_ENTER: Duration = Duration::from_millis(240);
+/// Crisp lightly-underdamped spring (`zeta ≈ 0.74`, ~3% tactile settle) for
+/// newly added connection log lines, status transitions, and the reconnect CTA.
+const SPRING_LOG_ROW: Spring = Spring::new(360.0, 28.0);
 
 /// A single log entry shown on the connection overlay.
 #[derive(Debug, Clone)]
@@ -310,6 +313,156 @@ pub fn host_key_alert_state(
 
 // ---- Connection Overlay Rendering ----
 
+struct RevealAnimState {
+    started_at: Instant,
+    measured_height: f32,
+    settled: bool,
+}
+
+/// Smooth height-unfold + spring slide-up + opacity reveal for newly appended
+/// connection-overlay rows (log entries and the disconnect Reconnect button).
+///
+/// Unfolding height from `0 → measured_height` ensures the vertically centered
+/// overlay column glides upward smoothly instead of snapping whenever a new
+/// log line arrives.
+#[derive(IntoElement)]
+struct AnimatedRevealBlock {
+    id: ElementId,
+    slide_px: f32,
+    child: AnyElement,
+}
+
+impl RenderOnce for AnimatedRevealBlock {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = ElementId::NamedChild(self.id.clone().into(), "__conn_reveal".into());
+        let state = window.use_keyed_state(key, cx, |_, _| RevealAnimState {
+            started_at: Instant::now(),
+            measured_height: 0.0,
+            settled: false,
+        });
+
+        if state.read(cx).settled {
+            return div().id(self.id).w_full().child(self.child).into_any_element();
+        }
+
+        let (started_at, measured_height) = {
+            let s = state.read(cx);
+            (s.started_at, s.measured_height)
+        };
+        let height_done = EASE_FLUID.is_finished(started_at, LOG_ROW_HEIGHT_ENTER);
+        let spring_done = SPRING_LOG_ROW.is_finished(started_at, Duration::ZERO);
+
+        if height_done && spring_done {
+            state.update(cx, |s, _| {
+                s.settled = true;
+            });
+            return div().id(self.id).w_full().child(self.child).into_any_element();
+        }
+
+        window.request_animation_frame();
+        let height_p = if height_done {
+            1.0
+        } else {
+            EASE_FLUID.run(started_at, LOG_ROW_HEIGHT_ENTER)
+        };
+        let spring_p = SPRING_LOG_ROW.run(started_at, Duration::ZERO);
+        let opacity = (spring_p * 1.15 - 0.1).clamp(0.0, 1.0);
+        let slide_y = (1.0 - spring_p) * self.slide_px;
+
+        let probe_state = state.clone();
+        let height_probe = canvas(
+            move |bounds, _window, cx| {
+                let h = f32::from(bounds.size.height);
+                if h > 0.0 {
+                    probe_state.update(cx, |s, _| {
+                        s.measured_height = h;
+                    });
+                }
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+
+        if height_done {
+            // Height reached 100%; release `overflow_hidden` so the final
+            // sub-pixel spring settle never gets clipped.
+            return div()
+                .id(self.id)
+                .relative()
+                .w_full()
+                .top(px(slide_y))
+                .opacity(opacity)
+                .child(self.child)
+                .into_any_element();
+        }
+
+        let target_h = (measured_height * height_p).max(0.0);
+        div()
+            .id(self.id)
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .h(px(target_h))
+            .child(
+                div()
+                    .relative()
+                    .top(px(slide_y))
+                    .w_full()
+                    .flex_shrink_0()
+                    .opacity(opacity)
+                    .child(height_probe)
+                    .child(self.child),
+            )
+            .into_any_element()
+    }
+}
+
+struct StatusPopState {
+    started_at: Instant,
+    settled: bool,
+}
+
+/// Subtle spring pop-in when the connection header flips between
+/// `Connecting…`, `Connected`, and `Connection failed`.
+#[derive(IntoElement)]
+struct AnimatedStatusHeader {
+    id: ElementId,
+    child: AnyElement,
+}
+
+impl RenderOnce for AnimatedStatusHeader {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = ElementId::NamedChild(self.id.into(), "__conn_status_pop".into());
+        let state = window.use_keyed_state(key, cx, |_, _| StatusPopState {
+            started_at: Instant::now(),
+            settled: false,
+        });
+
+        if state.read(cx).settled {
+            return self.child;
+        }
+
+        let started_at = state.read(cx).started_at;
+        if SPRING_LOG_ROW.is_finished(started_at, Duration::ZERO) {
+            state.update(cx, |s, _| {
+                s.settled = true;
+            });
+            return self.child;
+        }
+
+        window.request_animation_frame();
+        let p = SPRING_LOG_ROW.run(started_at, Duration::ZERO);
+        div()
+            .relative()
+            .top(px((1.0 - p) * 6.0))
+            .opacity(p.clamp(0.0, 1.0))
+            .child(self.child)
+            .into_any_element()
+    }
+}
+
 pub(crate) fn render_connection_overlay(
     overlay_visible: bool,
     is_fading_out: bool,
@@ -322,6 +475,12 @@ pub(crate) fn render_connection_overlay(
     if !overlay_visible {
         return div().into_any_element();
     }
+
+    let status_key = match status {
+        RemoteStatus::Connecting => "connecting",
+        RemoteStatus::Disconnected => "disconnected",
+        _ => "connected",
+    };
 
     div()
         .id(ElementId::Name(
@@ -350,10 +509,13 @@ pub(crate) fn render_connection_overlay(
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_6()
+                .gap_5()
+                .w_full()
                 .max_w(px(400.0))
-                .child(
-                    div()
+                .px_6()
+                .child(AnimatedStatusHeader {
+                    id: ElementId::Name(format!("conn-status-{}-{}", count, status_key).into()),
+                    child: div()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -374,53 +536,38 @@ pub(crate) fn render_connection_overlay(
                                     RemoteStatus::Disconnected => "Connection failed",
                                     _ => "Connected",
                                 }),
-                        ),
-                )
+                        )
+                        .into_any_element(),
+                })
                 .child(
-                    // Log list with a bottom gradient mask so entries appear to
-                    // emerge from / fade into the overlay background.
-                    div()
-                        .relative()
-                        .w_full()
-                        .child(div().flex().flex_col().gap_1().w_full().children(
-                            logs.iter().enumerate().map(|(idx, entry)| {
-                                let prefix = entry.level.prefix();
-                                let color = entry.level.color();
-                                let text = format!("{}{}", prefix, entry.message);
-                                let row_id =
-                                    ElementId::Name(format!("conn-log-{}-{}", count, idx).into());
-                                div()
-                                    .id(row_id.clone())
+                    // Log list: each newly pushed entry unfolds its height
+                    // (`0 -> natural_h`) with a subtle spring glide-up and
+                    // fade-in so previous rows smoothly make room instead of
+                    // snapping upward. Per-row vertical padding replaces a
+                    // parent `gap` so Frame 0 adds 0px height.
+                    div().flex().flex_col().w_full().children(
+                        logs.iter().enumerate().map(|(idx, entry)| {
+                            let prefix = entry.level.prefix();
+                            let color = entry.level.color();
+                            let text = format!("{}{}", prefix, entry.message);
+                            let row_id =
+                                ElementId::Name(format!("conn-log-{}-{}", count, idx).into());
+                            AnimatedRevealBlock {
+                                id: row_id,
+                                slide_px: 10.0,
+                                child: div()
+                                    .w_full()
+                                    .py(px(2.0))
                                     .flex()
                                     .flex_row()
                                     .items_start()
                                     .text_sm()
                                     .text_color(rgb(color))
-                                    .opacity(0.0)
-                                    .with_transition(row_id)
-                                    .transition_when_else(
-                                        true,
-                                        LOG_ROW_FADE_IN,
-                                        EASE_OUT,
-                                        |el| el.opacity(1.0),
-                                        |el| el.opacity(0.0),
-                                    )
                                     .child(text)
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(20.0))
-                                .bg(linear_gradient(
-                                    0.0,
-                                    linear_color_stop(rgb(term_bg()), 0.0).opacity(1.0),
-                                    linear_color_stop(rgb(term_bg()), 1.0).opacity(0.0),
-                                )),
-                        ),
+                                    .into_any_element(),
+                            }
+                        }),
+                    ),
                 )
                 .when(status == RemoteStatus::Disconnected, |el| {
                     let mut btn =
@@ -431,7 +578,17 @@ pub(crate) fn render_connection_overlay(
                     if let Some(cb) = on_reconnect {
                         btn = btn.on_click(move |e, w, a| cb(e, w, a));
                     }
-                    el.child(btn)
+                    el.child(AnimatedRevealBlock {
+                        id: ElementId::Name(format!("conn-reconnect-wrap-{}", count).into()),
+                        slide_px: 10.0,
+                        child: div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .pt_1()
+                            .child(btn)
+                            .into_any_element(),
+                    })
                 }),
         )
         .into_any_element()

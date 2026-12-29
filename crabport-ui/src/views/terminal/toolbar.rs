@@ -441,6 +441,7 @@ impl SftpProgressDisplay {
             SftpTransferKind::Edit => t!("sftp.progress.upload").to_string(),
             SftpTransferKind::Delete => t!("sftp.delete").to_string(),
             SftpTransferKind::Mkdir => t!("sftp.mkdir").to_string(),
+            SftpTransferKind::Navigate => t!("sftp.enter").to_string(),
         };
         let (stage_label, stage_color) = match p.stage {
             SftpTransferStage::Compress => {
@@ -461,6 +462,7 @@ impl SftpProgressDisplay {
             SftpTransferKind::Edit => "icons/terminal-toolbar/arrow-up-to-line.svg",
             SftpTransferKind::Delete => "icons/terminal-toolbar/arrow-up-to-line.svg",
             SftpTransferKind::Mkdir => "icons/terminal-toolbar/arrow-up-to-line.svg",
+            SftpTransferKind::Navigate => "icons/folder.svg",
         };
         let detail = truncate_path_middle(&p.message, 40);
         Self {

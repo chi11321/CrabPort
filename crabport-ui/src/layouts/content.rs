@@ -11,7 +11,6 @@ use crate::app::{CrabportApp, SidebarItem, Tab, TabKind};
 use crate::color::*;
 use crate::components::dialog::{AlertSeverity, AlertState};
 use crate::layouts::panel::{render_panel, render_panel_divider, render_panel_drag_canvas};
-use crate::layouts::tabbar::render_tab_bar;
 use crate::motion::{EASE_STANDARD, RADIUS_SM, duration_fast};
 use crate::views::panel::{MountedPanel, PanelKind};
 use crate::views::panel::ai::AiPanel;
@@ -145,12 +144,6 @@ pub fn render_content(
         .filter(|t| Some(t.host_id) == active_host_id)
         .cloned()
         .collect();
-    let handle_c = handle.clone();
-    let on_close: Rc<dyn Fn(u64, &mut Window, &mut App)> = Rc::new(move |id, _w, cx| {
-        handle_c.update(cx, |app, cx| {
-            app.close_active_pane_or_tab(id, cx);
-        });
-    });
 
     let view: AnyElement = match active_tab.map(|t| t.kind) {
         Some(TabKind::Home) => {
@@ -814,13 +807,6 @@ pub fn render_content(
         .bg(rgb(bg_base()))
         .flex()
         .flex_col()
-        .child(render_tab_bar(
-            handle,
-            tabs,
-            active_tab_id,
-            active_tab.map(|t| t.kind == TabKind::Home).unwrap_or(false),
-            on_close,
-        ))
         .child(
             div()
                 .flex_1()

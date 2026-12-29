@@ -814,6 +814,7 @@ impl TerminalView {
                             crabport_terminal::terminal::SftpTransferKind::Edit => "Edit",
                             crabport_terminal::terminal::SftpTransferKind::Delete => "Delete",
                             crabport_terminal::terminal::SftpTransferKind::Mkdir => "Mkdir",
+                            crabport_terminal::terminal::SftpTransferKind::Navigate => "Navigate",
                         };
                         overlay_c.lock().log(level, format!("{prefix}: {message}"));
                         // Clear the live progress indicator — the transfer

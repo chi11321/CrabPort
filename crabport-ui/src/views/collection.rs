@@ -94,13 +94,9 @@ pub(crate) fn header_action_button(
 }
 
 /// Shared header row for all full-page sidebar views (Sessions / Tunnels /
-/// Snippets / History) so title, count badge, action buttons, and height stay
+/// Snippets / History) so title, action buttons, and height stay
 /// pixel-identical across every page.
-pub(crate) fn render_page_header(
-    title: String,
-    count: usize,
-    actions: Vec<AnyElement>,
-) -> Div {
+pub(crate) fn render_page_header(title: String, actions: Vec<AnyElement>) -> Div {
     div()
         .flex()
         .flex_row()
@@ -115,25 +111,12 @@ pub(crate) fn render_page_header(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2p5()
                 .child(
                     div()
                         .text_lg()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(text_primary()))
                         .child(title),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(rgb(surface_hover()))
-                        .border_1()
-                        .border_color(rgb(border()))
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .child(count.to_string()),
                 ),
         )
         .child(
@@ -519,12 +502,8 @@ pub fn render_grouped_list<V: GroupedListView>(
         .flex_col()
         .relative()
         .child(page_bounds_probe)
-        // --- Header: title + count pill + action buttons ---
-        .child(render_page_header(
-            t!(V::TITLE_KEY).to_string(),
-            items.len(),
-            all_actions,
-        ))
+        // --- Header: title + action buttons ---
+        .child(render_page_header(t!(V::TITLE_KEY).to_string(), all_actions))
         // --- Separator ---
         .child(render_page_separator())
         // --- List (or empty state) ---

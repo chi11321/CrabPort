@@ -262,7 +262,6 @@ impl Render for HistoryView {
             // --- Header: matches Sessions / Tunnels / Snippets pixel-for-pixel ---
             .child(render_page_header(
                 t!("sidebar.history").to_string(),
-                count,
                 header_actions,
             ))
             // --- Separator ---

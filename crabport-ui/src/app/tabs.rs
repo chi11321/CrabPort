@@ -155,9 +155,14 @@ impl CrabportApp {
                 // into history on its next render.
                 let _ = transfers_for_history.update(cx, |_, cx| cx.notify());
                 // Uploads / downloads are recorded by the transfer center
-                // when it retires their job; only the non-job operations
-                // (rename / edit / delete / mkdir) need a record here.
-                if !matches!(kind, SftpTransferKind::Upload | SftpTransferKind::Download) {
+                // when it retires their job; directory navigation failures
+                // only surface as toasts, not transfer-history records.
+                if !matches!(
+                    kind,
+                    SftpTransferKind::Upload
+                        | SftpTransferKind::Download
+                        | SftpTransferKind::Navigate
+                ) {
                     let record = crate::views::sftp::TransferRecord {
                         kind,
                         success,
@@ -169,8 +174,10 @@ impl CrabportApp {
                     };
                     let _ = transfers_for_history.update(cx, |c, cx| c.push(record, cx));
                 }
+                let perm_denied =
+                    !success && crate::views::sftp::pane::is_sftp_permission_error(&message);
                 let _ = app_handle.update(cx, |app, cx| {
-                    let (title, message_notif, level, duration) = match (kind, success) {
+                    let (mut title, message_notif, level, duration) = match (kind, success) {
                         (SftpTransferKind::Download, true) => (
                             t!("sftp.notif_download_done_title").to_string(),
                             t!("sftp.notif_download_done_msg", message = message.as_str())
@@ -246,7 +253,19 @@ impl CrabportApp {
                             NotificationLevel::Danger,
                             std::time::Duration::from_secs(5),
                         ),
+                        // Navigate: only failures (e.g. permission denied) toast.
+                        (SftpTransferKind::Navigate, true) => return,
+                        (SftpTransferKind::Navigate, false) => (
+                            t!("sftp.notif_navigate_failed_title").to_string(),
+                            t!("sftp.notif_navigate_failed_msg", message = message.as_str())
+                                .to_string(),
+                            NotificationLevel::Danger,
+                            std::time::Duration::from_secs(5),
+                        ),
                     };
+                    if perm_denied {
+                        title = t!("sftp.notif_permission_denied_title").to_string();
+                    }
                     app.app_ctx.notifications.update(cx, |c, cx| {
                         c.show(
                             Notification::new(title)

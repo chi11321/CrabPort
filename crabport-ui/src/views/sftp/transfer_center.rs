@@ -760,6 +760,7 @@ fn kind_icon(kind: SftpTransferKind) -> (&'static str, u32) {
         SftpTransferKind::Edit => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_green()),
         SftpTransferKind::Delete => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_red()),
         SftpTransferKind::Mkdir => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_yellow()),
+        SftpTransferKind::Navigate => ("icons/folder.svg", term_red()),
     }
 }
 

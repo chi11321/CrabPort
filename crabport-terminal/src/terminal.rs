@@ -146,6 +146,10 @@ pub enum SftpTransferKind {
     /// Create a directory. Success is silent (the next directory refresh
     /// surfaces the new folder); failure shows "mkdir failed".
     Mkdir,
+    /// Directory navigation / listing (`canonicalize` + `read_dir`). Only
+    /// failures (e.g. permission denied on a restricted folder) surface a
+    /// toast notification.
+    Navigate,
 }
 
 /// A coarse stage in the gzip/tmp staging flow used by SFTP transfers.

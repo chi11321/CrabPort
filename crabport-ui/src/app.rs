@@ -14,6 +14,7 @@ pub use context::AppCtx;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
@@ -28,6 +29,7 @@ use crate::components::notification::{NotificationController, NotificationPositi
 use crate::layouts::command_palette::{CommandView, ConnectionType};
 use crate::layouts::panel::PanelDrag;
 use crate::layouts::sidebar::render_sidebar;
+use crate::layouts::tabbar::render_tab_bar;
 use crate::views::groups::GroupFormState;
 use crate::views::sessions::ConnectionFormState;
 use crate::views::sessions::ConnectionHost;
@@ -623,25 +625,45 @@ impl Render for CrabportApp {
             }
         }
 
+        let handle_for_close = handle.clone();
+        let on_tab_close: Rc<dyn Fn(u64, &mut Window, &mut App)> = Rc::new(move |id, _w, cx| {
+            handle_for_close.update(cx, |app, cx| {
+                app.close_active_pane_or_tab(id, cx);
+            });
+        });
+
         // ---- Root ----
-        // On macOS the window background is a vibrancy layer (see
-        // `open_main_window`). The root paints nothing here so the vibrancy
-        // reads through; each opaque surface (content area, tab bar, dialogs)
-        // supplies its own `opaque_base_bg()` to mask vibrancy where it isn't
-        // wanted. Only the sidebar paints a translucent tint so vibrancy shows
-        // there alone.
+        // Full-width top titlebar / tab bar spans edge-to-edge so the pinned
+        // Home tab stays anchored next to the macOS traffic lights (or the
+        // Windows/Linux app logo) with zero horizontal slide when switching
+        // tabs. The Home navigation sidebar slides smoothly beneath it.
         div()
             .id("app-root")
             .size_full()
             .when(cfg!(not(target_os = "macos")), |el| el.bg(rgb(bg_base())))
             .flex()
-            .flex_row()
+            .flex_col()
             .key_context("App")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::toggle_command))
-            // -- Sidebar --
-            .child(render_sidebar(self.sidebar_item, show_sidebar, &handle))
-            .child(content)
+            // -- Full-width top tab bar --
+            .child(render_tab_bar(
+                &handle,
+                &self.tabs,
+                self.active_tab_id,
+                on_tab_close,
+            ))
+            // -- Main body: Home sidebar + active content --
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(render_sidebar(self.sidebar_item, show_sidebar, &handle))
+                    .child(content),
+            )
             // -- Command palette --
             .child(self.app_ctx.command_palette.clone())
             // -- Global alert dialog (host-key prompts, etc.) --

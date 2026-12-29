@@ -33,10 +33,11 @@ use super::helpers::{
     trigger_upload_from_local,
 };
 use super::pane::{
-    SFTP_ROW_HEIGHT, apply_selection_click, build_entry_rows, cmp_dirs_first, cmp_remote_listing,
-    file_row_visuals, join_remote_path, open_host_selector_handler, other_side,
-    panel_drag_over_tracker, remote_target_path, render_drag_exit_canvas, render_scrollbar_overlay,
-    render_sftp_mkdir_row, render_sftp_status_footer, tab_id_prefix,
+    SFTP_ROW_HEIGHT, SftpDirTransition, SftpPathHighlight, apply_selection_click, build_entry_rows,
+    cmp_dirs_first, cmp_remote_listing, file_row_visuals, join_remote_path,
+    open_host_selector_handler, other_side, panel_drag_over_tracker, remote_target_path,
+    render_drag_exit_canvas, render_scrollbar_overlay, render_sftp_mkdir_row,
+    render_sftp_parent_row, render_sftp_status_footer, tab_id_prefix,
 };
 use super::view::{PanelHost, SftpTabView};
 
@@ -293,32 +294,7 @@ impl SftpTabView {
         let can_go_up = parent_dir.is_some();
 
         let id_prefix = tab_id_prefix(side);
-
-        let up_btn = {
-            let entity_up = entity.clone();
-            let parent_dir = parent_dir.clone();
-            let btn = scaffold::panel_icon_button(
-                format!("{id_prefix}-up-btn"),
-                24.0,
-                true,
-                "icons/arrow-left.svg",
-                "sftp.enter",
-                tooltip_ctrl.clone(),
-                move |_e, w, cx| {
-                    if let Some(ref parent) = parent_dir {
-                        let _ = entity_up.update(cx, |view, cx| {
-                            view.local_navigate(side, parent.clone(), cx);
-                            view.release_panel_focus(side, Some(w), cx);
-                        });
-                    }
-                },
-            );
-            if can_go_up {
-                btn.into_any_element()
-            } else {
-                div().opacity(0.35).child(btn).into_any_element()
-            }
-        };
+        let local_cwd_str = local_cwd.to_string_lossy().into_owned();
 
         let refresh_btn = {
             let entity_refresh = entity.clone();
@@ -366,24 +342,28 @@ impl SftpTabView {
                         entity,
                         side,
                     ))
-                    .child(up_btn)
-                    .child(
-                        div().flex_1().min_w_0().when_some(path_input.clone(), |el, input| {
-                            el.child(
-                                StyledInput::new(
-                                    SharedString::from(format!("{id_prefix}-path")),
-                                    input,
+                    .child(SftpPathHighlight::new(
+                        SharedString::from(format!("{id_prefix}-local-path-flash")),
+                        local_cwd_str.clone(),
+                        div()
+                            .w_full()
+                            .when_some(path_input.clone(), |el, input| {
+                                el.child(
+                                    StyledInput::new(
+                                        SharedString::from(format!("{id_prefix}-path")),
+                                        input,
+                                    )
+                                    .xsmall()
+                                    .prefix(
+                                        svg()
+                                            .path("icons/folder.svg")
+                                            .size(px(12.0))
+                                            .text_color(rgb(term_blue())),
+                                    ),
                                 )
-                                .xsmall()
-                                .prefix(
-                                    svg()
-                                        .path("icons/folder.svg")
-                                        .size(px(12.0))
-                                        .text_color(rgb(term_blue())),
-                                ),
-                            )
-                        }),
-                    )
+                            })
+                            .into_any_element(),
+                    ))
                     .child(refresh_btn)
                     // Ellipsis overflow menu: refresh / new folder /
                     // toggle hidden / close panel.
@@ -404,6 +384,24 @@ impl SftpTabView {
             // scrollbar (absolute top_0..bottom_0 inside the container
             // below) only spans the file-list area, not the header.
             .child(render_column_header(id_prefix))
+            // Pinned parent-directory row (`..`) fixed above the scrolling list.
+            .child({
+                let entity_up = entity.clone();
+                let parent_dir = parent_dir.clone();
+                render_sftp_parent_row(
+                    SharedString::from(format!("{id_prefix}-local-parent-row")),
+                    local_cwd_str.clone(),
+                    can_go_up,
+                    move |w, cx| {
+                        if let Some(ref parent) = parent_dir {
+                            let _ = entity_up.update(cx, |view, cx| {
+                                view.local_navigate(side, parent.clone(), cx);
+                                view.release_panel_focus(side, Some(w), cx);
+                            });
+                        }
+                    },
+                )
+            })
             // Inline "new folder" input — shown above the list when the
             // user has triggered "new folder" from the ellipsis menu.
             // Press Enter to commit, click away / Esc to cancel.
@@ -459,7 +457,9 @@ impl SftpTabView {
                         &entity_for_list,
                         side,
                     ))
-                    .child(
+                    .child(SftpDirTransition::new(
+                        SharedString::from(format!("{id_prefix}-local-dir-nav")),
+                        local_cwd_str,
                         v_virtual_list(
                             cx.entity(),
                             SharedString::from(format!("{id_prefix}-entries")),
@@ -695,15 +695,30 @@ impl SftpTabView {
                                                                             confirm_label: t!("sftp.delete_confirm").to_string().into(),
                                                                             cancel_label: t!("terminal.host_key_cancel").to_string().into(),
                                                                             on_confirm: Some(Rc::new(move |w, cx| {
+                                                                                let mut first_err: Option<(std::path::PathBuf, std::io::Error)> = None;
                                                                                 for (_, _, p) in &to_delete {
                                                                                     let path = std::path::PathBuf::from(p);
-                                                                                    if path.is_dir() {
-                                                                                        let _ = std::fs::remove_dir_all(&path);
+                                                                                    let res = if path.is_dir() {
+                                                                                        std::fs::remove_dir_all(&path)
                                                                                     } else {
-                                                                                        let _ = std::fs::remove_file(&path);
+                                                                                        std::fs::remove_file(&path)
+                                                                                    };
+                                                                                    if let Err(err) = res {
+                                                                                        tracing::warn!("local delete failed for {}: {err}", path.display());
+                                                                                        if first_err.is_none() {
+                                                                                            first_err = Some((path, err));
+                                                                                        }
                                                                                     }
                                                                                 }
                                                                                 let _ = entity_for_clear.update(cx, |view, cx| {
+                                                                                    if let Some((path, err)) = first_err {
+                                                                                        view.notify_local_fs_error(
+                                                                                            t!("sftp.notif_delete_failed_title").to_string(),
+                                                                                            &path,
+                                                                                            &err,
+                                                                                            cx,
+                                                                                        );
+                                                                                    }
                                                                                     let panel = view.panel_mut(side);
                                                                                     panel.local_entries =
                                                                                         SftpTabView::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
@@ -766,8 +781,9 @@ impl SftpTabView {
                                     .collect::<Vec<_>>()
                             },
                         )
-                        .track_scroll(&scroll_handle),
-                    )
+                        .track_scroll(&scroll_handle)
+                        .into_any_element(),
+                    ))
                     .child(render_scrollbar_overlay(
                         SharedString::from(format!("{id_prefix}-scrollbar")),
                         &scroll_handle,
@@ -792,7 +808,11 @@ impl SftpTabView {
                     }),
             )
             // Ghostty-style status footer matching the right-hand SFTP panel.
-            .child(render_sftp_status_footer(entry_count, selected_count))
+            .child(render_sftp_status_footer(
+                SharedString::from(format!("{id_prefix}-local-footer")),
+                entry_count,
+                selected_count,
+            ))
     }
 
     // -----------------------------------------------------------------------
@@ -872,32 +892,6 @@ impl SftpTabView {
         let cwd_str = cwd.as_deref().map(String::as_str).unwrap_or("/");
         let can_go_up = cwd_str != "/" && !cwd_str.is_empty();
 
-        let up_btn = on_navigate.clone().map(|cb| {
-            let parent = remote_target_path(cwd_str, "..");
-            let entity_up = entity.clone();
-            let btn = scaffold::panel_icon_button(
-                format!("{id_prefix}-up-btn"),
-                24.0,
-                true,
-                "icons/arrow-left.svg",
-                "sftp.enter",
-                tooltip_ctrl.clone(),
-                move |_e, w, cx| {
-                    if can_go_up {
-                        cb(parent.clone(), cx);
-                        let _ = entity_up.update(cx, |view, cx| {
-                            view.release_panel_focus(side, Some(w), cx);
-                        });
-                    }
-                },
-            );
-            if can_go_up {
-                btn.into_any_element()
-            } else {
-                div().opacity(0.35).child(btn).into_any_element()
-            }
-        });
-
         let refresh_btn = {
             let entity_refresh = entity.clone();
             scaffold::panel_refresh_button(
@@ -968,24 +962,28 @@ impl SftpTabView {
                         entity,
                         side,
                     ))
-                    .when_some(up_btn, |el, b| el.child(b))
-                    .child(
-                        div().flex_1().min_w_0().when_some(path_input.clone(), |el, input| {
-                            el.child(
-                                StyledInput::new(
-                                    SharedString::from(format!("{id_prefix}-path")),
-                                    input,
+                    .child(SftpPathHighlight::new(
+                        SharedString::from(format!("{id_prefix}-remote-path-flash")),
+                        cwd_str.to_string(),
+                        div()
+                            .w_full()
+                            .when_some(path_input.clone(), |el, input| {
+                                el.child(
+                                    StyledInput::new(
+                                        SharedString::from(format!("{id_prefix}-path")),
+                                        input,
+                                    )
+                                    .xsmall()
+                                    .prefix(
+                                        svg()
+                                            .path("icons/folder.svg")
+                                            .size(px(12.0))
+                                            .text_color(rgb(term_blue())),
+                                    ),
                                 )
-                                .xsmall()
-                                .prefix(
-                                    svg()
-                                        .path("icons/folder.svg")
-                                        .size(px(12.0))
-                                        .text_color(rgb(term_blue())),
-                                ),
-                            )
-                        }),
-                    )
+                            })
+                            .into_any_element(),
+                    ))
                     .child(refresh_btn)
                     .when_some(upload_btn, |el, b| el.child(b))
                     // Ellipsis overflow menu: download / upload / refresh /
@@ -1007,6 +1005,24 @@ impl SftpTabView {
             // scrollbar (absolute top_0..bottom_0 inside the container
             // below) only spans the file-list area, not the header.
             .child(render_column_header(id_prefix))
+            // Pinned parent-directory row (`..`) fixed above the scrolling list.
+            .when_some(on_navigate.clone(), |el, cb| {
+                let parent = remote_target_path(cwd_str, "..");
+                let entity_up = entity.clone();
+                el.child(render_sftp_parent_row(
+                    SharedString::from(format!("{id_prefix}-remote-parent-row")),
+                    cwd_str.to_string(),
+                    can_go_up,
+                    move |w, cx| {
+                        if can_go_up {
+                            cb(parent.clone(), cx);
+                            let _ = entity_up.update(cx, |view, cx| {
+                                view.release_panel_focus(side, Some(w), cx);
+                            });
+                        }
+                    },
+                ))
+            })
             // Inline "new folder" input — shown above the list when the
             // user has triggered "new folder" from the ellipsis menu.
             // Press Enter to commit, click away / Esc to cancel.
@@ -1151,7 +1167,9 @@ impl SftpTabView {
                     .when_some(terminal_entity.clone(), |el, term| {
                         el.child(div().w_0().h_0().overflow_hidden().child(term))
                     })
-                    .child(
+                    .child(SftpDirTransition::new(
+                        SharedString::from(format!("{id_prefix}-remote-dir-nav")),
+                        cwd_str.to_string(),
                         v_virtual_list(
                             cx.entity(),
                             SharedString::from(format!("{id_prefix}-entries")),
@@ -1557,8 +1575,9 @@ impl SftpTabView {
                                     .collect::<Vec<_>>()
                             },
                         )
-                        .track_scroll(&scroll_handle),
-                    )
+                        .track_scroll(&scroll_handle)
+                        .into_any_element(),
+                    ))
                     .child(render_scrollbar_overlay(
                         SharedString::from(format!("{id_prefix}-scrollbar")),
                         &scroll_handle,
@@ -1635,6 +1654,10 @@ impl SftpTabView {
                             })
                     )
                     // Ghostty-style status footer matching the right-hand SFTP panel.
-                    .child(render_sftp_status_footer(entry_count, selected_count))
+                    .child(render_sftp_status_footer(
+                        SharedString::from(format!("{id_prefix}-remote-footer")),
+                        entry_count,
+                        selected_count,
+                    ))
     }
 }

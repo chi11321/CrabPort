@@ -1,135 +1,331 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::Presence;
+use rust_i18n::t;
 
-use crate::app::SidebarItem;
+use crate::app::{CrabportApp, SidebarItem};
+use crate::app_state::AppState;
 use crate::color::*;
-use crate::components::button::Button;
-use crate::motion::{SPRING_SMOOTH, content_follow, duration_drawer};
+use crate::components::list_row::mono_font;
+use crate::motion::{
+    EASE_STANDARD, RADIUS_MD, SPRING_SMOOTH, SPRING_TACTILE, content_follow, duration_drawer,
+    duration_fast, duration_moderate,
+};
+use crate::windows::AuxWindowKind;
+
+/// Resting width of the Home navigation sidebar in pixels.
+const SIDEBAR_WIDTH: f32 = 196.0;
+
+/// Animated active left accent pill for a primary sidebar navigation item.
+#[derive(IntoElement)]
+struct ActiveNavPill {
+    id: ElementId,
+    active: bool,
+}
+
+impl RenderOnce for ActiveNavPill {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let sample = Presence::new(self.id, self.active, duration_moderate(), SPRING_TACTILE)
+            .sample(window, cx);
+        if !sample.is_mounted() {
+            return div().absolute().size_0().into_any_element();
+        }
+        let p = sample.progress;
+        let h = (16.0 * p).max(2.0);
+        div()
+            .absolute()
+            .left(px(1.0))
+            .top(px((36.0 - h) * 0.5))
+            .w(px(3.0))
+            .h(px(h))
+            .rounded_full()
+            .bg(rgb(term_blue()))
+            .opacity(p)
+            .into_any_element()
+    }
+}
+
+fn section_label(label: impl Into<SharedString>) -> Div {
+    div()
+        .px_2p5()
+        .pb_1()
+        .text_color(rgb(text_muted()))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .opacity(0.65)
+        .whitespace_nowrap()
+        .child(label.into())
+}
+
+fn render_nav_item(
+    item: SidebarItem,
+    is_selected: bool,
+    show: bool,
+    handle: &Entity<CrabportApp>,
+) -> impl IntoElement {
+    let h = handle.clone();
+    let row_id = ElementId::Name(format!("sidebar-{item:?}").into());
+    let pill_id = ElementId::Name(format!("sidebar-pill-{item:?}").into());
+    let rest_bg = rgba((surface_hover() << 8) | 0x00);
+    let selected_bg = rgb(surface_active());
+    let hover_bg = rgb(surface_hover());
+
+    div()
+        .id(row_id.clone())
+        .relative()
+        .w_full()
+        .h_9()
+        .px_2p5()
+        .rounded(RADIUS_MD)
+        .bg(if is_selected { selected_bg } else { rest_bg })
+        .flex()
+        .flex_row()
+        .items_center()
+        .cursor_pointer()
+        .on_click(move |_e, _w, cx| {
+            h.update(cx, |app, cx| {
+                app.sidebar_item = item;
+                cx.notify();
+            });
+        })
+        .with_transition(row_id)
+        .transition_when_else(
+            is_selected,
+            duration_fast(),
+            EASE_STANDARD,
+            move |el| el.bg(selected_bg),
+            move |el| el.bg(rest_bg),
+        )
+        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+            if is_selected {
+                el.bg(selected_bg)
+            } else if *hovered {
+                el.bg(hover_bg)
+            } else {
+                el.bg(rest_bg)
+            }
+        })
+        .child(ActiveNavPill {
+            id: pill_id,
+            active: is_selected,
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .min_w_0()
+                .child(
+                    svg()
+                        .path(item.icon())
+                        .size(px(15.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(if is_selected {
+                            term_blue()
+                        } else {
+                            text_muted()
+                        })),
+                )
+                .child(content_follow(
+                    ElementId::Name(format!("sidebar-label-{item:?}").into()),
+                    show,
+                    px(0.0),
+                    div()
+                        .text_sm()
+                        .when(is_selected, |el| el.font_weight(FontWeight::MEDIUM))
+                        .text_color(rgb(if is_selected {
+                            text_primary()
+                        } else {
+                            text_muted()
+                        }))
+                        .whitespace_nowrap(),
+                    item.label(),
+                )),
+        )
+}
+
+fn render_action_row(
+    id: &'static str,
+    icon: &'static str,
+    icon_color: u32,
+    label: String,
+    trailing: Option<String>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let row_id = ElementId::Name(id.into());
+    let rest_bg = rgba((surface_hover() << 8) | 0x00);
+    let hover_bg = rgb(surface_hover());
+
+    div()
+        .id(row_id.clone())
+        .w_full()
+        .h_8()
+        .px_2p5()
+        .rounded(RADIUS_MD)
+        .bg(rest_bg)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .cursor_pointer()
+        .on_click(on_click)
+        .with_transition(row_id)
+        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+            if *hovered {
+                el.bg(hover_bg)
+            } else {
+                el.bg(rest_bg)
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .min_w_0()
+                .child(
+                    svg()
+                        .path(icon)
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(icon_color)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(text_muted()))
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
+        )
+        .when_some(trailing, |el, badge| {
+            el.child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(10.0))
+                    .text_color(rgb(text_muted()))
+                    .opacity(0.65)
+                    .flex_shrink_0()
+                    .child(badge),
+            )
+        })
+}
 
 pub fn render_sidebar(
     selected: SidebarItem,
     show: bool,
-    handle: &Entity<crate::app::CrabportApp>,
+    handle: &Entity<CrabportApp>,
 ) -> impl IntoElement {
+    let h_term = handle.clone();
+    let h_sftp = handle.clone();
+
     div()
         .id("sidebar-container")
         .h_full()
         .flex_shrink_0()
         .overflow_x_hidden()
-        .w(px(180.0))
+        .w(px(SIDEBAR_WIDTH))
         .with_transition("sidebar-container")
         .transition_when_else(
             show,
             duration_drawer(),
             SPRING_SMOOTH,
-            |el| el.w(px(180.0)),
+            |el| el.w(px(SIDEBAR_WIDTH)),
             |el| el.w_0(),
         )
         .child(
             div()
+                .w(px(SIDEBAR_WIDTH))
                 .h_full()
                 .border_r_1()
                 .border_color(rgb(border()))
                 .bg(sidebar_bg_color())
                 .flex()
                 .flex_col()
-                // macOS reserves the top 44px for the native traffic lights;
-                // on Windows/Linux the brand header sits flush at the top at
-                // exact 44px height (`h_11`) so its bottom border forms one
-                // continuous hairline with the top tab bar.
-                .when_else(
-                    cfg!(target_os = "macos"),
-                    |el| el.pt(px(44.0)),
-                    |el| {
-                        el.child(content_follow(
-                            "sidebar-wordmark-fade",
-                            show,
-                            px(-2.0),
-                            div(),
-                            wordmark_header(),
-                        ))
-                    },
-                )
+                // Primary Workspace navigation with active accent pills.
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .px_2()
-                        .pt_2()
+                        .pt_3()
                         .gap_1()
+                        .child(section_label(t!("sidebar.section_workspace").to_string()))
                         .children(SidebarItem::all().map(|item| {
-                            let is_selected = item == selected;
-                            let h = handle.clone();
-                            Button::new(ElementId::Name(format!("sidebar-{item:?}").into()))
-                                .tab()
-                                // Overide the .tab() default bg with the vibrancy-aware color:
-                                // fully transparent on macOS so the sidebar 毛玻璃 reads
-                                // through the button; hover / selected keep their colors.
-                                .bg(tab_btn_bg_color())
-                                .bg_selected(surface_active())
-                                .selected(is_selected)
-                                .icon(item.icon())
-                                .child(content_follow(
-                                    ElementId::Name(format!("sidebar-label-{item:?}").into()),
-                                    show,
-                                    px(0.0),
-                                    div().whitespace_nowrap(),
-                                    item.label(),
-                                ))
-                                .on_click(move |_e, _w, cx| {
-                                    h.update(cx, |app, _| {
-                                        app.sidebar_item = item;
-                                    });
-                                })
-                                .h_8()
-                                .border_0()
-                                .px_2p5()
-                                .text_sm()
+                            render_nav_item(item, item == selected, show, handle)
                         })),
+                )
+                // Secondary Quick Launch shortcuts.
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px_2()
+                        .pt_5()
+                        .gap_0p5()
+                        .child(section_label(t!("sidebar.section_quick_launch").to_string()))
+                        .child(render_action_row(
+                            "sidebar-quick-local-term",
+                            "icons/square-terminal.svg",
+                            term_green(),
+                            t!("sidebar.local_terminal").to_string(),
+                            None,
+                            move |_e, _w, cx| {
+                                h_term.update(cx, |app, cx| {
+                                    app.add_tab(cx);
+                                });
+                            },
+                        ))
+                        .child(render_action_row(
+                            "sidebar-quick-sftp",
+                            "icons/folder.svg",
+                            term_blue(),
+                            t!("sidebar.sftp_browser").to_string(),
+                            None,
+                            move |_e, _w, cx| {
+                                h_sftp.update(cx, |app, cx| {
+                                    app.activate_tab(1);
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                )
+                // Flexible airy spacer anchoring utility links at the bottom.
+                .child(div().flex_1())
+                // Bottom utility footer: Settings & About + version tag.
+                .child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(border()))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(render_action_row(
+                            "sidebar-footer-settings",
+                            "icons/settings.svg",
+                            text_muted(),
+                            t!("sidebar.settings").to_string(),
+                            None,
+                            |_e, _w, cx| {
+                                AppState::focus_or_open(AuxWindowKind::Settings, cx);
+                            },
+                        ))
+                        .child(render_action_row(
+                            "sidebar-footer-about",
+                            "icons/info.svg",
+                            text_muted(),
+                            t!("sidebar.about").to_string(),
+                            Some(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                            |_e, _w, cx| {
+                                AppState::focus_or_open(AuxWindowKind::About, cx);
+                            },
+                        )),
                 ),
-        )
-}
-
-/// Compact app brand header at the top of the sidebar (Windows/Linux only).
-///
-/// Exact 44px height (`h_11`) + `border_b_1()` so its bottom hairline aligns
-/// pixel-for-pixel with the top tab bar, showing the real app icon (`img`) +
-/// crisp `CrabPort` title, and doubling as a native window-drag region.
-fn wordmark_header() -> impl IntoElement {
-    div()
-        .id("sidebar-wordmark")
-        .w_full()
-        .h_11()
-        .px_3()
-        .border_b_1()
-        .border_color(rgb(border()))
-        .flex()
-        .items_center()
-        .gap_2()
-        .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, _cx| {
-            crate::components::window_controls::start_window_move(window);
-        })
-        .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, _| {
-            if event.click_count == 2 {
-                crate::components::window_controls::toggle_maximize(window);
-            }
-        })
-        .when(cfg!(not(target_os = "macos")), |el| {
-            el.window_control_area(WindowControlArea::Drag).occlude()
-        })
-        .child(
-            img("app-icon.png")
-                .size(px(20.0))
-                .rounded(px(5.0))
-                .flex_shrink_0(),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(text_primary()))
-                .whitespace_nowrap()
-                .child("CrabPort"),
         )
 }
