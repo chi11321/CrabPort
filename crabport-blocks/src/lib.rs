@@ -36,7 +36,7 @@ pub use available::{
 pub use bridge::{BlockAiBridge, BlockAiSummary, PendingExternalBlock};
 pub use completion::{
     CompletionContext, CompletionEngine, CompletionItem, CompletionKind, CompletionResult,
-    RemoteEntryHint, build_remote_ls_command, parse_ls_1ap_output, resolve_remote_dir,
+    RemoteEntryHint, SnippetHint, build_remote_ls_command, parse_ls_1ap_output, resolve_remote_dir,
 };
 pub use engine::{BlockEngine, BlockEnginePrefs, MAX_BLOCKS, MAX_LINES_PER_BLOCK};
 pub use links::{

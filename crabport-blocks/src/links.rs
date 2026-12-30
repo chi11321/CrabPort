@@ -451,15 +451,22 @@ impl<'a> LinkDetector<'a> {
     }
 
     fn try_resolve_colon_location(&mut self, cand: &str) -> Option<(usize, PathBuf, bool)> {
-        // Avoid treating Windows drive colon (`C:\...`) as a `:line` separator.
-        let min_colon_idx = if starts_with_windows_drive(cand) { 2 } else { 1 };
+        // Avoid treating Windows drive colon (`C:\...`) as a `:line` separator,
+        // and never slice `cand` at a raw byte index inside a multi-byte UTF-8
+        // character (e.g. CJK tokens like `网络: 已连接`).
+        let first_char_len = cand.chars().next().map_or(0, char::len_utf8);
+        let min_colon_idx = if starts_with_windows_drive(cand) {
+            2
+        } else {
+            first_char_len
+        };
         let bytes = cand.as_bytes();
 
         // Walk colons from left to right looking for `<existing-path>:<digits>...`
         // (handles both `src/main.rs:42:10` and `rg`'s `src/main.rs:42:fn_name`).
         let mut search_from = min_colon_idx;
         while search_from < bytes.len() {
-            let Some(rel) = cand[search_from..].find(':') else {
+            let Some(rel) = bytes[search_from..].iter().position(|&b| b == b':') else {
                 break;
             };
             let colon_idx = search_from + rel;
@@ -935,6 +942,23 @@ mod tests {
                 is_dir: false,
             }
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handles_cjk_tokens_with_colons_without_utf8_boundary_panic() {
+        let root = make_temp_tree("cjk");
+        let root_str = root.to_string_lossy().to_string();
+        let text = "网络: 已连接\n错误:12:3\n提示：无路径\nsrc/main.rs:10";
+        let ctx = LinkDetectContext {
+            is_local: true,
+            base_cwd: Some(&root_str),
+            local_home: None,
+        };
+        let links = detect_output_links(text, &[], &ctx);
+        assert_eq!(links.len(), 1);
+        assert_eq!(&text[links[0].range.clone()], "src/main.rs:10");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 use crate::available::AvailableCommands;
 use crate::spec::{CompletionCatalog, PathCompletionMode, global_catalog};
 
-const MAX_COMPLETIONS: usize = 8;
-const MAX_PER_GROUP_WHEN_BOTH_EXCEED: usize = 4;
+const DEFAULT_VISIBLE_COMPLETIONS: usize = 8;
+const MAX_PER_GROUP_IN_FIRST_PAGE: usize = 4;
+const MAX_TOTAL_COMPLETIONS: usize = 512;
 const LOCAL_DIR_CACHE_TTL: Duration = Duration::from_secs(2);
 const REMOTE_DIR_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -31,10 +32,20 @@ const REMOTE_DIR_CACHE_TTL: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionKind {
     History,
+    Snippet,
     Command,
     Subcommand,
     Directory,
     File,
+}
+
+/// One saved code snippet passed into [`CompletionContext`] so snippets can be
+/// matched by either their display name or their command text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnippetHint {
+    pub name: String,
+    pub command: String,
+    pub favorite: bool,
 }
 
 /// One remote directory entry supplied by SFTP or an async `ls -1Ap` probe.
@@ -50,6 +61,8 @@ pub struct CompletionContext<'a> {
     pub session_commands: &'a [String],
     /// Global/tab history entries (most recent first).
     pub history: &'a [String],
+    /// Saved global code snippets (matched by both name and command text).
+    pub snippets: &'a [SnippetHint],
     /// Current working directory (if known).
     pub cwd: Option<&'a str>,
     /// Local user home directory (for expanding `~/` in local terminals).
@@ -285,7 +298,7 @@ impl CompletionEngine {
         // 1. Session blocks (most recent first) & global history
         let mut push_history = |cmd: &str, base_bonus: u32| {
             let cmd = cmd.trim();
-            if cmd.is_empty() || cmd == trimmed_start {
+            if cmd.is_empty() {
                 return;
             }
             if let Some(match_score) = score_match(trimmed_start, cmd)
@@ -305,9 +318,53 @@ impl CompletionEngine {
             let recency = 80u32.saturating_sub((idx as u32) * 3);
             push_history(cmd, 900 + recency);
         }
-        for (idx, cmd) in ctx.history.iter().enumerate().take(120) {
-            let recency = 60u32.saturating_sub((idx as u32) / 2);
+        for (idx, cmd) in ctx.history.iter().enumerate().take(240) {
+            let recency = 60u32.saturating_sub((idx as u32) / 4);
             push_history(cmd, 800 + recency);
+        }
+
+        // 1b. Saved code snippets (matched by either snippet name or command text)
+        for snip in ctx.snippets {
+            let cmd = snip.command.trim();
+            if cmd.is_empty() {
+                continue;
+            }
+            let name_score = if snip.name.trim().is_empty() {
+                None
+            } else {
+                score_match(trimmed_start, snip.name.trim())
+            };
+            let cmd_score = score_match(trimmed_start, cmd);
+            let best = match (name_score, cmd_score) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(s) = best
+                && seen.insert(cmd.to_string())
+            {
+                let fav_bonus = if snip.favorite { 25 } else { 0 };
+                let label = if cmd.contains('\n') {
+                    cmd.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ↵ ")
+                } else {
+                    cmd.to_string()
+                };
+                let trimmed_name = snip.name.trim();
+                let desc = (!trimmed_name.is_empty() && trimmed_name != cmd)
+                    .then(|| trimmed_name.to_string());
+                candidates.push(CompletionItem {
+                    label,
+                    insert_text: cmd.to_string(),
+                    kind: CompletionKind::Snippet,
+                    description: desc,
+                    score: 860 + fav_bonus + s,
+                });
+            }
         }
 
         // Tokenize the line while keeping track of trailing space.
@@ -321,9 +378,6 @@ impl CompletionEngine {
             let prefix = tokens[0];
             let avail_filter = ctx.available_commands.filter(|a| !a.is_empty());
             for spec in catalog.commands() {
-                if spec.name == prefix {
-                    continue;
-                }
                 if !spec.user_defined
                     && let Some(avail) = avail_filter
                     && !avail.contains(&spec.name)
@@ -365,9 +419,6 @@ impl CompletionEngine {
                 let host_desc = ctx.host_cmd_description.unwrap_or("Local");
                 let min_score = if prefix.len() <= 1 { 85 } else { 55 };
                 for cmd in avail.iter() {
-                    if cmd.eq_ignore_ascii_case(prefix) {
-                        continue;
-                    }
                     if let Some(s) = score_match(prefix, cmd)
                         && s >= min_score
                         && seen.insert(cmd.to_string())
@@ -398,9 +449,6 @@ impl CompletionEngine {
             let mut matched_subcmds = 0usize;
             if editing_subcmd {
                 for sub in subs {
-                    if !active_tok.is_empty() && sub.name == active_tok {
-                        continue;
-                    }
                     let matched = if active_tok.is_empty() {
                         Some(40)
                     } else {
@@ -474,48 +522,71 @@ impl CompletionEngine {
             }
         }
 
-        // Balance history vs command/subcommand/path completions: when both
-        // groups exceed 4 items, cap each group at 4 so neither starves the
-        // other; otherwise let the larger group use the remaining slots up to
-        // `MAX_COMPLETIONS`.
-        let (mut history_items, mut command_items): (Vec<CompletionItem>, Vec<CompletionItem>) =
-            candidates
-                .into_iter()
-                .partition(|item| item.kind == CompletionKind::History);
-
+        // Keep exact matches (e.g. a completely typed command like `git` or
+        // file like `ls README.md`) pinned at position #1 instead of dropping
+        // them, while balancing the default visible top 8 items (max 4 history
+        // + max 4 non-history when both exceed 4) and keeping ALL remaining
+        // candidates right after so the popup can virtually scroll through the
+        // entire list.
+        let is_exact = |item: &CompletionItem| -> bool {
+            item.insert_text == input || item.insert_text == trimmed_start
+        };
         let sort_items = |items: &mut Vec<CompletionItem>| {
             items.sort_by(|a, b| {
-                b.score
-                    .cmp(&a.score)
+                is_exact(b)
+                    .cmp(&is_exact(a))
+                    .then_with(|| b.score.cmp(&a.score))
                     .then_with(|| a.label.len().cmp(&b.label.len()))
                     .then_with(|| a.label.cmp(&b.label))
             });
         };
-        sort_items(&mut history_items);
-        sort_items(&mut command_items);
 
-        let (hist_cap, comp_cap) = if history_items.len() > MAX_PER_GROUP_WHEN_BOTH_EXCEED
-            && command_items.len() > MAX_PER_GROUP_WHEN_BOTH_EXCEED
+        let (mut history_items, mut other_items): (Vec<CompletionItem>, Vec<CompletionItem>) =
+            candidates
+                .into_iter()
+                .partition(|item| item.kind == CompletionKind::History);
+
+        sort_items(&mut history_items);
+        sort_items(&mut other_items);
+
+        let (hist_first, other_first) = if history_items.len() > MAX_PER_GROUP_IN_FIRST_PAGE
+            && other_items.len() > MAX_PER_GROUP_IN_FIRST_PAGE
         {
-            (
-                MAX_PER_GROUP_WHEN_BOTH_EXCEED,
-                MAX_PER_GROUP_WHEN_BOTH_EXCEED,
-            )
-        } else if history_items.len() <= MAX_PER_GROUP_WHEN_BOTH_EXCEED {
+            (MAX_PER_GROUP_IN_FIRST_PAGE, MAX_PER_GROUP_IN_FIRST_PAGE)
+        } else if history_items.len() <= MAX_PER_GROUP_IN_FIRST_PAGE {
             let h = history_items.len();
-            (h, MAX_COMPLETIONS.saturating_sub(h))
+            (
+                h,
+                DEFAULT_VISIBLE_COMPLETIONS
+                    .saturating_sub(h)
+                    .min(other_items.len()),
+            )
         } else {
-            let c = command_items.len();
-            (MAX_COMPLETIONS.saturating_sub(c), c)
+            let o = other_items.len();
+            (
+                DEFAULT_VISIBLE_COMPLETIONS
+                    .saturating_sub(o)
+                    .min(history_items.len()),
+                o,
+            )
         };
 
-        history_items.truncate(hist_cap);
-        command_items.truncate(comp_cap);
+        let hist_tail = history_items.split_off(hist_first);
+        let other_tail = other_items.split_off(other_first);
 
-        let mut candidates = Vec::with_capacity(history_items.len() + command_items.len());
-        candidates.extend(history_items);
-        candidates.extend(command_items);
-        sort_items(&mut candidates);
+        let mut first_page = Vec::with_capacity(history_items.len() + other_items.len());
+        first_page.extend(history_items);
+        first_page.extend(other_items);
+        sort_items(&mut first_page);
+
+        let mut rest_items = Vec::with_capacity(hist_tail.len() + other_tail.len());
+        rest_items.extend(hist_tail);
+        rest_items.extend(other_tail);
+        sort_items(&mut rest_items);
+
+        let mut candidates = first_page;
+        candidates.extend(rest_items);
+        candidates.truncate(MAX_TOTAL_COMPLETIONS);
 
         // Inline ghost text: strict case-sensitive prefix match on the top item.
         let inline_ghost = candidates
@@ -846,6 +917,8 @@ fn quote_if_needed(path: &str) -> String {
 }
 
 /// Score how well `query` matches `candidate`.
+/// - Exact case-sensitive match: `130`
+/// - Exact case-insensitive match: `115`
 /// - Exact case-sensitive prefix: `100`
 /// - Case-insensitive prefix: `85`
 /// - Substring match: `55`
@@ -854,11 +927,17 @@ fn score_match(query: &str, candidate: &str) -> Option<u32> {
     if query.is_empty() {
         return Some(10);
     }
+    if candidate == query {
+        return Some(130);
+    }
     if candidate.starts_with(query) {
         return Some(100);
     }
     let q_low = query.to_ascii_lowercase();
     let c_low = candidate.to_ascii_lowercase();
+    if c_low == q_low {
+        return Some(115);
+    }
     if c_low.starts_with(&q_low) {
         return Some(85);
     }
@@ -890,6 +969,7 @@ mod tests {
         let ctx = CompletionContext {
             session_commands: &session,
             history: &history,
+            snippets: &[],
             cwd: None,
             local_home: None,
             is_remote: false,
@@ -912,6 +992,7 @@ mod tests {
         let ctx = CompletionContext {
             session_commands: &[],
             history: &[],
+            snippets: &[],
             cwd: None,
             local_home: None,
             is_remote: true,
@@ -944,6 +1025,7 @@ mod tests {
         let ctx = CompletionContext {
             session_commands: &[],
             history: &[],
+            snippets: &[],
             cwd: Some("/home/ubuntu"),
             local_home: None,
             is_remote: true,
@@ -974,6 +1056,7 @@ mod tests {
         let ctx = CompletionContext {
             session_commands: &[],
             history: &[],
+            snippets: &[],
             cwd: None,
             local_home: None,
             is_remote: false,
@@ -1037,6 +1120,7 @@ mod tests {
         let ctx = CompletionContext {
             session_commands: &[],
             history: &history,
+            snippets: &[],
             cwd: None,
             local_home: None,
             is_remote: false,
@@ -1075,6 +1159,7 @@ mod tests {
         let ctx = CompletionContext {
             session_commands: &[],
             history: &history,
+            snippets: &[],
             cwd: None,
             local_home: None,
             is_remote: false,
@@ -1085,20 +1170,21 @@ mod tests {
         };
 
         // `git ` has many built-in subcommands (> 4) AND 7 matching history items (> 4).
+        // The default visible first page (top 8) balances 4 history + 4 completions,
+        // while all remaining items follow right after for virtualized scrolling.
         let res = engine.query("git ", &ctx);
-        let hist_count = res
-            .items
+        assert!(res.items.len() > 8);
+        let top8 = &res.items[..8];
+        let hist_count = top8
             .iter()
             .filter(|i| i.kind == CompletionKind::History)
             .count();
-        let comp_count = res
-            .items
+        let comp_count = top8
             .iter()
             .filter(|i| i.kind != CompletionKind::History)
             .count();
         assert_eq!(hist_count, 4);
         assert_eq!(comp_count, 4);
-        assert_eq!(res.items.len(), 8);
     }
 
     #[test]
@@ -1111,6 +1197,7 @@ mod tests {
         let ctx = CompletionContext {
             session_commands: &[],
             history: &history,
+            snippets: &[],
             cwd: None,
             local_home: None,
             is_remote: false,
@@ -1120,21 +1207,21 @@ mod tests {
             host_cmd_description: None,
         };
 
-        // 2 history items + many git subcommands -> 2 history + 6 completions = 8.
+        // 2 history items + many git subcommands -> top 8 has 2 history + 6 completions,
+        // plus remaining git subcommands available via scrolling.
         let res = engine.query("git ", &ctx);
-        let hist_count = res
-            .items
+        assert!(res.items.len() > 8);
+        let top8 = &res.items[..8];
+        let hist_count = top8
             .iter()
             .filter(|i| i.kind == CompletionKind::History)
             .count();
-        let comp_count = res
-            .items
+        let comp_count = top8
             .iter()
             .filter(|i| i.kind != CompletionKind::History)
             .count();
         assert_eq!(hist_count, 2);
         assert_eq!(comp_count, 6);
-        assert_eq!(res.items.len(), 8);
     }
 
     #[test]
@@ -1152,6 +1239,7 @@ mod tests {
         let ctx = CompletionContext {
             session_commands: &[],
             history: &[],
+            snippets: &[],
             cwd: Some(&dir_str),
             local_home: None,
             is_remote: false,
@@ -1179,6 +1267,80 @@ mod tests {
                 .any(|i| i.insert_text == "mycustomviewer README.md")
         );
 
+        // Chained directory completion: `ls no` -> `ls notes/` -> lists inside `notes/`,
+        // and completely typed `ls notes/todo.txt` stays pinned at index 0.
+        std::fs::write(dir.join("notes").join("todo.txt"), "buy milk\n").unwrap();
+        let step1 = engine.query("ls no", &ctx);
+        assert!(step1.items.iter().any(|i| i.insert_text == "ls notes/"));
+
+        let step2 = engine.query("ls notes/", &ctx);
+        assert!(
+            step2
+                .items
+                .iter()
+                .any(|i| i.insert_text == "ls notes/todo.txt")
+        );
+
+        let step3 = engine.query("ls notes/todo.txt", &ctx);
+        assert_eq!(
+            step3.items.first().map(|i| i.insert_text.as_str()),
+            Some("ls notes/todo.txt")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_exact_typed_command_first_and_matches_snippets_by_name_or_command() {
+        let mut engine = CompletionEngine::new();
+        let history = vec!["git status".to_string()];
+        let snippets = vec![
+            SnippetHint {
+                name: "部署生产".to_string(),
+                command: "docker compose up -d\ndocker ps".to_string(),
+                favorite: true,
+            },
+            SnippetHint {
+                name: "Clean target".to_string(),
+                command: "cargo clean".to_string(),
+                favorite: false,
+            },
+        ];
+        let ctx = CompletionContext {
+            session_commands: &[],
+            history: &history,
+            snippets: &snippets,
+            cwd: None,
+            local_home: None,
+            is_remote: false,
+            remote_path_completion: false,
+            remote_dir: None,
+            available_commands: None,
+            host_cmd_description: None,
+        };
+
+        // Completely typed `git` stays pinned at position 0.
+        let exact = engine.query("git", &ctx);
+        assert_eq!(
+            exact.items.first().map(|i| i.insert_text.as_str()),
+            Some("git")
+        );
+
+        // Snippet matched by Chinese name (`部署`).
+        let by_name = engine.query("部署", &ctx);
+        let snip = by_name
+            .items
+            .iter()
+            .find(|i| i.kind == CompletionKind::Snippet)
+            .expect("snippet should match by name");
+        assert_eq!(snip.insert_text, "docker compose up -d\ndocker ps");
+        assert_eq!(snip.label, "docker compose up -d ↵ docker ps");
+        assert_eq!(snip.description.as_deref(), Some("部署生产"));
+
+        // Snippet matched by command text (`cargo cl`).
+        let by_cmd = engine.query("cargo cl", &ctx);
+        assert!(by_cmd.items.iter().any(|i| {
+            i.kind == CompletionKind::Snippet && i.insert_text == "cargo clean"
+        }));
     }
 }

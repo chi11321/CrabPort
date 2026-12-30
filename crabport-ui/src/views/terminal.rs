@@ -1764,8 +1764,10 @@ impl TerminalView {
                 if let Some(input_state) = self.blocks.input_state.clone() {
                     if input_state.read(cx).value().as_str() != text.as_str() {
                         self.syncing_blocks_draft = true;
+                        let end = text.len();
                         input_state.update(cx, |state, cx| {
                             state.set_value(text.clone(), window, cx);
+                            state.set_selected_range(end..end, cx);
                         });
                         self.syncing_blocks_draft = false;
                         cx.notify();
@@ -2117,9 +2119,10 @@ impl TerminalView {
                 format!("{current}{text}")
             };
             self.blocks.clear_output_selection();
-            self.blocks.suppress_auto_open_once = true;
+            let end = next.len();
             input_state.update(cx, |state, cx| {
                 state.set_value(next, window, cx);
+                state.set_selected_range(end..end, cx);
             });
             let _ = blocks::focus_blocks_input(&mut self.blocks, window, cx);
             cx.notify();
@@ -2225,9 +2228,18 @@ impl TerminalView {
         };
 
         let host_cmd_desc = t!("terminal.blocks_comp_local").to_string();
+        let snippets: Vec<blocks::SnippetHint> = crate::app_state::AppState::snippets(cx)
+            .iter()
+            .map(|s| blocks::SnippetHint {
+                name: s.name.clone(),
+                command: s.command.clone(),
+                favorite: s.favorite,
+            })
+            .collect();
         let ctx = blocks::CompletionContext {
             session_commands: &session_cmds,
             history: &history,
+            snippets: &snippets,
             cwd: cwd.as_deref(),
             local_home: local_home.as_deref(),
             is_remote,
@@ -2236,7 +2248,9 @@ impl TerminalView {
             available_commands,
             host_cmd_description: Some(&host_cmd_desc),
         };
-        if let Some(needed_dir) = self.blocks.completion.update(input, &ctx, auto_open) {
+        let needed = self.blocks.completion.update(input, &ctx, auto_open);
+        self.blocks.reset_comp_scroll();
+        if let Some(needed_dir) = needed {
             self.probe_remote_dir_for_completion(needed_dir, cx);
         }
     }
@@ -2348,15 +2362,22 @@ impl TerminalView {
         let Some(input_state) = self.blocks.input_state.clone() else {
             return;
         };
-        let keep_open = insert_text.ends_with('/') || insert_text.ends_with('\\');
-        if !keep_open {
-            self.blocks.completion.dismiss();
-            self.blocks.suppress_auto_open_once = true;
-        }
+        let end = insert_text.len();
         input_state.update(cx, |state, cx| {
-            state.set_value(insert_text, window, cx);
+            state.set_value(insert_text.clone(), window, cx);
+            state.set_selected_range(end..end, cx);
             state.focus(window, cx);
         });
+        if let Some(cb) = self.on_blocks_sync.clone() {
+            cb(blocks::BlockSyncMsg::Draft(insert_text.clone()), window, cx);
+        }
+        // `TextareaState::set_value` suppresses `InputEvent::Change`, so
+        // refresh completions explicitly right after applying the item. That
+        // lets chained completions (e.g. `ls Downlo` → `ls Downloads/` →
+        // listing entries inside `Downloads/`) work seamlessly on repeated
+        // Tab / Right-Arrow presses, while automatically closing the popup
+        // when no further candidates remain.
+        self.refresh_blocks_completions(&insert_text, true, cx);
         cx.notify();
     }
 
@@ -2452,9 +2473,10 @@ impl TerminalView {
         let history = self.session.command_history();
         if let Some(next_text) = self.blocks.navigate_history(older, &current, &history) {
             self.blocks.completion.dismiss();
-            self.blocks.suppress_auto_open_once = true;
+            let end = next_text.len();
             input_state.update(cx, |state, cx| {
                 state.set_value(next_text, window, cx);
+                state.set_selected_range(end..end, cx);
             });
             cx.notify();
         }
@@ -3304,6 +3326,7 @@ impl Render for TerminalView {
                         move |delta, cx| {
                             ent.update(cx, |this, cx| {
                                 if this.blocks.completion.move_selection(delta) {
+                                    this.blocks.ensure_comp_selected_visible();
                                     cx.notify();
                                 }
                             });

@@ -17,9 +17,9 @@ pub use crabport_blocks::{
     AvailableCommands, BlockAiBridge, BlockAiSummary, BlockEngine, BlockEnginePrefs, BlockLine,
     BlockSpan, BlockStatus, BlockSyncMsg, CommandBlock, CompletionContext, CompletionEngine,
     CompletionItem, CompletionKind, LinkDetectContext, OutputLink, OutputLinkTarget,
-    PendingExternalBlock, RemoteEntryHint, build_remote_commands_probe, build_remote_ls_command,
-    detect_output_links, link_at_offset, local_available_commands, parse_ls_1ap_output,
-    parse_remote_commands_output, preserve_indent_spaces,
+    PendingExternalBlock, RemoteEntryHint, SnippetHint, build_remote_commands_probe,
+    build_remote_ls_command, detect_output_links, link_at_offset, local_available_commands,
+    parse_ls_1ap_output, parse_remote_commands_output, preserve_indent_spaces,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -352,6 +352,8 @@ pub struct BlocksState {
     pub completion: CompletionEngine,
     pub input_state: Option<Entity<TextareaState>>,
     pub scroll_handle: ScrollHandle,
+    /// Scroll handle for the virtualized completion popup list.
+    pub comp_scroll_handle: ScrollHandle,
     /// Active mouse text selection within a single Blocks block's output area.
     pub output_selection: Option<BlockOutputSelection>,
     /// Currently hovered clickable link inside a block's output, if any.
@@ -410,6 +412,7 @@ impl BlocksState {
             completion: CompletionEngine::new(),
             input_state: None,
             scroll_handle: ScrollHandle::new(),
+            comp_scroll_handle: ScrollHandle::new(),
             output_selection: None,
             hovered_link: None,
             link_modifier_held: false,
@@ -561,6 +564,34 @@ impl BlocksState {
         if let Some(&y) = self.last_block_offsets.get(&block_id) {
             let target = (y - 16.0).max(0.0);
             self.scroll_handle.set_offset(point(px(0.0), px(-target)));
+        }
+    }
+
+    /// Reset the completion popup scroll position to the top (called whenever
+    /// the candidate list is recomputed for a new query).
+    pub fn reset_comp_scroll(&self) {
+        self.comp_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    /// Ensure the currently selected completion row stays inside the popup's
+    /// visible viewport when navigating with `↑` / `↓`.
+    pub fn ensure_comp_selected_visible(&self) {
+        const ROW_H: f32 = 26.0;
+        const ROW_STRIDE: f32 = 28.0;
+        const PAD_Y: f32 = 4.0;
+        let row_top = PAD_Y + self.completion.selected as f32 * ROW_STRIDE;
+        let row_bottom = row_top + ROW_H;
+        let cur_top = (-f32::from(self.comp_scroll_handle.offset().y)).max(0.0);
+        let raw_view_h = f32::from(self.comp_scroll_handle.bounds().size.height);
+        let view_h = if raw_view_h > 1.0 { raw_view_h } else { 228.0 };
+        if row_top < cur_top + PAD_Y {
+            let next_y = (row_top - PAD_Y).max(0.0);
+            self.comp_scroll_handle
+                .set_offset(point(px(0.0), px(-next_y)));
+        } else if row_bottom > cur_top + view_h - PAD_Y {
+            let next_y = (row_bottom - view_h + PAD_Y).max(0.0);
+            self.comp_scroll_handle
+                .set_offset(point(px(0.0), px(-next_y)));
         }
     }
 
@@ -1197,6 +1228,12 @@ pub fn render_blocks_view(
     .sample(window, cx);
 
     const COMP_ROW_H: f32 = 26.0;
+    const COMP_ROW_GAP: f32 = 2.0;
+    const COMP_ROW_STRIDE: f32 = COMP_ROW_H + COMP_ROW_GAP;
+    const COMP_PAD_Y: f32 = 4.0;
+    const COMP_MAX_MENU_H: f32 = 8.0 * COMP_ROW_H + 7.0 * COMP_ROW_GAP + COMP_PAD_Y * 2.0 + 2.0;
+    const COMP_OVERSCAN_ROWS: usize = 4;
+
     let display_count = if comp_visible {
         blocks.completion.items.len()
     } else {
@@ -1204,7 +1241,8 @@ pub fn render_blocks_view(
     };
     let natural_menu_h = if display_count > 0 {
         let n = display_count as f32;
-        (n * COMP_ROW_H + (n - 1.0).max(0.0) * 2.0 + 10.0).min(240.0)
+        (n * COMP_ROW_H + (n - 1.0).max(0.0) * COMP_ROW_GAP + COMP_PAD_Y * 2.0 + 2.0)
+            .min(COMP_MAX_MENU_H)
     } else {
         0.0
     };
@@ -1221,39 +1259,47 @@ pub fn render_blocks_view(
 
     let comp_popup: Option<AnyElement> = if show_comp_popup {
         let opacity = comp_presence.progress.clamp(0.0, 1.0);
+        let total_items = display_items.len();
+        let scroll_top = (-f32::from(blocks.comp_scroll_handle.offset().y)).max(0.0);
+        let first_vis = (((scroll_top - COMP_PAD_Y) / COMP_ROW_STRIDE).floor().max(0.0) as usize)
+            .saturating_sub(COMP_OVERSCAN_ROWS)
+            .min(total_items.saturating_sub(1));
+        let vis_span =
+            ((cur_menu_h / COMP_ROW_STRIDE).ceil() as usize) + COMP_OVERSCAN_ROWS * 2 + 2;
+        let last_vis = (first_vis + vis_span).min(total_items - 1);
+        let top_spacer_h = first_vis as f32 * COMP_ROW_STRIDE;
+        let bottom_spacer_h = (total_items - 1 - last_vis) as f32 * COMP_ROW_STRIDE;
+
         let mut popup_rows = div()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_0p5()
-            .p_1();
+            .px_1()
+            .py(px(COMP_PAD_Y));
+
+        if top_spacer_h > 0.5 {
+            popup_rows = popup_rows.child(div().w_full().h(px(top_spacer_h)).flex_shrink_0());
+        }
 
         let raw_sel = if comp_visible {
             blocks.completion.selected
         } else {
             blocks.last_popup_selected
         };
-        let selected_idx = raw_sel.min(display_items.len().saturating_sub(1));
-        for (idx, item) in display_items.iter().enumerate() {
+        let selected_idx = raw_sel.min(total_items.saturating_sub(1));
+        for idx in first_vis..=last_vis {
+            let item = &display_items[idx];
             let is_sel = idx == selected_idx;
+            let is_last_row = idx + 1 == total_items;
             let on_pick = callbacks.on_pick_completion.clone();
-            let (badge_text, badge_color) = match item.kind {
-                CompletionKind::History => {
-                    (t!("terminal.blocks_comp_history").to_string(), term_yellow())
-                }
-                CompletionKind::Command => {
-                    (t!("terminal.blocks_comp_cmd").to_string(), input_border_focused())
-                }
-                CompletionKind::Subcommand => {
-                    (t!("terminal.blocks_comp_sub").to_string(), term_cyan())
-                }
-                CompletionKind::Directory => {
-                    (t!("terminal.blocks_comp_dir").to_string(), term_green())
-                }
-                CompletionKind::File => {
-                    (t!("terminal.blocks_comp_file").to_string(), text_muted())
-                }
+            let (icon_path, icon_color) = match item.kind {
+                CompletionKind::History => ("icons/history.svg", term_yellow()),
+                CompletionKind::Snippet => ("icons/braces.svg", term_magenta()),
+                CompletionKind::Command => ("icons/square-terminal.svg", input_border_focused()),
+                CompletionKind::Subcommand => ("icons/chevron-right.svg", term_cyan()),
+                CompletionKind::Directory => ("icons/folder.svg", term_green()),
+                CompletionKind::File => ("icons/file.svg", text_muted()),
             };
             let row_bg = if is_sel {
                 rgba((surface_hover() << 8) | 0xE8)
@@ -1268,6 +1314,8 @@ pub fn render_blocks_view(
                     .w_full()
                     .min_w_0()
                     .h(px(COMP_ROW_H))
+                    .flex_shrink_0()
+                    .when(!is_last_row, |el| el.mb(px(COMP_ROW_GAP)))
                     .px_2()
                     .rounded(RADIUS_SM)
                     .bg(row_bg)
@@ -1300,15 +1348,19 @@ pub fn render_blocks_view(
                             .flex_1()
                             .child(
                                 div()
-                                    .px_1()
-                                    .py_0p5()
+                                    .size(px(18.0))
                                     .rounded(RADIUS_SM)
-                                    .bg(rgba((badge_color << 8) | 0x22))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(badge_color))
+                                    .bg(rgba((icon_color << 8) | 0x20))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .flex_shrink_0()
-                                    .child(badge_text),
+                                    .child(
+                                        svg()
+                                            .path(icon_path)
+                                            .size(px(11.5))
+                                            .text_color(rgb(icon_color)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1339,6 +1391,10 @@ pub fn render_blocks_view(
             );
         }
 
+        if bottom_spacer_h > 0.5 {
+            popup_rows = popup_rows.child(div().w_full().h(px(bottom_spacer_h)).flex_shrink_0());
+        }
+
         let popup_pad_x = if multi_pane { px(8.0) } else { px(12.0) };
         // Popover-style directional slide (12px bottom-to-top on open,
         // top-to-bottom on close) resting 4px above the composer.
@@ -1361,7 +1417,14 @@ pub fn render_blocks_view(
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
                     cx.stop_propagation();
                 })
-                .child(popup_rows)
+                .child(
+                    ScrollView::new(ElementId::Name(
+                        format!("blocks-comp-scroll-{pane_id}").into(),
+                    ))
+                    .handle(blocks.comp_scroll_handle.clone())
+                    .size_full()
+                    .child(popup_rows),
+                )
                 .into_any_element(),
         )
     } else {
