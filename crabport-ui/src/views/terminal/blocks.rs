@@ -1926,8 +1926,10 @@ pub fn render_blocks_view(
     let draft_text = input_state.read(cx).value().to_string();
     let draft_starts_agent = draft_text.trim_start().starts_with("/agent");
     let agent_mode = blocks.agent_mode;
-    let show_agent_controls =
-        agent_mode || draft_starts_agent || !blocks.agent_context_block_ids.is_empty();
+    let show_agent_controls = agent_mode
+        || draft_starts_agent
+        || blocks.context_picker_open
+        || !blocks.agent_context_block_ids.is_empty();
     let active_agent_busy = agent_mode
         && blocks
             .active_agent_block_id
@@ -2205,131 +2207,27 @@ pub fn render_blocks_view(
                     } else {
                         term_cyan()
                     };
-                    let row_bg = if checked {
-                        rgba((kind_accent << 8) | 0x22)
-                    } else {
-                        rgba((surface_hover() << 8) | 0x00)
-                    };
-                    let row_hover_bg = rgba((surface_hover() << 8) | 0xB8);
                     let meta_label = if is_agent_blk {
                         t!("terminal.blocks_agent_turns_short", count = *metric_cnt).to_string()
                     } else {
                         format!("{metric_cnt}L")
                     };
-                    rows = rows.child(
-                        div()
-                            .id(ElementId::Name(
-                                format!("blocks-ctx-row-{pane_id}-{pane_idx}-{bid}").into(),
-                            ))
-                            .w_full()
-                            .min_w_0()
-                            .h(px(CTX_ROW_H))
-                            .flex_shrink_0()
-                            .when(!is_last_row, |el| el.mb(px(CTX_ROW_GAP)))
-                            .px_2()
-                            .rounded(RADIUS_SM)
-                            .bg(row_bg)
-                            .hover(move |s| {
-                                if checked {
-                                    s.bg(row_bg)
-                                } else {
-                                    s.bg(row_hover_bg)
-                                }
-                            })
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .when(ctx_visible, |el| {
-                                el.on_mouse_down(MouseButton::Left, move |_e, w, cx| {
-                                    cx.stop_propagation();
-                                    toggle_cb(bid, w, cx);
-                                })
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .size(px(14.0))
-                                            .rounded(px(3.0))
-                                            .border_1()
-                                            .border_color(if checked {
-                                                rgb(kind_accent)
-                                            } else {
-                                                rgb(border())
-                                            })
-                                            .bg(if checked {
-                                                rgba((kind_accent << 8) | 0x33)
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .flex_shrink_0()
-                                            .when(checked, |el| {
-                                                el.child(
-                                                    svg()
-                                                        .path("icons/check.svg")
-                                                        .size(px(10.0))
-                                                        .text_color(rgb(kind_accent)),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .size(px(16.0))
-                                            .rounded(RADIUS_SM)
-                                            .bg(rgba((kind_accent << 8) | 0x22))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .flex_shrink_0()
-                                            .child(
-                                                svg()
-                                                    .path(if is_agent_blk {
-                                                        "icons/sparkles.svg"
-                                                    } else {
-                                                        "icons/square-terminal.svg"
-                                                    })
-                                                    .size(px(10.0))
-                                                    .text_color(rgb(kind_accent)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(text_muted()))
-                                            .flex_shrink_0()
-                                            .child(format!("#{}", idx + 1)),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .font_family(mono_family.clone())
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(text_primary()))
-                                            .truncate()
-                                            .child(cmd.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(text_muted()))
-                                    .flex_shrink_0()
-                                    .child(meta_label),
-                            ),
-                    );
+                    rows = rows.child(ContextPickerRow {
+                        id: ElementId::Name(
+                            format!("blocks-ctx-row-{pane_id}-{pane_idx}-{bid}").into(),
+                        ),
+                        row_h: CTX_ROW_H,
+                        bottom_gap: if is_last_row { 0.0 } else { CTX_ROW_GAP },
+                        checked,
+                        interactive: ctx_visible,
+                        is_agent_blk,
+                        kind_accent,
+                        index_label: format!("#{}", idx + 1),
+                        cmd: cmd.clone(),
+                        meta_label,
+                        mono_family: mono_family.clone(),
+                        on_toggle: Rc::new(move |w, cx| toggle_cb(bid, w, cx)),
+                    });
                 }
 
                 if bottom_spacer_h > 0.5 {
@@ -2462,7 +2360,7 @@ pub fn render_blocks_view(
                                 .gap_1()
                                 .child(
                                     svg()
-                                        .path("icons/sparkles.svg")
+                                        .path("icons/layers.svg")
                                         .size(px(11.5))
                                         .text_color(rgb(term_magenta())),
                                 )
@@ -2496,21 +2394,17 @@ pub fn render_blocks_view(
                                         t!("terminal.blocks_agent_context_all").to_string()
                                     };
                                     el.child(
-                                        div()
-                                            .rounded(RADIUS_SM)
-                                            .when(all_selected_in_filter, |d| {
-                                                d.bg(rgba((select_all_color << 8) | 0x26))
-                                            })
-                                            .child(block_action_icon(
-                                                ElementId::Name(
-                                                    format!("blocks-ctx-all-{pane_id}").into(),
-                                                ),
-                                                "icons/circle-check.svg",
-                                                select_all_color,
-                                                select_all_tip,
-                                                tooltip.clone(),
-                                                move |_w, cx| all_cb(ctx_filter, cx),
-                                            )),
+                                        block_action_icon(
+                                            ElementId::Name(
+                                                format!("blocks-ctx-all-{pane_id}").into(),
+                                            ),
+                                            "icons/circle-check.svg",
+                                            select_all_color,
+                                            select_all_tip,
+                                            tooltip.clone(),
+                                            move |_w, cx| all_cb(ctx_filter, cx),
+                                        )
+                                        .active(all_selected_in_filter),
                                     )
                                     .child(block_action_icon(
                                         ElementId::Name(
@@ -2558,31 +2452,40 @@ pub fn render_blocks_view(
     // Selected context pills displayed right inside the bottom input box with
     // smooth row enter/exit + per-chip inline Reveal transitions (Native
     // command blocks in cyan + terminal icon; Agent blocks in magenta +
-    // sparkles icon).
-    let has_attached_chips = show_agent_controls && !blocks.agent_context_block_ids.is_empty();
+    // sparkles icon). Deferred while `context_picker_open` is true so toggling
+    // items inside the open popover never grows the composer or shifts the
+    // popover under the cursor.
+    let has_attached_chips = show_agent_controls
+        && !blocks.context_picker_open
+        && !blocks.agent_context_block_ids.is_empty();
+    let chips_row_dur = if blocks.context_picker_open {
+        duration_fast()
+    } else {
+        duration_moderate()
+    };
     let chips_row_presence = Presence::new(
         ElementId::Name(format!("blocks-ctx-chips-row-presence-{pane_id}").into()),
         has_attached_chips,
-        duration_moderate(),
+        chips_row_dur,
         EASE_FLUID,
     )
     .sample(window, cx);
 
     // Maintain a snapshot list so individual removed chips and the closing row
     // animate out smoothly instead of snapping away.
-    for &bid in &blocks.agent_context_block_ids {
-        if !blocks.ctx_chip_snapshots.iter().any(|(id, _, _)| *id == bid)
-            && let Some(b) = blocks.engine.blocks.iter().find(|b| b.id == bid)
-        {
-            let is_agent_chip = blocks.agent_blocks.contains_key(&bid);
-            blocks
-                .ctx_chip_snapshots
-                .push((bid, is_agent_chip, b.command.clone()));
-        }
-    }
     if !chips_row_presence.is_mounted() {
         blocks.ctx_chip_snapshots.clear();
     } else if has_attached_chips {
+        for &bid in &blocks.agent_context_block_ids {
+            if !blocks.ctx_chip_snapshots.iter().any(|(id, _, _)| *id == bid)
+                && let Some(b) = blocks.engine.blocks.iter().find(|b| b.id == bid)
+            {
+                let is_agent_chip = blocks.agent_blocks.contains_key(&bid);
+                blocks
+                    .ctx_chip_snapshots
+                    .push((bid, is_agent_chip, b.command.clone()));
+            }
+        }
         // Keep currently attached chips plus any recently detached chip whose
         // inline `Presence` is still animating out.
         let mut keep_ids: Vec<u64> = Vec::with_capacity(blocks.ctx_chip_snapshots.len());
@@ -3088,7 +2991,7 @@ pub fn render_blocks_view(
                                 )
                                 .child(
                                     svg()
-                                        .path("icons/square-terminal.svg")
+                                        .path("icons/layers.svg")
                                         .size(px(11.0))
                                         .text_color(rgb(if ctx_btn_active {
                                             term_magenta()
@@ -3785,9 +3688,20 @@ fn render_command_block(
                     .py_0p5()
                     .rounded(RADIUS_SM)
                     .bg(rgba((term_green() << 8) | 0x20))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
                     .text_size(px(10.0))
                     .text_color(rgb(term_green()))
-                    .child(if agent_view.is_some() { "✓" } else { "✓ 0" })
+                    .child(
+                        svg()
+                            .path("icons/check.svg")
+                            .size(px(10.5))
+                            .flex_shrink_0()
+                            .text_color(rgb(term_green())),
+                    )
+                    .when(agent_view.is_none(), |el| el.child("0"))
                     .into_any_element(),
             ),
             BlockStatus::Failed(code) => Some(
@@ -3796,13 +3710,20 @@ fn render_command_block(
                     .py_0p5()
                     .rounded(RADIUS_SM)
                     .bg(rgba((term_red() << 8) | 0x24))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
                     .text_size(px(10.0))
                     .text_color(rgb(term_red()))
-                    .child(if agent_view.is_some() {
-                        "✗".to_string()
-                    } else {
-                        format!("✗ {code}")
-                    })
+                    .child(
+                        svg()
+                            .path("icons/x.svg")
+                            .size(px(10.5))
+                            .flex_shrink_0()
+                            .text_color(rgb(term_red())),
+                    )
+                    .when(agent_view.is_none(), |el| el.child(code.to_string()))
                     .into_any_element(),
             ),
             BlockStatus::Done => None,
@@ -4366,24 +4287,20 @@ fn render_command_block(
                                     } else {
                                         term_cyan()
                                     };
-                                    let ctx_btn_icon = if is_attached_context {
-                                        "icons/check.svg"
-                                    } else if is_agent_card {
-                                        "icons/sparkles.svg"
-                                    } else {
-                                        "icons/plus.svg"
-                                    };
-                                    el.child(block_action_icon(
-                                        ElementId::Name(
-                                            format!("blocks-ctx-toggle-{pane_id}-{block_id}")
-                                                .into(),
-                                        ),
-                                        ctx_btn_icon,
-                                        ctx_btn_color,
-                                        tip,
-                                        tooltip.clone(),
-                                        move |w, cx| on_toggle_context_block(block_id, w, cx),
-                                    ))
+                                    el.child(
+                                        block_action_icon(
+                                            ElementId::Name(
+                                                format!("blocks-ctx-toggle-{pane_id}-{block_id}")
+                                                    .into(),
+                                            ),
+                                            "icons/layers.svg",
+                                            ctx_btn_color,
+                                            tip,
+                                            tooltip.clone(),
+                                            move |w, cx| on_toggle_context_block(block_id, w, cx),
+                                        )
+                                        .active(is_attached_context),
+                                    )
                                 })
                                 .child(block_action_icon(
                                     ElementId::Name(
@@ -4856,6 +4773,175 @@ impl Element for BlockSelectableOutput {
 }
 
 // ---------------------------------------------------------------------------
+// Animated Context Picker checklist row
+// ---------------------------------------------------------------------------
+
+#[derive(IntoElement)]
+struct ContextPickerRow {
+    id: ElementId,
+    row_h: f32,
+    bottom_gap: f32,
+    checked: bool,
+    interactive: bool,
+    is_agent_blk: bool,
+    kind_accent: u32,
+    index_label: String,
+    cmd: String,
+    meta_label: String,
+    mono_family: String,
+    on_toggle: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl RenderOnce for ContextPickerRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let hover_key = ElementId::NamedChild(self.id.clone().into(), "__ctx_row_hover".into());
+        let hover_state = window.use_keyed_state(hover_key, cx, |_, _| false);
+        let is_hovered = *hover_state.read(cx);
+        let view_id = window.current_view();
+
+        let hover_anim_key = ElementId::NamedChild(self.id.clone().into(), "__ctx_row_hov_t".into());
+        let hover_t = Presence::new(hover_anim_key, is_hovered, duration_fast(), EASE_STANDARD)
+            .sample(window, cx)
+            .progress
+            .clamp(0.0, 1.0);
+
+        let check_key = ElementId::NamedChild(self.id.clone().into(), "__ctx_row_chk_t".into());
+        let check_sample = Presence::new(check_key, self.checked, duration_base(), EASE_FLUID)
+            .exit(duration_fast(), EASE_STANDARD)
+            .sample(window, cx);
+        let check_t = check_sample.progress.clamp(0.0, 1.0);
+
+        let accent_hsla: Hsla = rgb(self.kind_accent & 0x00FF_FFFF).into();
+        let border_hsla: Hsla = rgb(border() & 0x00FF_FFFF).into();
+        let hover_surface_hsla: Hsla = rgb(surface_hover() & 0x00FF_FFFF).into();
+
+        // Blend row background smoothly between transparent, neutral hover,
+        // and the kind-colored selected tint (with a gentle hover lift).
+        let unselected_bg = Hsla {
+            a: 0.72 * hover_t,
+            ..hover_surface_hsla
+        };
+        let selected_bg = Hsla {
+            a: 0.14 + 0.06 * hover_t,
+            ..accent_hsla
+        };
+        let row_bg = lerp_hsla(unselected_bg, selected_bg, check_t);
+
+        let box_border = lerp_hsla(border_hsla, accent_hsla, check_t);
+        let box_bg = Hsla {
+            a: 0.22 * check_t,
+            ..accent_hsla
+        };
+        let badge_bg = Hsla {
+            a: 0.12 + 0.10 * check_t,
+            ..accent_hsla
+        };
+        let on_toggle = self.on_toggle;
+
+        div()
+            .id(self.id)
+            .w_full()
+            .min_w_0()
+            .h(px(self.row_h))
+            .flex_shrink_0()
+            .when(self.bottom_gap > 0.0, |el| el.mb(px(self.bottom_gap)))
+            .px_2()
+            .rounded(RADIUS_SM)
+            .bg(row_bg)
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .on_hover(move |hovered, _w, cx| {
+                hover_state.update(cx, |v, _| *v = *hovered);
+                cx.notify(view_id);
+            })
+            .when(self.interactive, |el| {
+                el.on_mouse_down(MouseButton::Left, move |_e, w, cx| {
+                    cx.stop_propagation();
+                    on_toggle(w, cx);
+                })
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .size(px(14.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(box_border)
+                            .bg(box_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .when(check_sample.is_mounted(), |el| {
+                                el.child(
+                                    svg()
+                                        .path("icons/check.svg")
+                                        .size(px(6.5 + 3.5 * check_t))
+                                        .opacity(check_t)
+                                        .text_color(rgb(self.kind_accent)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .size(px(16.0))
+                            .rounded(RADIUS_SM)
+                            .bg(badge_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(
+                                svg()
+                                    .path(if self.is_agent_blk {
+                                        "icons/sparkles.svg"
+                                    } else {
+                                        "icons/square-terminal.svg"
+                                    })
+                                    .size(px(10.0))
+                                    .text_color(rgb(self.kind_accent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(text_muted()))
+                            .flex_shrink_0()
+                            .child(self.index_label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .font_family(self.mono_family)
+                            .text_size(px(11.5))
+                            .text_color(rgb(text_primary()))
+                            .truncate()
+                            .child(self.cmd),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(text_muted()))
+                    .flex_shrink_0()
+                    .child(self.meta_label),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Semantic tinted action icon button (matches CrabPort PanelIconButton style)
 // ---------------------------------------------------------------------------
 
@@ -4864,9 +4950,17 @@ struct BlocksActionButton {
     id: ElementId,
     icon: &'static str,
     hover_color: u32,
+    active: bool,
     tooltip_text: String,
     tooltip: Option<Entity<TooltipController>>,
     on_click: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl BlocksActionButton {
+    fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
 }
 
 impl RenderOnce for BlocksActionButton {
@@ -4880,12 +4974,17 @@ impl RenderOnce for BlocksActionButton {
         let hover_t = Presence::new(color_key, is_hovered, duration_base(), EASE_STANDARD)
             .sample(window, cx)
             .progress;
+        let active_key = ElementId::NamedChild(self.id.clone().into(), "__blocks_btn_act".into());
+        let active_t = Presence::new(active_key, self.active, duration_base(), EASE_STANDARD)
+            .sample(window, cx)
+            .progress;
 
         let rest_hsla: Hsla = rgb(text_muted() & 0x00FF_FFFF).into();
         let hover_hsla: Hsla = rgb(self.hover_color & 0x00FF_FFFF).into();
-        let icon_color = lerp_hsla(rest_hsla, hover_hsla, hover_t);
+        let icon_color = lerp_hsla(rest_hsla, hover_hsla, hover_t.max(active_t));
+        let bg_alpha = (0.20 * active_t + 0.16 * hover_t * (1.0 - 0.5 * active_t)).clamp(0.0, 0.30);
         let bg_color = Hsla {
-            a: 0.16 * hover_t,
+            a: bg_alpha,
             ..hover_hsla
         };
 
@@ -4937,11 +5036,12 @@ fn block_action_icon(
     tooltip_text: String,
     tooltip: Option<Entity<TooltipController>>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> BlocksActionButton {
     BlocksActionButton {
         id,
         icon,
         hover_color,
+        active: false,
         tooltip_text,
         tooltip,
         on_click: Rc::new(on_click),

@@ -671,9 +671,8 @@ impl CrabportApp {
             cmd.set_on_select_host({
                 let c = cmd_for_host;
                 let a = app_for_host;
-                move |idx, _w, cx| {
+                move |host_id, _w, cx| {
                     let _ = a.update(cx, |app, cx| {
-                        let host_id = app.hosts.get(idx).map(|h| h.id).unwrap_or(-1);
                         if host_id >= 0 {
                             app.connect_to_host(host_id, cx);
                         }
