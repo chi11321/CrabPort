@@ -1706,6 +1706,38 @@ impl CrabportApp {
         }
     }
 
+    /// Broadcast a Blocks mode composer draft or clear action to sibling panes
+    /// in the same tab when `sync_input` is enabled.
+    pub fn broadcast_blocks_sync(
+        &self,
+        source_view_id: EntityId,
+        msg: &crate::views::terminal::blocks::BlockSyncMsg,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(source_pane_id) = self.resolve_pane_id(source_view_id) else {
+            return;
+        };
+        let Some(tab_id) = self.tab_id_for_pane(source_pane_id) else {
+            return;
+        };
+        let Some(tree) = self.split_trees.get(&tab_id) else {
+            return;
+        };
+        if !tree.sync_input {
+            return;
+        }
+        let targets: Vec<Entity<TerminalView>> = tree
+            .pane_ids()
+            .into_iter()
+            .filter(|&pid| pid != source_pane_id)
+            .filter_map(|pid| self.pane_views.get(&pid).cloned())
+            .collect();
+        for target in targets {
+            target.update(cx, |v, cx| v.apply_synced_blocks_msg(msg, window, cx));
+        }
+    }
+
     /// Show right-click context menu on a terminal tab chip in the tab bar.
     pub fn show_tab_context_menu(
         &mut self,
@@ -1806,12 +1838,21 @@ impl CrabportApp {
                     });
                 });
             });
+            let app_handle6 = app_handle5.clone();
             v.set_on_user_input(move |bytes, cx| {
                 let bytes_owned = bytes.to_vec();
                 let h = app_handle5.clone();
                 cx.defer(move |cx| {
                     let _ = h.update(cx, |app, cx| {
                         app.broadcast_user_input(view_id_for_input, &bytes_owned, cx);
+                    });
+                });
+            });
+            v.set_on_blocks_sync(move |msg, window, cx| {
+                let h = app_handle6.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = h.update(cx, |app, cx| {
+                        app.broadcast_blocks_sync(view_id_for_input, &msg, window, cx);
                     });
                 });
             });

@@ -257,20 +257,33 @@ pub fn render_content(
             if let Some(tab) = active_tab {
                 let tab_id = tab.id;
                 // Clone the terminal entity so the on_drop handler can
-                // Read the active terminal view's search state first so both
-                // the floating search bar and the multi-pane hover pill know
-                // whether search is open at the top-right corner.
-                let term_view = terminal_views.get(&tab_id).cloned();
-                let (search_visible, search_state, search_active, search_total) = match &term_view {
+                // Read the focused pane's (or single tab's) search state so
+                // the floating search bar works in both single and split panes
+                // and exposes the Blocks line-filter toggle when in Blocks mode.
+                let search_view = split_trees
+                    .get(&tab_id)
+                    .and_then(|tree| pane_views.get(&tree.active_pane))
+                    .cloned()
+                    .or_else(|| terminal_views.get(&tab_id).cloned());
+                let (
+                    search_visible,
+                    search_state,
+                    search_active,
+                    search_total,
+                    search_blocks_mode,
+                    search_filter_active,
+                ) = match &search_view {
                     Some(entity) => entity.read_with(cx, |view, _cx| {
                         (
                             view.search_visible(),
                             view.search_state().cloned(),
                             view.search_active(),
                             view.search_match_count(),
+                            view.is_blocks_ui_active(),
+                            view.blocks_search_filter(),
                         )
                     }),
-                    None => (false, None, None, 0),
+                    None => (false, None, None, 0, false, false),
                 };
                 // trigger a download when the user drags an SFTP file row
                 // onto the terminal area.
@@ -369,7 +382,21 @@ pub fn render_content(
                         })
                     })
                     .when_some(search_state, |el, state| {
-                        let handle = handle.clone();
+                        let search_target = search_view.clone();
+                        let filter_toggle = search_blocks_mode.then(|| {
+                            let target = search_target.clone();
+                            crate::views::terminal::search::SearchFilterToggle {
+                                active: search_filter_active,
+                                tooltip: Some(ctx.tooltip.clone()),
+                                on_toggle: Rc::new(move |_w, cx| {
+                                    if let Some(view) = &target {
+                                        view.update(cx, |v, cx| {
+                                            v.toggle_blocks_search_filter(cx);
+                                        });
+                                    }
+                                }),
+                            }
+                        });
                         el.child(
                             div()
                                 .absolute()
@@ -384,30 +411,25 @@ pub fn render_content(
                                     search_visible,
                                     search_active,
                                     search_total,
+                                    filter_toggle,
                                     {
-                                        let handle = handle.clone();
+                                        let target = search_target.clone();
                                         move |dir, _w, cx| {
-                                            handle.update(cx, |app, cx| {
-                                                if let Some(view) = app.terminal_views.get(&tab_id)
-                                                {
-                                                    view.update(cx, |v, cx| {
-                                                        v.advance_match(*dir, cx);
-                                                    });
-                                                }
-                                            });
+                                            if let Some(view) = &target {
+                                                view.update(cx, |v, cx| {
+                                                    v.advance_match(*dir, cx);
+                                                });
+                                            }
                                         }
                                     },
                                     {
-                                        let handle = handle.clone();
-                                        move |_w, cx| {
-                                            handle.update(cx, |app, cx| {
-                                                if let Some(view) = app.terminal_views.get(&tab_id)
-                                                {
-                                                    view.update(cx, |v, cx| {
-                                                        v.close_search(_w, cx);
-                                                    });
-                                                }
-                                            });
+                                        let target = search_target;
+                                        move |w, cx| {
+                                            if let Some(view) = &target {
+                                                view.update(cx, |v, cx| {
+                                                    v.close_search(w, cx);
+                                                });
+                                            }
                                         }
                                     },
                                 )),
@@ -704,8 +726,14 @@ pub fn render_content(
             })),
             None => std::sync::Arc::new(Vec::new()),
         };
-        let history_on_paste =
-            term_cb!(sftp_term, (cmd: String), view => view.write_raw(cmd.as_bytes()));
+        let history_on_paste: Option<Rc<dyn Fn(String, &mut Window, &mut App)>> =
+            sftp_term.clone().map(|term| {
+                Rc::new(move |cmd: String, window: &mut Window, cx: &mut App| {
+                    term.update(cx, |view, cx| {
+                        view.insert_text_or_write(&cmd, window, cx);
+                    });
+                }) as Rc<dyn Fn(String, &mut Window, &mut App)>
+            });
         let history_on_refresh = term_cb!(sftp_term, (), view => view.refresh_history());
         history_panel.update(cx, |panel, cx| {
             panel.set_state(
@@ -722,9 +750,22 @@ pub fn render_content(
 
     // ---- Snippets panel ----
     if cap_snippets {
-        let snippets_on_run = term_cb!(sftp_term, (cmd: String), view => view.write_raw(format!("{}\r", cmd).as_bytes()));
-        let snippets_on_paste =
-            term_cb!(sftp_term, (cmd: String), view => view.write_raw(cmd.as_bytes()));
+        let snippets_on_run: Option<Rc<dyn Fn(String, &mut Window, &mut App)>> =
+            sftp_term.clone().map(|term| {
+                Rc::new(move |cmd: String, window: &mut Window, cx: &mut App| {
+                    term.update(cx, |view, cx| {
+                        view.run_command_or_write(&cmd, window, cx);
+                    });
+                }) as Rc<dyn Fn(String, &mut Window, &mut App)>
+            });
+        let snippets_on_paste: Option<Rc<dyn Fn(String, &mut Window, &mut App)>> =
+            sftp_term.clone().map(|term| {
+                Rc::new(move |cmd: String, window: &mut Window, cx: &mut App| {
+                    term.update(cx, |view, cx| {
+                        view.insert_text_or_write(&cmd, window, cx);
+                    });
+                }) as Rc<dyn Fn(String, &mut Window, &mut App)>
+            });
         snippets_panel.update(cx, |panel, cx| {
             panel.set_state(
                 snippets_on_run,
@@ -1028,6 +1069,27 @@ pub fn render_content(
                                 }),
                             ))
                             .child(div().w_px().h(px(14.0)).mx_0p5().bg(rgb(border())))
+                            .child({
+                                let blocks_active = crabport_core::config::with(|cfg| {
+                                    cfg.appearance.terminal.block_mode
+                                });
+                                let handle_blocks = handle.clone();
+                                render_toolbar_action_button(
+                                    "term-block-mode",
+                                    "icons/wand-sparkles.svg",
+                                    t!("terminal.block_mode").to_string(),
+                                    blocks_active,
+                                    ctx.tooltip.clone(),
+                                    move |_w, cx| {
+                                        let _ = crabport_core::config::update(|cfg| {
+                                            cfg.appearance.terminal.block_mode =
+                                                !cfg.appearance.terminal.block_mode;
+                                        });
+                                        handle_blocks.update(cx, |_, cx| cx.notify());
+                                        cx.refresh_windows();
+                                    },
+                                )
+                            })
                             .child(render_toolbar_action_button(
                                 "term-toggle-panel",
                                 "icons/panel-right.svg",
@@ -1676,12 +1738,9 @@ fn render_split_child(
     }
 }
 
-/// Baseline duration (ms) for the previously focused pane's glow to fade out.
+/// Baseline duration (ms) for an inactive pane's dimming mask to fade out when activated.
 const PANE_GLOW_FADE_OUT_MS: f32 = 160.0;
-/// Baseline stagger delay (ms) before the newly focused pane starts fading in,
-/// so the previous pane's glow fades out *first* and then the new pane fades in.
-const PANE_GLOW_ENTER_DELAY_MS: f32 = 130.0;
-/// Baseline duration (ms) for the newly focused pane's glow to fade in.
+/// Baseline duration (ms) for an inactive pane's dimming mask to fade in.
 const PANE_GLOW_FADE_IN_MS: f32 = 220.0;
 
 struct PaneFocusGlowState {
@@ -1732,24 +1791,26 @@ impl PaneFocusGlowState {
 }
 
 /// Smooth sequential perimeter focus glow rendered on top of split panes:
-/// - Normal multi-pane mode: when focus moves from Pane A to Pane B, Pane A's
-///   glow fades out first (`160ms`), then Pane B's glow fades in (`220ms`
-///   after a `130ms` handoff delay).
-/// - Sync-input broadcast mode (`sync_input == true`): switches to a warm
-///   amber perimeter glow across every pane in the tab (full intensity on the
-///   focused pane, `0.55` on sibling panes) so broadcast mode is unmistakable.
+/// Subtle dark dimming mask painted over **inactive** split panes in
+/// multi-pane mode so the active pane stands out cleanly without noisy
+/// perimeter borders or glowing frames.
+///
+/// - Single-pane mode or active split pane: `0.0` (completely clear).
+/// - Sync-input broadcast mode (`sync_input == true`): `0.0` across all panes
+///   because every split pane is actively receiving input.
+/// - Inactive split pane: smoothly fades to a restrained translucent dark
+///   scrim (`rgba(0x000000_4A)`).
 #[derive(IntoElement)]
 struct PaneFocusGlow {
     id: ElementId,
     active: bool,
     sync_input: bool,
+    multi_pane: bool,
 }
 
 impl RenderOnce for PaneFocusGlow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let target: f32 = if self.sync_input {
-            if self.active { 1.0 } else { 0.55 }
-        } else if self.active {
+        let target: f32 = if self.multi_pane && !self.active && !self.sync_input {
             1.0
         } else {
             0.0
@@ -1774,24 +1835,15 @@ impl RenderOnce for PaneFocusGlow {
                         s.started_at = now;
                         let mult = speed_multiplier();
                         let frac = (s.to - s.from).abs().clamp(0.0, 1.0);
-                        if s.to > s.from {
-                            // Delay enter only when transitioning from off in
-                            // normal focus-handoff mode.
-                            let delay_ms = if !self.sync_input && s.cur <= 0.01 {
-                                PANE_GLOW_ENTER_DELAY_MS * mult
-                            } else {
-                                0.0
-                            };
-                            s.delay = Duration::from_secs_f32((delay_ms / 1000.0).max(0.0));
-                            s.duration = Duration::from_secs_f32(
-                                (PANE_GLOW_FADE_IN_MS * mult * frac.max(0.05) / 1000.0).max(0.0),
-                            );
+                        s.delay = Duration::ZERO;
+                        let base_ms = if s.to > s.from {
+                            PANE_GLOW_FADE_IN_MS
                         } else {
-                            s.delay = Duration::ZERO;
-                            s.duration = Duration::from_secs_f32(
-                                (PANE_GLOW_FADE_OUT_MS * mult * frac.max(0.05) / 1000.0).max(0.0),
-                            );
-                        }
+                            PANE_GLOW_FADE_OUT_MS
+                        };
+                        s.duration = Duration::from_secs_f32(
+                            (base_ms * mult * frac.max(0.05) / 1000.0).max(0.0),
+                        );
                         s.running = frac > f32::EPSILON;
                         if !s.running {
                             s.cur = s.to;
@@ -1808,67 +1860,13 @@ impl RenderOnce for PaneFocusGlow {
         if p <= 0.001 {
             return div().absolute().size_0().into_any_element();
         }
-        let glow = if self.sync_input {
-            term_yellow()
-        } else {
-            input_border_focused()
-        };
-        // Same hue at both stops so the fade never drifts gray in Hsla.
-        let lit = rgba((glow << 8) | 0x3A);
-        let clear = rgba((glow << 8) | 0x00);
-        let rim = rgba((glow << 8) | 0x88);
-        let glow_px = px(10.0);
-        let strip = |angle: f32| {
-            linear_gradient(
-                angle,
-                linear_color_stop(lit, 0.0),
-                linear_color_stop(clear, 1.0),
-            )
-        };
 
+        // Purely visual dimming veil over inactive split panes (no border/glow).
         div()
             .absolute()
             .inset_0()
-            .border_1()
-            .border_color(rim)
+            .bg(rgba(0x0000_004A))
             .opacity(p)
-            // Pointer-events: none — purely visual.
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w_full()
-                    .h(glow_px)
-                    .bg(strip(180.0)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .w_full()
-                    .h(glow_px)
-                    .bg(strip(0.0)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .h_full()
-                    .w(glow_px)
-                    .bg(strip(90.0)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .h_full()
-                    .w(glow_px)
-                    .bg(strip(270.0)),
-            )
             .into_any_element()
     }
 }
@@ -2372,6 +2370,9 @@ impl RenderOnce for SplitPaneFrame {
             ))
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             // Occlude so this pane's hitbox blocks sibling panes' mouse
             // handlers — without this, overlapping hitboxes (e.g. when the
             // resizable-panel flex layout doesn't fully clip children) cause a
@@ -2459,7 +2460,13 @@ impl RenderOnce for SplitPaneFrame {
                 }
             });
 
-        let host_badge = if self.multi_pane {
+        let pane_blocks_ui = crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|v| !v.read(cx).alt_screen_active());
+
+        let raw_host_label = if self.multi_pane {
             self.view.as_ref().map(|v| {
                 v.read_with(cx, |tv, _| {
                     let remote = tv.remote_host();
@@ -2474,22 +2481,44 @@ impl RenderOnce for SplitPaneFrame {
             None
         };
 
-        let pill_label: SharedString = host_badge
-            .clone()
+        // In Blocks mode the bottom composer bar already displays the host /
+        // local session chip, so hide the overlapping bottom-right pane badge.
+        let host_badge = if pane_blocks_ui {
+            None
+        } else {
+            raw_host_label.clone()
+        };
+
+        let pill_label: SharedString = raw_host_label
             .unwrap_or_else(|| t!("terminal.local_label").to_string())
             .into();
 
         if let Some(view) = self.view {
+            let need_tooltip = !view.read(cx).has_tooltip();
+            let desired_state = (self.multi_pane, self.is_active, self.sync_input);
+            let need_pane_state = view.read(cx).pane_state() != desired_state;
+            if need_tooltip || need_pane_state {
+                let tooltip = self.tooltip.clone();
+                view.update(cx, |v, _| {
+                    if need_tooltip {
+                        v.set_tooltip(tooltip);
+                    }
+                    if need_pane_state {
+                        v.set_pane_state(desired_state.0, desired_state.1, desired_state.2);
+                    }
+                });
+            }
             content = content.child(view);
         }
 
-        // Glow paints after TerminalView (which fills opaque `term_bg`) and
-        // smoothly fades out even when collapsing back to single-pane mode.
+        // Inactive dimming scrim paints after TerminalView in multi-pane mode
+        // so the focused pane stands out cleanly without perimeter border clutter.
         content = content
             .child(PaneFocusGlow {
                 id: glow_id,
-                active: self.multi_pane && self.is_active,
-                sync_input: self.multi_pane && self.sync_input,
+                active: self.is_active,
+                sync_input: self.sync_input,
+                multi_pane: self.multi_pane,
             })
             .child(PaneDropPreview {
                 id: drop_preview_id,

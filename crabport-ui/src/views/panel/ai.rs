@@ -325,6 +325,14 @@ impl AgentSession for UiAgentSession {
         self.active.handles.session.dump_text(lines)
     }
 
+    fn dump_command_blocks(&self, lines: usize) -> Option<String> {
+        let blocks_on = config::with(|cfg| cfg.appearance.terminal.block_mode);
+        if !blocks_on || self.active.handles.session.alt_screen_active() {
+            return None;
+        }
+        self.active.handles.blocks_bridge.format_blocks_for_ai(lines)
+    }
+
     fn try_dump_text(&self, lines: usize) -> Option<String> {
         self.active.handles.session.try_dump_text(lines)
     }
@@ -334,6 +342,28 @@ impl AgentSession for UiAgentSession {
     }
 
     fn write_raw(&self, data: &[u8]) {
+        let blocks_on = config::with(|cfg| cfg.appearance.terminal.block_mode);
+        if blocks_on
+            && !self.active.handles.session.alt_screen_active()
+            && (data.ends_with(b"\r") || data.ends_with(b"\n"))
+            && let Ok(text) = std::str::from_utf8(data)
+        {
+            let cmd = text.trim_end_matches(['\r', '\n']);
+            if !cmd.trim().is_empty() {
+                let session = &self.active.handles.session;
+                self.active.handles.blocks_bridge.queue_external_command(
+                    cmd.to_string(),
+                    self.active.handles.cwd.clone().unwrap_or_default(),
+                    session.monotonic_cursor_line(),
+                    session.osc_prompt_seq(),
+                    session.grid_revision(),
+                );
+                self.active
+                    .handles
+                    .needs_repaint
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         self.active.handles.session.write_raw(data);
     }
 
@@ -781,14 +811,15 @@ impl AiPanel {
             // short: the library never wraps a placeholder.
             TextareaState::new(window, cx)
                 .auto_grow(6, 12)
+                .submit_on_enter(true)
                 .placeholder(t!("ai_panel.placeholder").to_string())
         });
         cx.subscribe(&state, |this, input, event: &InputEvent, cx| {
             match event {
-                // Plain Enter sends; Cmd/Ctrl+Enter (`secondary`) keeps
-                // the newline the multi-line editor just inserted.
-                InputEvent::PressEnter { secondary, .. } => {
-                    if !*secondary {
+                // Plain Enter sends; Shift+Enter inserts a newline without
+                // submitting; Cmd/Ctrl+Enter (`secondary`) also avoids send.
+                InputEvent::PressEnter { secondary, shift } => {
+                    if !*secondary && !*shift {
                         this.submit(cx);
                     }
                 }

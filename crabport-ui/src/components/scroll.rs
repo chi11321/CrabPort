@@ -709,7 +709,12 @@ impl RenderOnce for ScrollView {
         // nested children (when no outer lock is active) and *before* the outer
         // `overflow_y_scroll()` div's built-in listener, claiming the scroll
         // focus lock when this ScrollView handles the event.
-        let mut inner = div().id(content_id).w_full().min_h_full().flex_none();
+        let mut inner = div()
+            .id(content_id)
+            .w_full()
+            .min_w_0()
+            .min_h_full()
+            .flex_none();
         inner.style().refine(&self.content_style);
         let inner = inner
             .on_scroll({
@@ -733,6 +738,7 @@ impl RenderOnce for ScrollView {
         let mut outer = div()
             .id(self.id)
             .relative()
+            .min_w_0()
             .flex()
             .flex_col()
             .overflow_hidden();
@@ -746,6 +752,7 @@ impl RenderOnce for ScrollView {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()

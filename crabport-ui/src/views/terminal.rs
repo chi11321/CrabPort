@@ -50,6 +50,7 @@ pub mod disk_popover;
 pub mod search;
 pub mod split;
 pub mod toolbar;
+pub mod blocks;
 
 mod color;
 mod fonts;
@@ -79,8 +80,15 @@ pub struct AgentTerminalHandles {
     pub host_id: Option<i64>,
     /// The pane id this view was created with (see [`TerminalView::pane_id`]).
     pub pane_id: u64,
-    /// Directory the shell last reported (OSC 7), as of the snapshot.
+    /// Directory the shell last reported (OSC 7 or Blocks prompt detection),
+    /// as of the snapshot.
     pub cwd: Option<String>,
+    /// Shared bridge into the pane's Blocks blocks (structured `terminal_read`
+    /// and live block adoption for AI `terminal_run`).
+    pub blocks_bridge: Arc<blocks::BlockAiBridge>,
+    /// Repaint flag so out-of-band AI `terminal_run` commands wake the Blocks
+    /// view immediately.
+    pub needs_repaint: Arc<AtomicBool>,
 }
 
 /// Snapshot of an in-flight SFTP transfer, surfaced to the toolbar so the
@@ -206,6 +214,18 @@ pub struct TerminalView {
     /// bytes into this pane. Used by `CrabportApp` to broadcast input to
     /// sibling panes when tab-scoped sync input is enabled.
     on_user_input: Option<Rc<dyn Fn(&[u8], &mut App)>>,
+    /// Invoked when Blocks Mode composer draft or clear actions should mirror
+    /// across sibling panes while tab-scoped sync input is enabled.
+    on_blocks_sync: Option<Rc<dyn Fn(blocks::BlockSyncMsg, &mut Window, &mut App)>>,
+    /// Optional handler invoked when the user submits a Blocks slash command
+    /// (such as `/agent <prompt>`) from the Blocks composer. Returning `true`
+    /// indicates the command was handled so it is not forwarded to the shell.
+    on_blocks_slash_command: Option<
+        Rc<dyn Fn(u64, blocks::BlockSlashCommand, &mut Window, &mut App) -> bool>,
+    >,
+    /// Last `BlockEngine::snapshot_rev` synced into `blocks_bridge` so
+    /// steady-state frames skip rebuilding `plain_output()` for all blocks.
+    last_blocks_bridge_rev: u64,
     /// Invoked when the user right-clicks inside the terminal pane.
     /// Receives the click position (window-relative pixels) and the pane
     /// id, so the app can show a context menu with Copy/Paste/etc. actions
@@ -264,11 +284,45 @@ pub struct TerminalView {
     /// Index into `search_matches` of the currently-active (highlighted)
     /// match, or `None` if none is active.
     search_active: Option<usize>,
+    /// When `true` in Blocks mode, each block renders only lines matching
+    /// `search_query` and non-matching blocks are hidden.
+    blocks_search_filter: bool,
+    /// Cached Blocks-mode search hits for `search_query`.
+    blocks_search_matches: Vec<blocks::BlockSearchHit>,
+    /// Active index into `blocks_search_matches`.
+    blocks_search_active: Option<usize>,
+    /// Last `(block_count, last_output_rev)` synced into `blocks_search_matches`
+    /// so live streaming output refreshes Blocks search hits automatically.
+    blocks_search_sig: (usize, u64),
     /// Generation counter for the debounced search recompute. Each keystroke
     /// bumps it; the timer task that fires afterwards only runs the search if
     /// the counter still matches, so a burst of typing produces one scan
     /// instead of one per character.
     search_debounce: u64,
+    /// Blocks-style command-block mode state (blocks, composer input, history
+    /// cursor, prompt-settle tracking). Active when
+    /// `config.appearance.terminal.blocks_mode` is enabled and the session is
+    /// not in `ALT_SCREEN`.
+    blocks: blocks::BlocksState,
+    /// Tracks whether the previous render showed the Blocks UI so we can hand
+    /// keyboard focus cleanly between the Blocks `Input` and the raw PTY canvas
+    /// whenever Blocks Mode is toggled or a TUI enters/exits `ALT_SCREEN`.
+    blocks_ui_was_active: bool,
+    /// Shared app tooltip controller for Blocks Mode action buttons.
+    tooltip: Option<Entity<crate::components::tooltip::TooltipController>>,
+    /// Shared cx-free bridge exposing Blocks blocks to the AI agent and
+    /// receiving AI `terminal_run` commands as live Blocks blocks.
+    blocks_bridge: Arc<blocks::BlockAiBridge>,
+    /// True when this pane belongs to a multi-pane split tab (used by Blocks
+    /// Mode to reserve top clearance and compact split layout).
+    multi_pane: bool,
+    /// Whether this pane is the active pane in its tab (always true in
+    /// single-pane mode; drives Blocks Mode active/inactive split visual hierarchy).
+    pane_active: bool,
+    /// Whether tab-scoped Sync Input is currently enabled on this split tab.
+    pane_sync_input: bool,
+    /// Re-entrancy guard while mirroring a sibling pane's Blocks composer draft.
+    syncing_blocks_draft: bool,
 }
 
 /// Encode a key event into the kitty keyboard protocol's `CSI u` form, or one
@@ -336,8 +390,17 @@ fn encode_kitty_key(keystroke: &Keystroke) -> Option<Vec<u8>> {
                 "backspace" => 127,
                 "escape" => 27,
                 "space" => 32,
-                // Regular character: take its first Unicode scalar value.
-                s if !s.is_empty() => s.chars().next()? as u32,
+                // Regular character: normalize ASCII letters to lowercase base
+                // codepoint per the Kitty keyboard protocol spec (`shift` is
+                // already encoded in `reported`).
+                s if !s.is_empty() => {
+                    let ch = s.chars().next()?;
+                    if modifiers.shift && ch.is_ascii_uppercase() {
+                        ch.to_ascii_lowercase() as u32
+                    } else {
+                        ch as u32
+                    }
+                }
                 _ => return None,
             };
             format!("\x1b[{};{}u", cp, reported)
@@ -660,6 +723,9 @@ impl TerminalView {
             on_split_request: None,
             on_close_request: None,
             on_user_input: None,
+            on_blocks_sync: None,
+            on_blocks_slash_command: None,
+            last_blocks_bridge_rev: u64::MAX,
             on_context_menu: None,
             sftp_progress: None,
             on_sftp_progress_changed: None,
@@ -674,7 +740,19 @@ impl TerminalView {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_active: None,
+            blocks_search_filter: false,
+            blocks_search_matches: Vec::new(),
+            blocks_search_active: None,
+            blocks_search_sig: (0, 0),
             search_debounce: 0,
+            blocks: blocks::BlocksState::new(),
+            blocks_ui_was_active: false,
+            tooltip: None,
+            blocks_bridge: Arc::new(blocks::BlockAiBridge::new()),
+            multi_pane: false,
+            pane_active: true,
+            pane_sync_input: false,
+            syncing_blocks_draft: false,
         }
     }
 
@@ -1424,6 +1502,9 @@ impl TerminalView {
     /// Used by the right-click context menu to decide whether to enable
     /// the "Copy" item.
     pub fn has_selection(&self) -> bool {
+        if self.blocks.has_output_selection() {
+            return true;
+        }
         self.selection
             .lock()
             .as_ref()
@@ -1435,6 +1516,7 @@ impl TerminalView {
     /// menu's "Clear Selection" item.
     pub fn clear_selection(&mut self) {
         *self.selection.lock() = None;
+        self.blocks.clear_output_selection();
     }
 
     /// Clear the terminal screen by asking the shell to run `clear`.
@@ -1628,13 +1710,96 @@ impl TerminalView {
 
     /// Write bytes received from a sibling pane's sync-input broadcast.
     /// Deliberately does NOT fire `on_user_input` so broadcasts cannot loop.
+    pub fn set_on_blocks_sync(
+        &mut self,
+        f: impl Fn(blocks::BlockSyncMsg, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_blocks_sync = Some(Rc::new(f));
+    }
+
+    /// Register a handler for Blocks mode slash commands (e.g. `/agent <prompt>`).
+    pub fn set_on_blocks_slash_command(
+        &mut self,
+        f: impl Fn(u64, blocks::BlockSlashCommand, &mut Window, &mut App) -> bool + 'static,
+    ) {
+        self.on_blocks_slash_command = Some(Rc::new(f));
+    }
+
     pub fn write_synced_bytes(&mut self, data: &[u8], cx: &mut Context<Self>) {
         if data.is_empty() {
             return;
         }
+        // When this sibling pane is in Blocks Block Mode (and not inside a
+        // full-screen TUI like Vim), materialize newline-terminated broadcast
+        // commands as real Blocks Command Blocks instead of silently writing to
+        // the hidden PTY.
+        let blocks_active = crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+            && !self.session.alt_screen_active();
+        if blocks_active {
+            if data == [0x03] {
+                self.session.write_raw(data);
+                self.needs_repaint.store(true, Ordering::Release);
+                cx.notify();
+                return;
+            }
+            if (data.ends_with(b"\r") || data.ends_with(b"\n"))
+                && let Ok(text) = std::str::from_utf8(data)
+            {
+                let cmd = text.trim_end_matches(['\r', '\n']);
+                if !cmd.trim().is_empty() {
+                    let cwd_hint = self.resolved_blocks_cwd();
+                    let prefs = self.blocks_engine_prefs();
+                    let _ = self
+                        .blocks
+                        .submit_command(cmd, cwd_hint.as_deref(), &self.session, prefs);
+                    self.blocks_bridge
+                        .sync_snapshot(self.blocks.blocks(), self.blocks.selected_block());
+                    self.needs_repaint.store(true, Ordering::Release);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         self.session.write(data);
         self.session.scroll_to_bottom();
         cx.notify();
+    }
+
+    /// Apply a mirrored Blocks draft or clear event broadcast from a sibling
+    /// pane while Sync Input is enabled.
+    pub fn apply_synced_blocks_msg(
+        &mut self,
+        msg: &blocks::BlockSyncMsg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+            || self.session.alt_screen_active()
+        {
+            return;
+        }
+        match msg {
+            blocks::BlockSyncMsg::Draft(text) => {
+                if let Some(input_state) = self.blocks.input_state.clone() {
+                    if input_state.read(cx).value().as_str() != text.as_str() {
+                        self.syncing_blocks_draft = true;
+                        let end = text.len();
+                        input_state.update(cx, |state, cx| {
+                            state.set_value(text.clone(), window, cx);
+                            state.set_selected_range(end..end, cx);
+                        });
+                        self.syncing_blocks_draft = false;
+                        cx.notify();
+                    }
+                }
+            }
+            blocks::BlockSyncMsg::Clear => {
+                self.blocks.clear_blocks();
+                self.blocks_bridge
+                    .sync_snapshot(self.blocks.blocks(), self.blocks.selected_block());
+                cx.notify();
+            }
+        }
     }
 
     /// Write user-originated input bytes to the PTY and notify the sync-input
@@ -1720,7 +1885,9 @@ impl TerminalView {
             tunnel_source: self.tunnel_source.clone(),
             host_id: self.host_id,
             pane_id: self.count,
-            cwd: self.last_cwd.clone(),
+            cwd: self.resolved_blocks_cwd(),
+            blocks_bridge: self.blocks_bridge.clone(),
+            needs_repaint: self.needs_repaint.clone(),
         }
     }
 
@@ -1780,6 +1947,10 @@ impl TerminalView {
     }
 
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
+        // Reset cached remote `$PATH` command list so the reconnected host is
+        // probed fresh.
+        self.blocks.remote_available_commands = None;
+        self.blocks.remote_commands_probe_started = false;
         // Try SSH first, then Telnet, then Serial.
         let backend: Arc<dyn crabport_terminal::terminal::CrabPortTerminal> =
             if let Some(info) = self.ssh_info.clone() {
@@ -1875,7 +2046,500 @@ impl TerminalView {
 
         self.session = session;
         self.backend = backend;
+        self.blocks.clear_blocks();
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------
+    // Blocks Mode command execution & history
+    // -----------------------------------------------------------------
+
+    pub fn set_tooltip(
+        &mut self,
+        tooltip: Entity<crate::components::tooltip::TooltipController>,
+    ) {
+        self.tooltip = Some(tooltip);
+    }
+
+    pub fn has_tooltip(&self) -> bool {
+        self.tooltip.is_some()
+    }
+
+    pub fn alt_screen_active(&self) -> bool {
+        self.session.alt_screen_active()
+    }
+
+    pub fn pane_state(&self) -> (bool, bool, bool) {
+        (self.multi_pane, self.pane_active, self.pane_sync_input)
+    }
+
+    pub fn set_pane_state(&mut self, multi_pane: bool, active: bool, sync_input: bool) {
+        let multi_changed = self.multi_pane != multi_pane;
+        self.multi_pane = multi_pane;
+        self.pane_active = active;
+        self.pane_sync_input = sync_input;
+        if multi_changed {
+            let blocks_ui_active = self.is_blocks_ui_active();
+            self.blocks
+                .set_top_clearance(multi_pane, self.search_visible, blocks_ui_active);
+        }
+    }
+
+    /// Ensure the active focus handle for this terminal view is ready: when
+    /// Blocks Mode UI is active, lazily initializes the Blocks composer's
+    /// `InputState` and invokes its `.focus(window, cx)` so the cursor blinks
+    /// immediately on newly opened tabs and freshly split panes.
+    pub fn ensure_blocks_focus_handle(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        let blocks_ui_active =
+            crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+                && !self.session.alt_screen_active();
+        if blocks_ui_active {
+            self.blocks_ui_was_active = true;
+            blocks::focus_blocks_input(&mut self.blocks, window, cx)
+        } else {
+            self.focus_handle.clone()
+        }
+    }
+
+    fn blocks_engine_prefs(&self) -> blocks::BlockEnginePrefs {
+        crabport_core::config::with(|cfg| blocks::BlockEnginePrefs {
+            max_blocks: cfg.blocks.max_blocks,
+            auto_collapse_previous: cfg.blocks.auto_collapse_previous,
+            auto_collapse_line_threshold: cfg.blocks.auto_collapse_line_threshold,
+        })
+    }
+
+    /// Insert text (e.g. from the History / Snippets panel or clipboard paste):
+    /// appends into the Blocks composer input and focuses it when Blocks Mode UI is
+    /// active, or writes raw bytes straight to the PTY in classic / TUI mode.
+    pub fn insert_text_or_write(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let blocks_ui_active =
+            crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+                && !self.session.alt_screen_active();
+        if blocks_ui_active {
+            let input_state = blocks::ensure_blocks_input_state(&mut self.blocks, window, cx);
+            self.blocks_ui_was_active = true;
+            let current = input_state.read(cx).value().to_string();
+            let next = if current.is_empty() {
+                text.to_string()
+            } else {
+                format!("{current}{text}")
+            };
+            self.blocks.clear_output_selection();
+            let end = next.len();
+            input_state.update(cx, |state, cx| {
+                state.set_value(next, window, cx);
+                state.set_selected_range(end..end, cx);
+            });
+            let _ = blocks::focus_blocks_input(&mut self.blocks, window, cx);
+            cx.notify();
+        } else {
+            self.session.write_raw(text.as_bytes());
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    /// Execute a command (e.g. from the Snippets panel Run button): creates a
+    /// live Blocks Command Block when Blocks Mode UI is active, or writes the line
+    /// with `\r` to the PTY otherwise.
+    pub fn run_command_or_write(
+        &mut self,
+        cmd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let blocks_ui_active =
+            crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+                && !self.session.alt_screen_active();
+        if blocks_ui_active {
+            let fh = self.ensure_blocks_focus_handle(window, cx);
+            window.focus(&fh, cx);
+            self.run_blocks_command(cmd, cx);
+        } else {
+            self.session.write_raw(format!("{cmd}\r").as_bytes());
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    fn copy_blocks_output_selection(&self, cx: &mut Context<Self>) -> bool {
+        if let Some(selected) = self.blocks.selected_output_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn resolved_blocks_cwd(&self) -> Option<String> {
+        self.last_cwd
+            .clone()
+            .or_else(|| self.blocks.detected_cwd().map(ToOwned::to_owned))
+            .or_else(|| self.session.sftp_cwd().map(|p| p.as_str().to_string()))
+    }
+
+    fn refresh_blocks_completions(
+        &mut self,
+        input: &str,
+        auto_open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (comp_enabled, remote_paths) = crabport_core::config::with(|cfg| {
+            (cfg.blocks.completion_enabled, cfg.blocks.remote_path_completion)
+        });
+        if !comp_enabled {
+            self.blocks.completion.reset();
+            return;
+        }
+        let session_cmds = self.blocks.engine.session_commands();
+        let history = self.session.command_history();
+        let cwd = self.resolved_blocks_cwd();
+        let local_home = dirs::home_dir();
+        let is_remote = !self.remote_host.is_empty();
+        let remote_sftp_cwd = self.session.sftp_cwd();
+        let remote_entries: Vec<blocks::RemoteEntryHint> = if is_remote {
+            self.session
+                .sftp_entries()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|e| blocks::RemoteEntryHint {
+                            name: e.name.clone(),
+                            is_dir: e.is_dir,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let remote_dir = remote_sftp_cwd
+            .as_ref()
+            .filter(|_| !remote_entries.is_empty())
+            .map(|dir| (dir.as_str(), remote_entries.as_slice()));
+
+        let local_avail = if !is_remote {
+            Some(blocks::local_available_commands())
+        } else {
+            if self.blocks.remote_available_commands.is_none()
+                && !self.blocks.remote_commands_probe_started
+                && self.session.allow_exec_capture()
+            {
+                self.probe_remote_commands_for_completion(cx);
+            }
+            None
+        };
+        let available_commands = if is_remote {
+            self.blocks.remote_available_commands.as_deref()
+        } else {
+            local_avail.as_deref()
+        };
+
+        let host_cmd_desc = t!("terminal.blocks_comp_local").to_string();
+        let snippets: Vec<blocks::SnippetHint> = crate::app_state::AppState::snippets(cx)
+            .iter()
+            .map(|s| blocks::SnippetHint {
+                name: s.name.clone(),
+                command: s.command.clone(),
+                favorite: s.favorite,
+            })
+            .collect();
+        let ctx = blocks::CompletionContext {
+            session_commands: &session_cmds,
+            history: &history,
+            snippets: &snippets,
+            cwd: cwd.as_deref(),
+            local_home: local_home.as_deref(),
+            is_remote,
+            remote_path_completion: remote_paths && self.session.allow_exec_capture(),
+            remote_dir,
+            available_commands,
+            host_cmd_description: Some(&host_cmd_desc),
+        };
+        let needed = self.blocks.completion.update(input, &ctx, auto_open);
+        self.blocks.reset_comp_scroll();
+        if let Some(needed_dir) = needed {
+            self.probe_remote_dir_for_completion(needed_dir, cx);
+        }
+    }
+
+    /// Probe installed executables in the remote SSH host's `$PATH` once per
+    /// session so Blocks command completions only suggest tools that exist on
+    /// that remote machine.
+    fn probe_remote_commands_for_completion(&mut self, cx: &mut Context<Self>) {
+        if !self.session.allow_exec_capture() || self.blocks.remote_commands_probe_started {
+            return;
+        }
+        self.blocks.remote_commands_probe_started = true;
+        let rx = self.session.exec_capture(
+            blocks::build_remote_commands_probe(),
+            Duration::from_secs(4),
+            crabport_terminal::terminal::ExecCancel::default(),
+        );
+        cx.spawn(async move |this, cx| {
+            let received = rx.recv().await.ok();
+            let _ = this.update(cx, |view, cx| {
+                if let Some(out) = received {
+                    let parsed = blocks::parse_remote_commands_output(&out.output);
+                    if !parsed.is_empty() {
+                        tracing::debug!(
+                            host = %view.remote_host,
+                            count = parsed.len(),
+                            "blocks remote host PATH commands cached"
+                        );
+                        view.blocks.remote_available_commands = Some(Arc::new(parsed));
+                        if let Some(input_state) = view.blocks.input_state.as_ref() {
+                            let live = input_state.read(cx).value().to_string();
+                            if !live.trim().is_empty() && view.blocks.completion.open {
+                                view.refresh_blocks_completions(&live, true, cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Run a lightweight out-of-band `ls -1Ap` on the remote SSH host so
+    /// typing `cd /` or `ls /etc/` populates live directory completions
+    /// without touching the interactive shell or SFTP panel.
+    fn probe_remote_dir_for_completion(&self, target_dir: String, cx: &mut Context<Self>) {
+        if !self.session.allow_exec_capture() {
+            return;
+        }
+        let cmd = blocks::build_remote_ls_command(&target_dir);
+        let rx = self.session.exec_capture(
+            &cmd,
+            Duration::from_secs(2),
+            crabport_terminal::terminal::ExecCancel::default(),
+        );
+        cx.spawn(async move |this, cx| {
+            let received = rx.recv().await.ok();
+            let _ = this.update(cx, |view, cx| {
+                if let Some(out) = received {
+                    let entries = blocks::parse_ls_1ap_output(&out.output);
+                    view.blocks
+                        .completion
+                        .insert_remote_dir_entries(target_dir.clone(), entries);
+                    if let Some(input_state) = view.blocks.input_state.as_ref() {
+                        let live = input_state.read(cx).value().to_string();
+                        if !live.trim().is_empty() {
+                            view.refresh_blocks_completions(&live, true, cx);
+                        }
+                    }
+                    cx.notify();
+                } else {
+                    view.blocks.completion.clear_pending_remote_dir(&target_dir);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn on_blocks_draft_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.syncing_blocks_draft {
+            return;
+        }
+        let Some(input_state) = self.blocks.input_state.as_ref() else {
+            return;
+        };
+        let text = input_state.read(cx).value().to_string();
+        self.blocks.clear_output_selection();
+        self.blocks.engine.reset_history_cursor();
+        let auto_open = if self.blocks.suppress_auto_open_once {
+            self.blocks.suppress_auto_open_once = false;
+            false
+        } else {
+            true
+        };
+        self.refresh_blocks_completions(&text, auto_open, cx);
+        if let Some(cb) = self.on_blocks_sync.clone() {
+            cb(blocks::BlockSyncMsg::Draft(text), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_blocks_completion_item(
+        &mut self,
+        insert_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input_state) = self.blocks.input_state.clone() else {
+            return;
+        };
+        let end = insert_text.len();
+        input_state.update(cx, |state, cx| {
+            state.set_value(insert_text.clone(), window, cx);
+            state.set_selected_range(end..end, cx);
+            state.focus(window, cx);
+        });
+        if let Some(cb) = self.on_blocks_sync.clone() {
+            cb(blocks::BlockSyncMsg::Draft(insert_text.clone()), window, cx);
+        }
+        // `TextareaState::set_value` suppresses `InputEvent::Change`, so
+        // refresh completions explicitly right after applying the item. That
+        // lets chained completions (e.g. `ls Downlo` → `ls Downloads/` →
+        // listing entries inside `Downloads/`) work seamlessly on repeated
+        // Tab / Right-Arrow presses, while automatically closing the popup
+        // when no further candidates remain.
+        self.refresh_blocks_completions(&insert_text, true, cx);
+        cx.notify();
+    }
+
+    fn accept_blocks_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.blocks.completion.selected_item().cloned() {
+            self.apply_blocks_completion_item(item.insert_text, window, cx);
+        } else if let Some(input_state) = self.blocks.input_state.as_ref() {
+            let text = input_state.read(cx).value().to_string();
+            self.refresh_blocks_completions(&text, true, cx);
+            cx.notify();
+        }
+    }
+
+    /// Called when the user moved selection in the completion popup via `↑`/`↓`
+    /// and then pressed `Enter`: fills the selected completion and immediately
+    /// executes it.
+    fn confirm_and_run_blocks_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.blocks.completion.selected_item().cloned() else {
+            self.submit_blocks_input(window, cx);
+            return;
+        };
+        let Some(input_state) = self.blocks.input_state.clone() else {
+            return;
+        };
+        self.blocks.completion.reset();
+        self.syncing_blocks_draft = true;
+        input_state.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        self.syncing_blocks_draft = false;
+        if let Some(cb) = self.on_blocks_sync.clone() {
+            cb(blocks::BlockSyncMsg::Draft(String::new()), window, cx);
+        }
+        self.run_blocks_command(&item.insert_text, cx);
+    }
+
+    fn pick_blocks_completion(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.blocks.completion.items.get(idx).cloned() {
+            self.apply_blocks_completion_item(item.insert_text, window, cx);
+        }
+    }
+
+    pub(crate) fn submit_blocks_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input_state) = self.blocks.input_state.clone() else {
+            return;
+        };
+        let cmd = input_state.read(cx).value().to_string();
+        if cmd.trim().is_empty() {
+            return;
+        }
+        self.blocks.completion.reset();
+        self.syncing_blocks_draft = true;
+        input_state.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.syncing_blocks_draft = false;
+        if let Some(cb) = self.on_blocks_sync.clone() {
+            cb(blocks::BlockSyncMsg::Draft(String::new()), window, cx);
+        }
+        // Intercept registered Blocks slash commands (e.g. `/agent <prompt>`)
+        // before forwarding to the shell PTY.
+        if let Some(slash_cmd) = blocks::parse_slash_command(&cmd) {
+            let handled = self
+                .on_blocks_slash_command
+                .as_ref()
+                .is_some_and(|cb| cb(self.count, slash_cmd.clone(), window, cx));
+            if !handled {
+                let cwd = self.resolved_blocks_cwd().unwrap_or_default();
+                let prefs = self.blocks_engine_prefs();
+                let hint = match &slash_cmd {
+                    blocks::BlockSlashCommand::Agent { prompt } if prompt.is_empty() => {
+                        "Usage: /agent <instruction> (inline Agent execution hook ready)".to_string()
+                    }
+                    blocks::BlockSlashCommand::Agent { .. } => {
+                        "Agent slash-command hook reserved — inline execution not yet bound."
+                            .to_string()
+                    }
+                };
+                self.blocks.engine.push_synthetic_block(
+                    blocks::BlockKind::Agent,
+                    cmd,
+                    cwd,
+                    vec![blocks::BlockLine {
+                        spans: vec![blocks::BlockSpan {
+                            text: hint,
+                            fg: crate::color::text_muted(),
+                            bg: None,
+                            bold: false,
+                            italic: true,
+                            underline: false,
+                            hyperlink: None,
+                        }],
+                    }],
+                    blocks::BlockStatus::Done,
+                    prefs.max_blocks,
+                );
+            }
+            cx.notify();
+            return;
+        }
+        self.run_blocks_command(&cmd, cx);
+    }
+
+    fn run_blocks_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
+        let cwd_hint = self.resolved_blocks_cwd();
+        let prefs = self.blocks_engine_prefs();
+        if let Some(bytes) = self
+            .blocks
+            .submit_command(cmd, cwd_hint.as_deref(), &self.session, prefs)
+        {
+            self.blocks_bridge
+                .sync_snapshot(self.blocks.blocks(), self.blocks.selected_block());
+            if let Some(cb) = self.on_user_input.clone() {
+                cx.defer(move |cx| {
+                    cb(&bytes, cx);
+                });
+            }
+            self.needs_repaint.store(true, Ordering::Release);
+            cx.notify();
+        }
+    }
+
+    fn navigate_blocks_history(
+        &mut self,
+        older: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input_state) = self.blocks.input_state.clone() else {
+            return;
+        };
+        let current = input_state.read(cx).value().to_string();
+        let history = self.session.command_history();
+        if let Some(next_text) = self.blocks.navigate_history(older, &current, &history) {
+            self.blocks.completion.dismiss();
+            let end = next_text.len();
+            input_state.update(cx, |state, cx| {
+                state.set_value(next_text, window, cx);
+                state.set_selected_range(end..end, cx);
+            });
+            cx.notify();
+        }
     }
 
     fn resolve_keystroke(
@@ -1955,6 +2619,34 @@ impl TerminalView {
     // Search
     // -----------------------------------------------------------------
 
+    /// True when Blocks UI is currently displayed (Blocks mode enabled in
+    /// config and no full-screen TUI holds `ALT_SCREEN`).
+    pub fn is_blocks_ui_active(&self) -> bool {
+        crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+            && !self.session.alt_screen_active()
+    }
+
+    pub fn blocks_search_filter(&self) -> bool {
+        self.blocks_search_filter
+    }
+
+    pub fn toggle_blocks_search_filter(&mut self, cx: &mut Context<Self>) {
+        self.blocks_search_filter = !self.blocks_search_filter;
+        if self.is_blocks_ui_active() {
+            self.recompute_matches();
+            self.blocks_search_active = if self.blocks_search_matches.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            if let Some(idx) = self.blocks_search_active {
+                self.activate_match(idx, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
     /// Toggle the search overlay open/closed. When opening, lazily creates
     /// the `InputState` entity (bound to the current window) and focuses
     /// it so the user can start typing immediately.
@@ -1996,11 +2688,21 @@ impl TerminalView {
             self.search_state = Some(state);
         }
         self.search_visible = true;
+        let blocks_active = self.is_blocks_ui_active();
+        self.blocks
+            .set_top_clearance(self.multi_pane, true, blocks_active);
         // Clear any selection so the search highlights are the only overlay.
         *self.selection.lock() = None;
+        self.blocks.clear_output_selection();
         if let Some(state) = &self.search_state {
             // Focus the search input so typing goes straight into the query.
             state.focus_handle(cx).focus(window, cx);
+            let existing = state.read(cx).value().to_string();
+            if !existing.is_empty() && existing != self.search_query {
+                self.search_query = existing;
+                self.select_initial_match(cx);
+                return;
+            }
         }
         cx.notify();
     }
@@ -2010,10 +2712,20 @@ impl TerminalView {
         // Clear matches so highlights disappear.
         self.search_matches.clear();
         self.search_active = None;
+        self.blocks_search_matches.clear();
+        self.blocks_search_active = None;
+        self.blocks_search_filter = false;
         self.search_query.clear();
-        // Return keyboard focus to the terminal pane so the user can
-        // resume typing immediately after closing the search.
-        self.focus_handle.focus(window, cx);
+        let blocks_active = self.is_blocks_ui_active();
+        self.blocks
+            .set_top_clearance(self.multi_pane, false, blocks_active);
+        // Return keyboard focus to the active terminal input (Blocks composer
+        // when in Blocks mode, classic PTY focus handle otherwise).
+        if blocks_active {
+            blocks::focus_blocks_input(&mut self.blocks, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -2028,6 +2740,14 @@ impl TerminalView {
     fn on_search_query_changed(&mut self, query: &str, cx: &mut Context<Self>) {
         const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
         self.search_query = query.to_string();
+        if self.is_blocks_ui_active() {
+            // Blocks search runs in memory on captured block lines — update
+            // immediately without waiting for PTY lock debounce so filtering
+            // feels crisp and instantaneous.
+            self.search_debounce = self.search_debounce.wrapping_add(1);
+            self.select_initial_match(cx);
+            return;
+        }
         self.search_debounce = self.search_debounce.wrapping_add(1);
         let generation = self.search_debounce;
         let entity = cx.entity().downgrade();
@@ -2050,6 +2770,19 @@ impl TerminalView {
     /// closest to the cursor.
     fn select_initial_match(&mut self, cx: &mut Context<Self>) {
         self.recompute_matches();
+        if self.is_blocks_ui_active() {
+            self.blocks_search_active = if self.blocks_search_matches.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            if let Some(idx) = self.blocks_search_active {
+                self.activate_match(idx, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
         self.search_active = self.compute_initial_active();
         if let Some(idx) = self.search_active {
             self.activate_match(idx, cx);
@@ -2068,10 +2801,37 @@ impl TerminalView {
         self.select_initial_match(cx);
     }
 
-    /// Re-run the search against the current terminal grid. Called when
-    /// the query changes or when the grid is invalidated (resize, new
-    /// output). Safe to call even when the search overlay is closed.
+    fn current_blocks_sig(&self) -> (usize, u64) {
+        let len = self.blocks.blocks().len();
+        let last_rev = self.blocks.blocks().last().map_or(0, |b| b.output_rev);
+        (len, last_rev)
+    }
+
+    /// Re-run the search against the current terminal grid (or Blocks output).
     fn recompute_matches(&mut self) {
+        if self.is_blocks_ui_active() {
+            self.blocks_search_sig = self.current_blocks_sig();
+            if self.search_query.is_empty() {
+                self.blocks_search_matches.clear();
+                self.blocks_search_active = None;
+                return;
+            }
+            self.blocks_search_matches = blocks::compute_block_search_hits(
+                self.blocks.blocks(),
+                &self.search_query,
+                self.blocks_search_filter,
+            );
+            if let Some(idx) = self.blocks_search_active
+                && idx >= self.blocks_search_matches.len()
+            {
+                self.blocks_search_active = if self.blocks_search_matches.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                };
+            }
+            return;
+        }
         if self.search_query.is_empty() {
             self.search_matches.clear();
             self.search_active = None;
@@ -2112,6 +2872,23 @@ impl TerminalView {
 
     /// Advance the active match in the given direction, wrapping around.
     pub fn advance_match(&mut self, dir: search::SearchDirection, cx: &mut Context<Self>) {
+        if self.is_blocks_ui_active() {
+            if self.blocks_search_matches.is_empty() {
+                self.flush_pending_search(cx);
+                return;
+            }
+            let len = self.blocks_search_matches.len();
+            let new_idx = match (self.blocks_search_active, dir) {
+                (Some(i), search::SearchDirection::Next) => Some((i + 1) % len),
+                (Some(i), search::SearchDirection::Prev) => Some((i + len - 1) % len),
+                (None, _) => Some(0),
+            };
+            if let Some(idx) = new_idx {
+                self.blocks_search_active = Some(idx);
+                self.activate_match(idx, cx);
+            }
+            return;
+        }
         if self.search_matches.is_empty() {
             // Enter right after typing: the debounced scan has not run yet,
             // so run it now rather than ignoring the key.
@@ -2130,8 +2907,25 @@ impl TerminalView {
         }
     }
 
-    /// Scroll the terminal to the match at `index` and request a repaint.
+    /// Scroll the terminal (or Blocks feed) to the match at `index` and repaint.
     fn activate_match(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.is_blocks_ui_active() {
+            if let Some(hit) = self.blocks_search_matches.get(index).cloned() {
+                self.blocks.set_selected_block(Some(hit.block_id));
+                if let Some(b) = self
+                    .blocks
+                    .engine
+                    .blocks
+                    .iter_mut()
+                    .find(|b| b.id == hit.block_id)
+                {
+                    b.collapsed = false;
+                }
+                self.blocks.scroll_to_block(hit.block_id);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(m) = self.search_matches.get(index) {
             self.session.scroll_to_match(m);
             self.needs_repaint
@@ -2154,11 +2948,19 @@ impl TerminalView {
     }
 
     pub fn search_active(&self) -> Option<usize> {
-        self.search_active
+        if self.is_blocks_ui_active() {
+            self.blocks_search_active
+        } else {
+            self.search_active
+        }
     }
 
     pub fn search_match_count(&self) -> usize {
-        self.search_matches.len()
+        if self.is_blocks_ui_active() {
+            self.blocks_search_matches.len()
+        } else {
+            self.search_matches.len()
+        }
     }
 }
 // ---- GPUI Render ----
@@ -2168,43 +2970,60 @@ impl Render for TerminalView {
         if self.pending_paste {
             self.pending_paste = false;
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let bytes = text.into_bytes();
-                self.session.write(&bytes);
-                if let Some(cb) = self.on_user_input.clone() {
-                    cx.defer(move |cx| {
-                        cb(&bytes, cx);
-                    });
+                let blocks_ui_active =
+                    crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+                        && !self.session.alt_screen_active();
+                if blocks_ui_active {
+                    self.insert_text_or_write(&text, _window, cx);
+                } else {
+                    let bytes = if self.session.bracketed_paste_mode() {
+                        keybind::wrap_bracketed_paste(&text)
+                    } else {
+                        text.into_bytes()
+                    };
+                    self.session.write(&bytes);
+                    if let Some(cb) = self.on_user_input.clone() {
+                        cx.defer(move |cx| {
+                            cb(&bytes, cx);
+                        });
+                    }
                 }
             }
         }
         if self.pending_copy {
             self.pending_copy = false;
-            let sel = self.selection.lock().clone();
-            let text = match sel {
-                Some(ref sel) if !sel.is_empty() => Self::copy_selected_text(&self.session, sel),
-                _ => self.session.with_term(|term| {
-                    let grid = term.grid();
-                    let display_offset = grid.display_offset();
-                    let num_cols = grid.columns();
-                    let num_lines = grid.screen_lines();
-                    let mut result = String::new();
-                    for row in 0..num_lines {
-                        let grid_row = row as i32 - display_offset as i32;
-                        let line_text = crate::views::terminal::selection::extract_row_text(
-                            grid, grid_row, 0, num_cols,
-                        );
-                        let trimmed = line_text.trim_end();
-                        if !trimmed.is_empty() || row + 1 < num_lines {
-                            result.push_str(trimmed);
-                            if row + 1 < num_lines {
-                                result.push('\n');
+            if let Some(blocks_sel) = self.blocks.selected_output_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(blocks_sel));
+            } else {
+                let sel = self.selection.lock().clone();
+                let text = match sel {
+                    Some(ref sel) if !sel.is_empty() => {
+                        Self::copy_selected_text(&self.session, sel)
+                    }
+                    _ => self.session.with_term(|term| {
+                        let grid = term.grid();
+                        let display_offset = grid.display_offset();
+                        let num_cols = grid.columns();
+                        let num_lines = grid.screen_lines();
+                        let mut result = String::new();
+                        for row in 0..num_lines {
+                            let grid_row = row as i32 - display_offset as i32;
+                            let line_text = crate::views::terminal::selection::extract_row_text(
+                                grid, grid_row, 0, num_cols,
+                            );
+                            let trimmed = line_text.trim_end();
+                            if !trimmed.is_empty() || row + 1 < num_lines {
+                                result.push_str(trimmed);
+                                if row + 1 < num_lines {
+                                    result.push('\n');
+                                }
                             }
                         }
-                    }
-                    result
-                }),
-            };
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        result
+                    }),
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
         }
 
         // Auto-detect font config changes made elsewhere (e.g. the Settings
@@ -2340,18 +3159,416 @@ impl Render for TerminalView {
         let spinner_rotation_mrad = ov.spinner_rotation.load(Ordering::Relaxed);
         drop(ov);
 
+        // Blocks Block Mode: when enabled in config and no full-screen TUI
+        // (Vim, Neovim, htop, less, tmux) holds `ALT_SCREEN`, render the
+        // command-block workspace + modern bottom input composer with a smooth
+        // cross-fade + slide transition when entering or exiting Blocks Mode.
+        let (blocks_mode, blocks_comp_enabled) = crabport_core::config::with(|cfg| {
+            (cfg.appearance.terminal.block_mode, cfg.blocks.completion_enabled)
+        });
+        let in_alt_screen = self.session.alt_screen_active();
+        let blocks_ui_active = blocks_mode && !in_alt_screen;
+        let blocks_presence = gpui_animation::presence::Presence::new(
+            ElementId::Name(format!("blocks-mode-presence-{}", self.count).into()),
+            blocks_ui_active,
+            std::time::Duration::from_millis(380),
+            crate::motion::EASE_STANDARD,
+        )
+        .exit(
+            std::time::Duration::from_millis(300),
+            crate::motion::EASE_STANDARD,
+        )
+        .sample(_window, cx);
+
+        let mut blocks_transition_overlay: Option<AnyElement> = None;
+
+        if blocks_mode || blocks_presence.is_mounted() {
+            if blocks_mode {
+                let pending_ext = self.blocks_bridge.take_external_commands();
+                if !pending_ext.is_empty() {
+                    self.blocks.adopt_external_blocks(pending_ext);
+                }
+                let prefs = self.blocks_engine_prefs();
+                let still_running = self.blocks.sync_from_session(&self.session, prefs);
+                let snap_rev = self.blocks.engine.snapshot_rev;
+                if snap_rev != self.last_blocks_bridge_rev {
+                    self.last_blocks_bridge_rev = snap_rev;
+                    self.blocks_bridge
+                        .sync_snapshot(self.blocks.blocks(), self.blocks.selected_block());
+                }
+                if blocks_ui_active && still_running && self.blocks.needs_settle_poll() {
+                    _window.request_animation_frame();
+                }
+            }
+            if blocks_presence.is_mounted() {
+                let input_state = blocks::ensure_blocks_input_state(&mut self.blocks, _window, cx);
+                if blocks_ui_active && !self.blocks_ui_was_active {
+                    self.blocks_ui_was_active = true;
+                    blocks::focus_blocks_input(&mut self.blocks, _window, cx);
+                } else if !blocks_ui_active && self.blocks_ui_was_active {
+                    self.blocks_ui_was_active = false;
+                    _window.focus(&focus_handle, cx);
+                }
+                self.blocks.flush_scroll_bottom();
+
+                let cwd_label = self.resolved_blocks_cwd().unwrap_or_default();
+                let host_label = if self.remote_host.is_empty() {
+                    t!("terminal.local_label").to_string()
+                } else {
+                    self.remote_host.clone()
+                };
+
+                let entity_for_blocks = cx.entity();
+                let callbacks = blocks::BlocksRenderCallbacks {
+                    on_copy_command: Rc::new(|cmd, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                    }),
+                    on_copy_output: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |block_id, cx| {
+                            let out = ent
+                                .read(cx)
+                                .blocks
+                                .blocks()
+                                .iter()
+                                .find(|b| b.id == block_id)
+                                .map(|b| b.plain_output());
+                            if let Some(out) = out {
+                                cx.write_to_clipboard(ClipboardItem::new_string(out));
+                            }
+                        }
+                    }),
+                    on_rerun: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |cmd, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.run_blocks_command(&cmd, cx);
+                            });
+                        }
+                    }),
+                    on_toggle_collapse: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |block_id, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.blocks.toggle_collapse(block_id);
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_select_block: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |block_id, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.blocks.set_selected_block(Some(block_id));
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_output_selection: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |ev, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                let should_refocus_input = this.blocks.apply_output_selection(ev);
+                                if should_refocus_input {
+                                    blocks::focus_blocks_input(&mut this.blocks, window, cx);
+                                } else if this.blocks.has_output_selection() {
+                                    window.focus(&this.focus_handle, cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_hover_link: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |source_block_id, next_link, pos, mod_held, cx| {
+                            ent.update(cx, |this, cx| {
+                                // Ignore clear events from a previously hovered
+                                // block after another block has already claimed
+                                // hover during the same MouseMove dispatch pass.
+                                if next_link.is_none()
+                                    && this
+                                        .blocks
+                                        .hovered_link
+                                        .as_ref()
+                                        .is_some_and(|h| h.block_id != source_block_id)
+                                {
+                                    return;
+                                }
+                                let changed_link = this.blocks.set_hovered_link(next_link.clone());
+                                let changed_mod = this.blocks.set_link_modifier_held(mod_held);
+                                if let Some(t) = &this.tooltip {
+                                    if let Some(link) = &next_link {
+                                        let hint = blocks::format_link_tooltip(&link.target);
+                                        t.update(cx, |ctrl, cx| ctrl.show(hint, pos, cx));
+                                    } else if changed_link {
+                                        t.update(cx, |ctrl, cx| ctrl.hide(cx));
+                                    }
+                                }
+                                if changed_link || changed_mod {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_open_link: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |target, cx| {
+                            let tooltip = ent.read(cx).tooltip.clone();
+                            if let Some(t) = tooltip {
+                                t.update(cx, |ctrl, cx| ctrl.dismiss(cx));
+                            }
+                            blocks::open_output_link(&target, cx);
+                        }
+                    }),
+                    on_link_modifier_changed: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |held, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.blocks.set_link_modifier_held(held) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_copy_selection: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |cx| ent.update(cx, |this, cx| this.copy_blocks_output_selection(cx))
+                    }),
+                    on_interrupt: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |cx| {
+                            ent.update(cx, |this, cx| {
+                                this.write_user_bytes(&[0x03], cx);
+                                this.needs_repaint.store(true, Ordering::Release);
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_clear: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.blocks.clear_blocks();
+                                this.blocks_bridge.sync_snapshot(
+                                    this.blocks.blocks(),
+                                    this.blocks.selected_block(),
+                                );
+                                if let Some(cb) = this.on_blocks_sync.clone() {
+                                    cb(blocks::BlockSyncMsg::Clear, window, cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_submit: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.submit_blocks_input(window, cx);
+                            });
+                        }
+                    }),
+                    on_history_nav: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |older, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.navigate_blocks_history(older, window, cx);
+                            });
+                        }
+                    }),
+                    on_accept_completion: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.accept_blocks_completion(window, cx);
+                            });
+                        }
+                    }),
+                    on_confirm_and_run_completion: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.confirm_and_run_blocks_completion(window, cx);
+                            });
+                        }
+                    }),
+                    on_pick_completion: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |idx, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.pick_blocks_completion(idx, window, cx);
+                            });
+                        }
+                    }),
+                    on_move_completion: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |delta, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.blocks.completion.move_selection(delta) {
+                                    this.blocks.ensure_comp_selected_visible();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_dismiss_completion: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |cx| {
+                            ent.update(cx, |this, cx| {
+                                this.blocks.completion.dismiss();
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_select_adjacent_block: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |delta, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.blocks.select_adjacent_block(delta) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_toggle_selected_block: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |cx| {
+                            ent.update(cx, |this, cx| {
+                                if let Some(id) = this.blocks.selected_block() {
+                                    this.blocks.toggle_collapse(id);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_rerun_selected_block: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |cx| {
+                            ent.update(cx, |this, cx| {
+                                if let Some(id) = this.blocks.selected_block()
+                                    && let Some(cmd) = this
+                                        .blocks
+                                        .blocks()
+                                        .iter()
+                                        .find(|b| b.id == id)
+                                        .map(|b| b.command.clone())
+                                {
+                                    this.run_blocks_command(&cmd, cx);
+                                }
+                            });
+                        }
+                    }),
+                    on_copy_selected_block: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |cx| {
+                            let text = ent.read(cx).blocks.selected_block().and_then(|id| {
+                                ent.read(cx)
+                                    .blocks
+                                    .blocks()
+                                    .iter()
+                                    .find(|b| b.id == id)
+                                    .map(|b| b.plain_output())
+                            });
+                            if let Some(out) = text {
+                                cx.write_to_clipboard(ClipboardItem::new_string(out));
+                            }
+                        }
+                    }),
+                    on_open_search: Rc::new({
+                        let ent = entity_for_blocks;
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.toggle_search(window, cx);
+                            });
+                        }
+                    }),
+                };
+
+                if self.search_visible
+                    && !self.search_query.is_empty()
+                    && self.current_blocks_sig() != self.blocks_search_sig
+                {
+                    self.recompute_matches();
+                }
+
+                let active_hit = self
+                    .blocks_search_active
+                    .and_then(|idx| self.blocks_search_matches.get(idx))
+                    .map(|h| (h.block_id, h.occ_in_block));
+                let blocks_search = if self.search_visible && !self.search_query.is_empty() {
+                    blocks::BlocksSearchState {
+                        query: &self.search_query,
+                        filter_only: self.blocks_search_filter,
+                        active_hit,
+                    }
+                } else {
+                    blocks::BlocksSearchState::default()
+                };
+
+                let blocks_focused = input_state.read(cx).focus_handle(cx).is_focused(_window);
+                let top_pad = px(self.blocks.sample_top_pad(_window));
+                let pane_active = !self.multi_pane || self.pane_active;
+                let blocks_body = blocks::render_blocks_view(
+                    self.count,
+                    &mut self.blocks,
+                    &input_state,
+                    blocks_focused,
+                    self.multi_pane,
+                    pane_active,
+                    self.multi_pane && self.pane_sync_input,
+                    self.remote_host.is_empty(),
+                    blocks_comp_enabled,
+                    blocks_search,
+                    blocks_presence.progress,
+                    top_pad,
+                    &cwd_label,
+                    &host_label,
+                    font_size,
+                    self.tooltip.clone(),
+                    callbacks,
+                    _window,
+                    cx,
+                );
+
+                // Always keep the Blocks view mounted inside the single stable
+                // root container below (never swapping root containers at
+                // `progress >= 0.999`) so enter/exit transitions never remount
+                // children or replay inner animations.
+                blocks_transition_overlay = Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(blocks_body)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let blocks_settled = blocks_ui_active && blocks_presence.progress >= 0.999;
+
+        // Transitioning out of Blocks UI (into Vim/ALT_SCREEN or toggling Blocks
+        // Mode OFF): hand keyboard focus back to the native PTY canvas.
+        if !blocks_ui_active && self.blocks_ui_was_active {
+            self.blocks_ui_was_active = false;
+            _window.focus(&focus_handle, cx);
+        }
+
         div()
             .id(ElementId::Name(
                 format!("terminal-view-{}", self.count).into(),
             ))
-            .pt_2()
-            .pl_2()
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .overflow_hidden()
             .bg(rgb(term_bg()))
             .track_focus(&focus_handle)
-            .key_context("CrabPortTerminal")
+            .key_context(if self.session.alt_screen_active() {
+                "CrabPortTerminal AltScreen"
+            } else {
+                "CrabPortTerminal"
+            })
             .on_action(cx.listener(|this, _: &TerminalTab, _window, cx| {
                 this.write_user_bytes(b"	", cx);
                 this.session.scroll_to_bottom();
@@ -2411,6 +3628,38 @@ impl Render for TerminalView {
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                // While Blocks Mode UI is active, focus only lands on the root
+                // terminal handle when the user has selected text inside a
+                // Blocks output block — handle Cmd/Ctrl+C and Escape cleanly and
+                // never leak keys to the hidden classic PTY underneath.
+                let blocks_active_now = crabport_core::config::with(|cfg| {
+                    cfg.appearance.terminal.block_mode
+                }) && !this.session.alt_screen_active();
+                if blocks_active_now {
+                    let m = &event.keystroke.modifiers;
+                    let is_copy = if cfg!(target_os = "macos") {
+                        m.platform && !m.control && !m.alt && !m.shift
+                    } else {
+                        m.control && !m.platform && !m.alt && !m.shift
+                    };
+                    if is_copy && event.keystroke.key.as_str() == "c" {
+                        if this.copy_blocks_output_selection(cx) {
+                            cx.stop_propagation();
+                        }
+                    } else if !m.control
+                        && !m.alt
+                        && !m.platform
+                        && !m.shift
+                        && event.keystroke.key.as_str() == "escape"
+                        && this.blocks.has_output_selection()
+                    {
+                        this.blocks.clear_output_selection();
+                        blocks::focus_blocks_input(&mut this.blocks, _window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 // Kitty keyboard protocol: when active, every key is encoded as
                 // `CSI u` (or its function-key escape) and routed straight to the
                 // PTY, bypassing the IME text path. This is what lets TUI tools
@@ -2489,8 +3738,10 @@ impl Render for TerminalView {
                         // terminal as a DEL (#58). So: when preedit is active
                         // AND the matched byte is an editing key, fall through
                         // to the platform instead of writing.
-                        let is_editing_key =
-                            matches!(bytes.as_slice(), [0x08] | [0x7f] | [0x1b, b'[', b'3', b'~']);
+                        let is_editing_key = matches!(
+                            bytes.as_slice(),
+                            [0x08] | [0x7f] | [0x1b] | [b'\r'] | [0x1b, b'[', b'3', b'~']
+                        );
                         let composing = this
                             .marked_text
                             .lock()
@@ -2536,8 +3787,22 @@ impl Render for TerminalView {
                             .map(|s| !s.is_empty())
                             .unwrap_or(false);
                         if !composing {
+                            // Encode Alt+<key> / Ctrl+Alt+<key> as ESC-prefixed
+                            // Meta sequences so Vim/Neovim `<M-...>` and
+                            // `<C-M-...>` shortcuts work. On macOS, restrict
+                            // Option-as-Meta to alternate-screen TUIs so Option
+                            // still types accented characters in plain shells.
+                            let allow_alt_meta =
+                                !cfg!(target_os = "macos") || this.session.alt_screen_active();
                             let bytes = keybind::control_byte(&event.keystroke)
                                 .map(|byte| vec![byte])
+                                .or_else(|| {
+                                    if allow_alt_meta {
+                                        keybind::encode_alt_key(&event.keystroke)
+                                    } else {
+                                        None
+                                    }
+                                })
                                 .or_else(|| {
                                     keybind::encode_special_key(
                                         &event.keystroke.key,
@@ -2558,7 +3823,36 @@ impl Render for TerminalView {
                     }
                 }
             }))
-            .child(
+            .child(if blocks_settled {
+                // Settled fully inside Blocks Mode: keep the PTY grid dimensions
+                // synced without spending frame time shaping/painting classic
+                // terminal glyphs underneath.
+                canvas(
+                    move |bounds, window, _cx| {
+                        let _ = sync_pty_grid(
+                            bounds,
+                            cell_width,
+                            line_height,
+                            &last_resized_grid,
+                            &session,
+                            &selection_prepaint,
+                            window,
+                            view_id,
+                        );
+                        *last_bounds.lock() = Some(bounds);
+                    },
+                    |_bounds, _state, _window, _cx| {},
+                )
+                .absolute()
+                .inset_0()
+                .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .pt_2()
+                    .pl_2()
+                    .relative()
+                    .child(
                 canvas(
                     // ---- prepaint: resize + try-lock incremental snapshot ----
                     move |bounds, window, _cx| {
@@ -3350,15 +4644,12 @@ impl Render for TerminalView {
                             }
                         }
                     }),
-            )
-            // Scrollbar overlay: only visible when there is scrollback history.
-            // Uses the same `gpui_component::Scrollbar` widget as the rest of
-            // the app (History / SFTP / Snippets / Tunnels panels, About
-            // window, …) so styling, hover/drag, and fade animations stay
-            // consistent. The handle (`TerminalScrollbarHandle`) bridges the
-            // pixel-based `ScrollbarHandle` API to the alacritty grid's
-            // row-based scroll model.
-            .when(history_size_sb.load(Ordering::Relaxed) > 0, |el| {
+                )
+                .into_any_element()
+            })
+            // Scrollbar overlay: only visible when there is scrollback history
+            // and the classic PTY canvas is visible.
+            .when(!blocks_settled && history_size_sb.load(Ordering::Relaxed) > 0, |el| {
                 // Keep the handle's line_height fresh so its `offset()` /
                 // `content_size()` math agrees with the latest font metrics.
                 scrollbar_handle.set_line_height(line_height);
@@ -3370,6 +4661,8 @@ impl Render for TerminalView {
                     .smooth(false),
                 )
             })
+            // Mid-transition Blocks enter/exit cross-fade overlay.
+            .when_some(blocks_transition_overlay, |el, overlay| el.child(overlay))
             // Connection overlay — shown for remote sessions (SSH / Telnet)
             // and during the local-PTY startup window, while
             // `PendingPtyBackend` is constructing the real `PtyBackend` on a
@@ -3397,11 +4690,18 @@ impl Render for TerminalView {
                     Some(on_reconnect),
                 ))
             })
+            .into_any_element()
     }
 }
 
 impl Focusable for TerminalView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+            && !self.session.alt_screen_active()
+            && let Some(ref input) = self.blocks.input_state
+        {
+            return input.read(cx).focus_handle(cx);
+        }
         self.focus_handle.clone()
     }
 }

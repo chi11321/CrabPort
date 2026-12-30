@@ -90,17 +90,35 @@ macro_rules! entries {
 /// GPUI key context for bindings scoped to a focused terminal.
 const TERM: Option<&str> = Some("CrabPortTerminal");
 
+/// On Windows/Linux, app shortcuts using `Ctrl` (`ctrl-d`, `ctrl-f`, `ctrl-k`,
+/// `ctrl-q`) collide directly with core Vim / TUI shortcuts (`<C-d>` half-page
+/// down, `<C-f>` page down, `<C-k>` digraph, `<C-q>` Visual Block mode).
+/// Exclude `AltScreen` on non-macOS so those keys pass straight through to Vim,
+/// Neovim, Less, Htop, Tmux, etc. On macOS those shortcuts use `Cmd`, which
+/// never collides with Vim's `Ctrl` bindings.
+const GLOBAL_NO_ALT: Option<&str> = if cfg!(target_os = "macos") {
+    None
+} else {
+    Some("!AltScreen")
+};
+const TERM_NO_ALT: Option<&str> = if cfg!(target_os = "macos") {
+    Some("CrabPortTerminal")
+} else {
+    Some("CrabPortTerminal && !AltScreen")
+};
+
 /// The full list of configurable keybinds. Order is preserved for display.
 /// Returned as a `Vec` because the default keystrokes are platform-
 /// conditional (cfg!) which can't be used in a `const`/`static` context.
 pub fn catalog() -> Vec<CatalogEntry> {
     entries!(
         // ---- App-level (configurable) ----
-        "toggle_command" => crate::app::ToggleCommand, None, plat("cmd-k", "ctrl-k"), true;
+        "toggle_command" => crate::app::ToggleCommand, GLOBAL_NO_ALT, plat("cmd-k", "ctrl-k"), true;
+        "toggle_block_mode" => crate::app::ToggleBlockMode, GLOBAL_NO_ALT, plat("cmd-shift-b", "ctrl-shift-b"), true;
         "open_settings" => crate::menus::OpenSettings, None, plat("cmd-,", "ctrl-,"), true;
         "open_about" => crate::menus::OpenAbout, None, plat("cmd-shift-a", "ctrl-shift-a"), true;
         // ---- App-level (not configurable, still registered) ----
-        "quit" => crate::menus::Quit, None, plat("cmd-q", "ctrl-q"), false;
+        "quit" => crate::menus::Quit, GLOBAL_NO_ALT, plat("cmd-q", "ctrl-q"), false;
         "hide" => crate::menus::Hide, None, plat("cmd-h", ""), false;
         "minimize" => crate::menus::Minimize, None, plat("cmd-m", ""), false;
         "zoom" => crate::menus::Zoom, None, "", false;
@@ -111,8 +129,8 @@ pub fn catalog() -> Vec<CatalogEntry> {
         "terminal_increase_font" => crate::app::TerminalIncreaseFont, TERM, plat("cmd-=", "ctrl-="), true;
         "terminal_decrease_font" => crate::app::TerminalDecreaseFont, TERM, plat("cmd--", "ctrl--"), true;
         "terminal_reset_font" => crate::app::TerminalResetFont, TERM, plat("cmd-0", "ctrl-0"), true;
-        "terminal_search" => crate::app::TerminalSearch, TERM, plat("cmd-f", "ctrl-f"), true;
-        "split_vertical" => crate::app::SplitVertical, TERM, plat("cmd-d", "ctrl-d"), true;
+        "terminal_search" => crate::app::TerminalSearch, TERM_NO_ALT, plat("cmd-f", "ctrl-f"), true;
+        "split_vertical" => crate::app::SplitVertical, TERM_NO_ALT, plat("cmd-d", "ctrl-d"), true;
         "split_horizontal" => crate::app::SplitHorizontal, TERM, plat("cmd-shift-d", "ctrl-shift-d"), true;
         // ⌘W closes the focused pane, or the tab when it is the last one.
         // Empty on other platforms: Ctrl+W is 0x17 (delete word) and must
@@ -272,4 +290,23 @@ pub fn find_conflict(current_action_id: &str, new_keystroke: &str) -> Option<(St
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_catalog_context_predicates_parse_cleanly() {
+        for entry in catalog() {
+            if let Some(ctx) = entry.context {
+                assert!(
+                    KeyBindingContextPredicate::parse(ctx).is_ok(),
+                    "invalid context predicate {:?} on {}",
+                    ctx,
+                    entry.action_id
+                );
+            }
+        }
+    }
 }

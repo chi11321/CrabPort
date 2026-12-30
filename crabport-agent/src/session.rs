@@ -86,6 +86,16 @@ pub trait AgentSession: Send + Sync {
         String::new()
     }
 
+    /// Structured command-block transcript when the pane is currently in
+    /// Blocks mode (not alt-screen) and has captured blocks.
+    ///
+    /// Returning `Some(transcript)` lets `terminal_read` hand the model clean
+    /// command/cwd/status/selected-block structure while leaving [`Self::dump_text`]
+    /// and [`Self::try_dump_text`] on raw grid lines for `terminal_run` diffing.
+    fn dump_command_blocks(&self, _lines: usize) -> Option<String> {
+        None
+    }
+
     /// Monotonic counter of writes into the terminal grid, when the session
     /// can provide one.
     ///

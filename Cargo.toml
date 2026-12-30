@@ -78,6 +78,7 @@ members = [
     "crabport-sftp",
     "crabport-ui",
     "crabport-terminal",
+    "crabport-blocks",
     "crabport-tunnel",
     "crabport-proxy",
     "crabport-telnet",

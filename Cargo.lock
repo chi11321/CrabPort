@@ -1340,6 +1340,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabport-blocks"
+version = "0.1.6"
+dependencies = [
+ "alacritty_terminal",
+ "crabport-terminal",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "crabport-core"
 version = "0.1.6"
 dependencies = [
@@ -1476,6 +1488,7 @@ dependencies = [
  "chrono",
  "crabport-agent",
  "crabport-ai",
+ "crabport-blocks",
  "crabport-core",
  "crabport-serial",
  "crabport-sftp",

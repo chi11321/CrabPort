@@ -53,6 +53,16 @@ pub fn default_bindings() -> Vec<Binding> {
         ..Modifiers::default()
     };
 
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+
     let platform = Modifiers {
         platform: true,
         ..Modifiers::default()
@@ -139,6 +149,37 @@ pub fn default_bindings() -> Vec<Binding> {
             key: "\\",
             action: KeyAction::Bytes(vec![0x1c]),
         },
+        // ---- Modified special keys (must precede bare fallbacks) ----
+        Binding {
+            modifiers: ctrl,
+            key: "backspace",
+            action: KeyAction::Bytes(vec![0x08]),
+        },
+        Binding {
+            modifiers: alt,
+            key: "backspace",
+            action: KeyAction::Bytes(vec![0x1b, 0x7f]),
+        },
+        Binding {
+            modifiers: alt,
+            key: "enter",
+            action: KeyAction::Bytes(vec![0x1b, b'\r']),
+        },
+        Binding {
+            modifiers: alt,
+            key: "escape",
+            action: KeyAction::Bytes(vec![0x1b, 0x1b]),
+        },
+        Binding {
+            modifiers: alt,
+            key: "tab",
+            action: KeyAction::Bytes(vec![0x1b, b'\t']),
+        },
+        Binding {
+            modifiers: shift,
+            key: "tab",
+            action: KeyAction::Bytes(b"\x1b[Z".to_vec()),
+        },
         // ---- Special keys ----
         Binding {
             modifiers: Modifiers::default(),
@@ -184,12 +225,13 @@ fn binding_ctrl(letter: &'static str, byte: u8) -> Binding {
 // Lookup
 // ---------------------------------------------------------------
 
-/// Match a keystroke against the binding list.  Returns the first
-/// binding whose modifiers are a subset of the event's modifiers
-/// and whose key matches.
+/// Match a keystroke against the binding list.
 ///
-/// We use a subset match so that e.g. `Ctrl+Shift+C` doesn't
-/// accidentally trigger the `Ctrl+C` binding.
+/// `control`, `alt`, `platform`, and `function` must match **exactly** so a
+/// bare binding (like `backspace`) never swallows `Alt+Backspace` or
+/// `Ctrl+Backspace`, and `Ctrl+h` never swallows `Ctrl+Alt+h`. `shift` uses a
+/// subset check so more-specific `Ctrl+Shift+C` rules (listed first) win while
+/// unbound `Ctrl+Shift+<letter>` keys still fall back to their `Ctrl` rule.
 pub fn resolve<'a>(keystroke: &Keystroke, bindings: &'a [Binding]) -> Option<&'a KeyAction> {
     let ev = &keystroke.modifiers;
 
@@ -199,15 +241,12 @@ pub fn resolve<'a>(keystroke: &Keystroke, bindings: &'a [Binding]) -> Option<&'a
             if keystroke.key.as_str() != b.key {
                 return false;
             }
-            // All modifiers in the binding must be present in the event.
-            // Any extra modifiers in the event are ok (they won't match
-            // a more-specific rule first — the list is ordered).
             let bm = &b.modifiers;
-            (!bm.control || ev.control)
+            bm.control == ev.control
+                && bm.alt == ev.alt
+                && bm.platform == ev.platform
+                && bm.function == ev.function
                 && (!bm.shift || ev.shift)
-                && (!bm.alt || ev.alt)
-                && (!bm.platform || ev.platform)
-                && (!bm.function || ev.function)
         })
         .map(|b| &b.action)
 }
@@ -347,8 +386,77 @@ mod tests {
         // `-` without Shift has no control byte (sending CR here would act
         // like Enter in the shell).
         assert_eq!(control_byte(&key("-", ctrl())), None);
-        assert_eq!(control_byte(&key("/", ctrl())), None);
         assert_eq!(control_byte(&key("1", ctrl())), None);
+        assert_eq!(control_byte(&key("9", ctrl())), None);
+    }
+
+    #[test]
+    fn vim_ctrl_digits_and_slash_map_to_xterm_control_bytes() {
+        // Vim `<C-^>` (alternate buffer) is commonly pressed as Ctrl+6 without Shift.
+        assert_eq!(control_byte(&key("6", ctrl())), Some(0x1e));
+        // Vim/Neovim `<C-/>` and `<C-_>` map to US (0x1f).
+        assert_eq!(control_byte(&key("/", ctrl())), Some(0x1f));
+        assert_eq!(control_byte(&key("7", ctrl())), Some(0x1f));
+        assert_eq!(control_byte(&key("2", ctrl())), Some(0x00));
+        assert_eq!(control_byte(&key("3", ctrl())), Some(0x1b));
+        assert_eq!(control_byte(&key("4", ctrl())), Some(0x1c));
+        assert_eq!(control_byte(&key("5", ctrl())), Some(0x1d));
+        assert_eq!(control_byte(&key("8", ctrl())), Some(0x7f));
+    }
+
+    #[test]
+    fn alt_keys_encode_as_esc_prefixed_meta_sequences() {
+        assert_eq!(
+            encode_alt_key(&key("j", alt())).as_deref(),
+            Some(b"\x1bj".as_slice())
+        );
+        let mut alt_shift = alt();
+        alt_shift.shift = true;
+        assert_eq!(
+            encode_alt_key(&key("j", alt_shift)).as_deref(),
+            Some(b"\x1bJ".as_slice())
+        );
+        assert_eq!(
+            encode_alt_key(&key("backspace", alt())).as_deref(),
+            Some(b"\x1b\x7f".as_slice())
+        );
+        let mut ctrl_alt = ctrl();
+        ctrl_alt.alt = true;
+        assert_eq!(
+            encode_alt_key(&key("h", ctrl_alt)).as_deref(),
+            Some(b"\x1b\x08".as_slice())
+        );
+        // Cmd+Alt is left to the host OS.
+        let mut cmd_alt = alt();
+        cmd_alt.platform = true;
+        assert_eq!(encode_alt_key(&key("j", cmd_alt)), None);
+    }
+
+    #[test]
+    fn modified_backspace_and_enter_do_not_match_bare_bindings() {
+        let bindings = default_bindings();
+        match resolve(&key("backspace", ctrl()), &bindings) {
+            Some(KeyAction::Bytes(b)) => assert_eq!(b.as_slice(), &[0x08]),
+            other => panic!("expected Ctrl+Backspace -> 0x08, got {other:?}"),
+        }
+        match resolve(&key("backspace", alt()), &bindings) {
+            Some(KeyAction::Bytes(b)) => assert_eq!(b.as_slice(), &[0x1b, 0x7f]),
+            other => panic!("expected Alt+Backspace -> ESC DEL, got {other:?}"),
+        }
+        match resolve(&key("enter", alt()), &bindings) {
+            Some(KeyAction::Bytes(b)) => assert_eq!(b.as_slice(), &[0x1b, b'\r']),
+            other => panic!("expected Alt+Enter -> ESC CR, got {other:?}"),
+        }
+        // Ctrl+Alt+h must NOT be swallowed by Ctrl+h so encode_alt_key handles it.
+        let mut ctrl_alt = ctrl();
+        ctrl_alt.alt = true;
+        assert!(resolve(&key("h", ctrl_alt), &bindings).is_none());
+    }
+
+    #[test]
+    fn bracketed_paste_wraps_and_strips_embedded_end_marker() {
+        let wrapped = wrap_bracketed_paste("hello\x1b[201~world\nline2");
+        assert_eq!(wrapped, b"\x1b[200~helloworld\nline2\x1b[201~");
     }
 
     #[test]
@@ -531,33 +639,35 @@ mod tests {
 }
 
 /// The control byte xterm would send for a key with `Ctrl` held and no ⌘,
-/// Option or Fn — the xterm/ECMA-48 control-character table:
+/// Option or Fn — the full xterm/ECMA-48 control-character table:
 ///
 /// | key | byte | key | byte |
 /// | --- | --- | --- | --- |
-/// | `a`–`z` | 0x01–0x1a | `@` `[` `\` `]` `^` `_` | 0x00–0x1f |
-/// | `?` | 0x7f (DEL) | | |
+/// | `a`–`z` | 0x01–0x1a | `@` / `2` / `space` | 0x00 (NUL) |
+/// | `[` / `3` | 0x1b (ESC) | `\` / `4` | 0x1c (FS) |
+/// | `]` / `5` | 0x1d (GS) | `^` / `6` | 0x1e (RS, Vim `<C-^>`) |
+/// | `_` / `/` / `7` | 0x1f (US, Vim `<C-/>`) | `?` / `8` | 0x7f (DEL) |
 ///
-/// Keys outside that table (`-`, `/`, digits, …) have no defined control
-/// byte and yield `None`, so the key falls through unchanged.
-///
-/// This reads `key`, not `key_char`: gpui leaves `key_char` unset whenever
-/// Ctrl is held, and reports the shifted character as the key name with
-/// `shift` cleared — `Ctrl+Shift+-` arrives as `key = "_"` — so a binding
-/// named `ctrl-shift--` could never match and the key was silently dropped
-/// (#88). `Ctrl+_` and therefore `Ctrl+Shift+-` now send US (0x1f), which is
-/// nano's go-to-line.
+/// Keys outside that table (`-`, `1`, `9`, …) have no defined control byte and
+/// yield `None`, so the key falls through unchanged.
 pub fn control_byte(keystroke: &Keystroke) -> Option<u8> {
     let m = &keystroke.modifiers;
     if !m.control || m.platform || m.alt || m.function {
         return None;
     }
-    let mut chars = keystroke.key.chars();
+    control_byte_for_key(&keystroke.key)
+}
+
+fn control_byte_for_key(key: &str) -> Option<u8> {
+    if key == "space" {
+        return Some(0x00);
+    }
+    let mut chars = key.chars();
     let (c, single) = match (chars.next(), chars.next()) {
         (Some(c), None) => (c, true),
         _ => return None,
     };
-    if !single {
+    if !single || !c.is_ascii() {
         return None;
     }
     let lower = c.to_ascii_lowercase() as u8;
@@ -566,8 +676,64 @@ pub fn control_byte(keystroke: &Keystroke) -> Option<u8> {
         b'a'..=b'z' => Some(lower - b'a' + 0x01),
         // Ctrl+@ [ \ ] ^ _ → 0x00–0x1f.
         b'@'..=b'_' => Some(lower - b'@'),
-        // Ctrl+? is DEL, not US: 0x1f already belongs to Ctrl+_.
-        b'?' => Some(0x7f),
+        // xterm Ctrl+digit & Ctrl+/ aliases (crucial for Vim `<C-^>` = Ctrl+6
+        // and `<C-/>` = Ctrl+/).
+        b'2' => Some(0x00),
+        b'3' => Some(0x1b),
+        b'4' => Some(0x1c),
+        b'5' => Some(0x1d),
+        b'6' => Some(0x1e),
+        b'7' | b'/' => Some(0x1f),
+        // Ctrl+? and Ctrl+8 are DEL (0x7f).
+        b'?' | b'8' => Some(0x7f),
         _ => None,
     }
+}
+
+/// Encode `Alt+<key>` (Meta) and `Ctrl+Alt+<key>` as xterm ESC-prefixed
+/// sequences (`\x1b<ch>` / `\x1b<ctrl_byte>`) so Vim/Neovim `<M-...>` and
+/// `<C-M-...>` mappings (e.g. `Alt+j`, `Alt+k`, `Alt+h`, `Alt+l`,
+/// `Alt+Backspace`, `Alt+Enter`) work reliably.
+///
+/// Returns `None` if `alt` is not held or if `platform`/`function` is held.
+pub fn encode_alt_key(keystroke: &Keystroke) -> Option<Vec<u8>> {
+    let m = &keystroke.modifiers;
+    if !m.alt || m.platform || m.function {
+        return None;
+    }
+    if m.control {
+        return control_byte_for_key(&keystroke.key).map(|b| vec![0x1b, b]);
+    }
+    match keystroke.key.as_str() {
+        "backspace" => Some(vec![0x1b, 0x7f]),
+        "enter" => Some(vec![0x1b, b'\r']),
+        "escape" => Some(vec![0x1b, 0x1b]),
+        "tab" => Some(vec![0x1b, b'\t']),
+        "space" => Some(vec![0x1b, b' ']),
+        s => {
+            let mut chars = s.chars();
+            let c = match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii() && !c.is_ascii_control() => c,
+                _ => return None,
+            };
+            let out = if m.shift && c.is_ascii_lowercase() {
+                c.to_ascii_uppercase() as u8
+            } else {
+                c as u8
+            };
+            Some(vec![0x1b, out])
+        }
+    }
+}
+
+/// Wrap pasted text in xterm bracketed-paste markers (`\x1b[200~` … `\x1b[201~`)
+/// after stripping any embedded end marker so Vim/Neovim Insert mode pastes
+/// cleanly without auto-indent staircase corruption.
+pub fn wrap_bracketed_paste(text: &str) -> Vec<u8> {
+    let sanitized = text.replace("\x1b[201~", "");
+    let mut out = Vec::with_capacity(sanitized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(sanitized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
 }
