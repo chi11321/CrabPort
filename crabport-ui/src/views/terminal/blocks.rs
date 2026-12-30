@@ -14,12 +14,13 @@ use std::time::Instant;
 
 use crabport_terminal::terminal::TerminalSession;
 pub use crabport_blocks::{
-    AvailableCommands, BlockAiBridge, BlockAiSummary, BlockEngine, BlockEnginePrefs, BlockLine,
-    BlockSpan, BlockStatus, BlockSyncMsg, CommandBlock, CompletionContext, CompletionEngine,
-    CompletionItem, CompletionKind, LinkDetectContext, OutputLink, OutputLinkTarget,
-    PendingExternalBlock, RemoteEntryHint, SnippetHint, build_remote_commands_probe,
-    build_remote_ls_command, detect_output_links, link_at_offset, local_available_commands,
-    parse_ls_1ap_output, parse_remote_commands_output, preserve_indent_spaces,
+    AvailableCommands, BlockAiBridge, BlockAiSummary, BlockEngine, BlockEnginePrefs, BlockKind,
+    BlockLine, BlockSlashCommand, BlockSpan, BlockStatus, BlockSyncMsg, CommandBlock,
+    CompletionContext, CompletionEngine, CompletionItem, CompletionKind, LinkDetectContext,
+    OutputLink, OutputLinkTarget, PendingExternalBlock, RemoteEntryHint, SLASH_COMMANDS,
+    SlashCommandSpec, SnippetHint, build_remote_commands_probe, build_remote_ls_command,
+    detect_output_links, link_at_offset, local_available_commands, parse_ls_1ap_output,
+    parse_remote_commands_output, parse_slash_command, preserve_indent_spaces,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -260,14 +261,17 @@ pub struct HoveredOutputLink {
     pub target: OutputLinkTarget,
 }
 
-/// Cached link detection snapshot for one command block so steady-state frames
-/// never re-scan output text or hit the local filesystem.
-struct CachedBlockLinks {
+/// Cached rendered output text, ANSI base highlight runs, and detected links
+/// for one command block so steady-state repaint frames skip indent-space
+/// conversion, highlight building, and filesystem link scans completely.
+struct CachedBlockOutput {
     output_rev: u64,
     truncated_count: usize,
     is_local: bool,
     base_cwd: String,
     filter_key: String,
+    full_text: SharedString,
+    base_runs: Vec<(Range<usize>, HighlightStyle)>,
     links: Arc<Vec<OutputLink>>,
 }
 
@@ -360,8 +364,8 @@ pub struct BlocksState {
     pub hovered_link: Option<HoveredOutputLink>,
     /// Whether the link-click modifier (`⌘` on macOS, `Ctrl` on Win/Linux) is held.
     pub link_modifier_held: bool,
-    /// Per-block cached link scan results keyed by `block.id`.
-    output_links_cache: HashMap<u64, CachedBlockLinks>,
+    /// Per-block cached text, ANSI runs, and link scan results keyed by `block.id`.
+    output_render_cache: HashMap<u64, CachedBlockOutput>,
     /// Measured heights of rendered block cards for viewport virtualization.
     block_heights: Rc<RefCell<HashMap<u64, MeasuredBlockHeight>>>,
     /// Last rendered Y offset (px from scroll top) per displayed block id,
@@ -391,6 +395,7 @@ pub struct BlocksState {
     /// Cached snapshot of the most recent non-empty completion list so the
     /// popup keeps its rows intact while smoothly collapsing out on close.
     last_popup_items: Vec<CompletionItem>,
+    last_popup_rev: u64,
     last_popup_selected: usize,
     /// Spring-eased height (px) for item-count changes while the completion
     /// menu is open (matching `Dropdown`); snapped on open and held on close so
@@ -416,7 +421,7 @@ impl BlocksState {
             output_selection: None,
             hovered_link: None,
             link_modifier_held: false,
-            output_links_cache: HashMap::new(),
+            output_render_cache: HashMap::new(),
             block_heights: Rc::new(RefCell::new(HashMap::new())),
             last_block_offsets: HashMap::new(),
             suppress_auto_open_once: false,
@@ -426,6 +431,7 @@ impl BlocksState {
             composer_focus_anim: None,
             block_select_anims: HashMap::new(),
             last_popup_items: Vec::new(),
+            last_popup_rev: u64::MAX,
             last_popup_selected: 0,
             comp_menu_height: MotionScalar::new([0.0]),
             comp_menu_was_open: false,
@@ -441,7 +447,10 @@ impl BlocksState {
     }
 
     pub fn set_selected_block(&mut self, block_id: Option<u64>) {
-        self.engine.selected_block = block_id;
+        if self.engine.selected_block != block_id {
+            self.engine.selected_block = block_id;
+            self.engine.bump_snapshot_rev();
+        }
     }
 
     pub fn detected_cwd(&self) -> Option<&str> {
@@ -450,6 +459,10 @@ impl BlocksState {
 
     pub fn has_running_block(&self) -> bool {
         self.engine.has_running_block()
+    }
+
+    pub fn needs_settle_poll(&self) -> bool {
+        self.engine.needs_settle_poll()
     }
 
     pub fn has_output_selection(&self) -> bool {
@@ -716,7 +729,8 @@ impl BlocksState {
             let live_ids: std::collections::HashSet<u64> =
                 self.engine.blocks.iter().map(|b| b.id).collect();
             self.block_select_anims.retain(|id, _| live_ids.contains(id));
-            self.output_links_cache.retain(|id, _| live_ids.contains(id));
+            self.output_render_cache
+                .retain(|id, _| live_ids.contains(id));
             self.block_heights
                 .borrow_mut()
                 .retain(|id, _| live_ids.contains(id));
@@ -728,7 +742,7 @@ impl BlocksState {
         self.output_selection = None;
         self.hovered_link = None;
         self.block_select_anims.clear();
-        self.output_links_cache.clear();
+        self.output_render_cache.clear();
         self.block_heights.borrow_mut().clear();
         self.last_block_offsets.clear();
         self.engine.clear_blocks();
@@ -779,6 +793,7 @@ impl BlocksState {
         let next_id = self.engine.blocks[next_idx].id;
         if self.engine.selected_block != Some(next_id) {
             self.engine.selected_block = Some(next_id);
+            self.engine.bump_snapshot_rev();
             true
         } else {
             false
@@ -822,7 +837,7 @@ impl BlocksState {
 
 pub struct BlocksRenderCallbacks {
     pub on_copy_command: Rc<dyn Fn(String, &mut App)>,
-    pub on_copy_output: Rc<dyn Fn(String, &mut App)>,
+    pub on_copy_output: Rc<dyn Fn(u64, &mut App)>,
     pub on_rerun: Rc<dyn Fn(String, &mut App)>,
     pub on_toggle_collapse: Rc<dyn Fn(u64, &mut App)>,
     pub on_select_block: Rc<dyn Fn(u64, &mut App)>,
@@ -1122,7 +1137,7 @@ pub fn render_blocks_view(
         let local_home = is_local.then(dirs::home_dir).flatten();
         let output_sel_ref = blocks.output_selection.as_ref();
         let hovered_link_ref = blocks.hovered_link.as_ref();
-        let links_cache = &mut blocks.output_links_cache;
+        let render_cache = &mut blocks.output_render_cache;
         let block_heights_rc = blocks.block_heights.clone();
 
         for ((offset_pos, &b_idx), select_p) in
@@ -1150,7 +1165,7 @@ pub fn render_blocks_view(
                 block_hovered_link,
                 link_mod_held,
                 search,
-                links_cache,
+                render_cache,
                 &mono_family,
                 font_size,
                 tooltip.clone(),
@@ -1216,7 +1231,10 @@ pub fn render_blocks_view(
         && blocks.completion.open
         && !blocks.completion.items.is_empty();
     if comp_visible {
-        blocks.last_popup_items = blocks.completion.items.clone();
+        if blocks.last_popup_rev != blocks.completion.items_rev {
+            blocks.last_popup_items = blocks.completion.items.clone();
+            blocks.last_popup_rev = blocks.completion.items_rev;
+        }
         blocks.last_popup_selected = blocks.completion.selected;
     }
     let comp_presence = Presence::new(
@@ -1250,6 +1268,7 @@ pub fn render_blocks_view(
     let show_comp_popup = comp_presence.is_mounted() && display_count > 0;
     if !show_comp_popup && !comp_visible && !blocks.last_popup_items.is_empty() {
         blocks.last_popup_items.clear();
+        blocks.last_popup_rev = u64::MAX;
     }
     let display_items = if comp_visible {
         &blocks.completion.items
@@ -1294,11 +1313,15 @@ pub fn render_blocks_view(
             let is_last_row = idx + 1 == total_items;
             let on_pick = callbacks.on_pick_completion.clone();
             let (icon_path, icon_color) = match item.kind {
-                CompletionKind::History => ("icons/history.svg", term_yellow()),
-                CompletionKind::Snippet => ("icons/braces.svg", term_magenta()),
-                CompletionKind::Command => ("icons/square-terminal.svg", input_border_focused()),
-                CompletionKind::Subcommand => ("icons/chevron-right.svg", term_cyan()),
-                CompletionKind::Directory => ("icons/folder.svg", term_green()),
+                // Keep every completion icon & accent strictly in sync with the
+                // corresponding panel / sidebar icons (`HistoryCommandPanel`,
+                // `SnippetsPanel`, `AiPanel`, `SftpPanel`, `Sidebar`).
+                CompletionKind::History => ("icons/clock.svg", term_yellow()),
+                CompletionKind::Snippet => ("icons/braces.svg", term_cyan()),
+                CompletionKind::Slash => ("icons/sparkles.svg", term_magenta()),
+                CompletionKind::Command => ("icons/square-terminal.svg", term_green()),
+                CompletionKind::Subcommand => ("icons/chevron-right.svg", input_border_focused()),
+                CompletionKind::Directory => ("icons/folder.svg", term_blue()),
                 CompletionKind::File => ("icons/file.svg", text_muted()),
             };
             let row_bg = if is_sel {
@@ -2070,7 +2093,7 @@ fn render_command_block(
     block_hovered_link: Option<&HoveredOutputLink>,
     link_mod_held: bool,
     search: BlocksSearchState<'_>,
-    links_cache: &mut HashMap<u64, CachedBlockLinks>,
+    render_cache: &mut HashMap<u64, CachedBlockOutput>,
     mono_family: &str,
     font_size: Pixels,
     tooltip: Option<Entity<TooltipController>>,
@@ -2160,7 +2183,6 @@ fn render_command_block(
 
     let cmd_for_copy = block.command.clone();
     let cmd_for_rerun = block.command.clone();
-    let out_for_copy = block.plain_output();
     let on_copy_cmd = callbacks.on_copy_command.clone();
     let on_copy_out = callbacks.on_copy_output.clone();
     let on_rerun = callbacks.on_rerun.clone();
@@ -2257,15 +2279,14 @@ fn render_command_block(
                 .map(BlockOutputSelection::range);
             let is_dragging = block_sel.is_some_and(|s| s.dragging);
 
-            let (full_text, raw_runs, osc8_links) = build_output_text_and_runs(&filtered_refs);
             let base_cwd = if !block.cwd.is_empty() {
                 block.cwd.as_str()
             } else {
                 fallback_cwd
             };
             let filter_key = if filter_active { search.query } else { "" };
-            let links = cached_block_links(
-                links_cache,
+            let (full_text, raw_runs, links) = cached_block_output(
+                render_cache,
                 block.id,
                 block.output_rev,
                 truncated_count,
@@ -2273,8 +2294,7 @@ fn render_command_block(
                 base_cwd,
                 filter_key,
                 local_home,
-                full_text.as_ref(),
-                &osc8_links,
+                &filtered_refs,
             );
 
             let hovered_range = block_hovered_link
@@ -2533,14 +2553,22 @@ fn render_command_block(
                                             expand_p * std::f32::consts::FRAC_PI_2,
                                         ))),
                                 )
-                                .child(
+                                .child(if block.kind == BlockKind::Agent {
+                                    svg()
+                                        .path("icons/sparkles.svg")
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(term_magenta()))
+                                        .into_any_element()
+                                } else {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(accent))
                                         .flex_shrink_0()
-                                        .child("❯"),
-                                )
+                                        .child("❯")
+                                        .into_any_element()
+                                })
                                 .child(
                                     div()
                                         .min_w_0()
@@ -2597,7 +2625,7 @@ fn render_command_block(
                                     term_cyan(),
                                     t!("terminal.blocks_copy_output").to_string(),
                                     tooltip.clone(),
-                                    move |_w, cx| on_copy_out(out_for_copy.clone(), cx),
+                                    move |_w, cx| on_copy_out(block_id, cx),
                                 ))
                                 .child(block_action_icon(
                                     ElementId::Name(
@@ -2620,8 +2648,8 @@ fn render_command_block(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn cached_block_links(
-    cache: &mut HashMap<u64, CachedBlockLinks>,
+fn cached_block_output(
+    cache: &mut HashMap<u64, CachedBlockOutput>,
     block_id: u64,
     output_rev: u64,
     truncated_count: usize,
@@ -2629,9 +2657,12 @@ fn cached_block_links(
     base_cwd: &str,
     filter_key: &str,
     local_home: Option<&std::path::Path>,
-    full_text: &str,
-    osc8_links: &[(Range<usize>, String)],
-) -> Arc<Vec<OutputLink>> {
+    lines: &[&BlockLine],
+) -> (
+    SharedString,
+    Vec<(Range<usize>, HighlightStyle)>,
+    Arc<Vec<OutputLink>>,
+) {
     if let Some(entry) = cache.get(&block_id)
         && entry.output_rev == output_rev
         && entry.truncated_count == truncated_count
@@ -2639,26 +2670,33 @@ fn cached_block_links(
         && entry.base_cwd == base_cwd
         && entry.filter_key == filter_key
     {
-        return entry.links.clone();
+        return (
+            entry.full_text.clone(),
+            entry.base_runs.clone(),
+            entry.links.clone(),
+        );
     }
+    let (full_text, base_runs, osc8_links) = build_output_text_and_runs(lines);
     let ctx = LinkDetectContext {
         is_local,
         base_cwd: (!base_cwd.is_empty()).then_some(base_cwd),
         local_home,
     };
-    let links = Arc::new(detect_output_links(full_text, osc8_links, &ctx));
+    let links = Arc::new(detect_output_links(full_text.as_ref(), &osc8_links, &ctx));
     cache.insert(
         block_id,
-        CachedBlockLinks {
+        CachedBlockOutput {
             output_rev,
             truncated_count,
             is_local,
             base_cwd: base_cwd.to_string(),
             filter_key: filter_key.to_string(),
+            full_text: full_text.clone(),
+            base_runs: base_runs.clone(),
             links: links.clone(),
         },
     );
-    links
+    (full_text, base_runs, links)
 }
 
 /// Build one multi-line `SharedString`, sorted non-overlapping ANSI

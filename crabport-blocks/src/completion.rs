@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::available::AvailableCommands;
+use crate::slash::SLASH_COMMANDS;
 use crate::spec::{CompletionCatalog, PathCompletionMode, global_catalog};
 
 const DEFAULT_VISIBLE_COMPLETIONS: usize = 8;
@@ -33,6 +34,7 @@ const REMOTE_DIR_CACHE_TTL: Duration = Duration::from_secs(15);
 pub enum CompletionKind {
     History,
     Snippet,
+    Slash,
     Command,
     Subcommand,
     Directory,
@@ -128,6 +130,9 @@ pub struct CompletionEngine {
     remote_dir_cache: HashMap<String, CachedRemoteDir>,
     pending_remote_dir: Option<String>,
     pub items: Vec<CompletionItem>,
+    /// Monotonically bumped whenever `items` is updated or cleared (lets the UI
+    /// avoid cloning up to 512 completion items on steady-state frames).
+    pub items_rev: u64,
     pub inline_ghost: Option<String>,
     pub selected: usize,
     pub open: bool,
@@ -152,6 +157,7 @@ impl CompletionEngine {
             remote_dir_cache: HashMap::new(),
             pending_remote_dir: None,
             items: Vec::new(),
+            items_rev: 0,
             inline_ghost: None,
             selected: 0,
             open: false,
@@ -173,6 +179,7 @@ impl CompletionEngine {
         self.selected = 0;
         self.user_navigated = false;
         self.items.clear();
+        self.items_rev = self.items_rev.wrapping_add(1);
         self.inline_ghost = None;
         self.last_input.clear();
     }
@@ -243,7 +250,10 @@ impl CompletionEngine {
         self.last_input = input.to_string();
         self.user_navigated = false;
         if input.trim().is_empty() {
-            self.items.clear();
+            if !self.items.is_empty() {
+                self.items.clear();
+                self.items_rev = self.items_rev.wrapping_add(1);
+            }
             self.inline_ghost = None;
             self.selected = 0;
             self.open = false;
@@ -253,6 +263,7 @@ impl CompletionEngine {
         let catalog = global_catalog();
         let res = self.query_with_catalog(input, ctx, &catalog);
         self.items = res.items;
+        self.items_rev = self.items_rev.wrapping_add(1);
         self.inline_ghost = res.inline_ghost;
         if self.items.is_empty() {
             self.selected = 0;
@@ -372,10 +383,32 @@ impl CompletionEngine {
         let tokens: Vec<&str> = trimmed_start.split_whitespace().collect();
 
         if tokens.len() == 1 && !ends_with_space {
+            // Built-in Blocks slash commands (e.g. `/agent`)
+            let prefix = tokens[0];
+            if prefix.starts_with('/') {
+                for spec in SLASH_COMMANDS {
+                    if let Some(s) = score_match(prefix, spec.name) {
+                        let insert = if spec.takes_args {
+                            format!("{} ", spec.name)
+                        } else {
+                            spec.name.to_string()
+                        };
+                        if seen.insert(insert.clone()) {
+                            candidates.push(CompletionItem {
+                                label: spec.name.to_string(),
+                                insert_text: insert,
+                                kind: CompletionKind::Slash,
+                                description: Some(spec.description.to_string()),
+                                score: 920 + s,
+                            });
+                        }
+                    }
+                }
+            }
+
             // Completing the primary command name from TOML + tldr catalog,
             // filtered to executables & built-ins present on the target host
             // (user custom TOML specs always pass through).
-            let prefix = tokens[0];
             let avail_filter = ctx.available_commands.filter(|a| !a.is_empty());
             for spec in catalog.commands() {
                 if !spec.user_defined
@@ -494,7 +527,7 @@ impl CompletionEngine {
             let no_path_cmd = matches!(
                 root_cmd,
                 "pwd" | "clear" | "cls" | "clear-host" | "exit" | "logout" | "whoami" | "uptime"
-                    | "history"
+                    | "history" | "/agent"
             );
             let fallback_cwd_paths = !no_path_cmd
                 && (!editing_subcmd || (!active_tok.is_empty() && matched_subcmds == 0));

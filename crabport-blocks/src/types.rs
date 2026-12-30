@@ -13,6 +13,16 @@ pub enum BlockSyncMsg {
     Clear,
 }
 
+/// Origin / execution mode of a command block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockKind {
+    /// Standard shell command sent to the PTY.
+    #[default]
+    Shell,
+    /// Direct `/agent` invocation executed inside Blocks mode.
+    Agent,
+}
+
 /// Lifecycle state of a single command block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockStatus {
@@ -59,6 +69,7 @@ impl BlockLine {
 #[derive(Clone, Debug)]
 pub struct CommandBlock {
     pub id: u64,
+    pub kind: BlockKind,
     pub command: String,
     pub cwd: String,
     pub started_at: Instant,
@@ -75,6 +86,7 @@ pub struct CommandBlock {
     pub(crate) last_output_at: Instant,
     pub(crate) last_abs_line: i64,
     pub(crate) last_cursor_plain: String,
+    pub(crate) last_prompt_returned: bool,
     pub(crate) saw_output: bool,
     pub(crate) saw_alt_screen: bool,
 }

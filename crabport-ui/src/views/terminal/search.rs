@@ -257,11 +257,35 @@ pub fn render_search_bar<
                         .text_color(rgb(text_muted())),
                 ),
         )
-        .on_key_down({
+        .capture_action({
+            let on_close = on_close.clone();
+            move |_: &crate::app::TerminalSearch, window, cx| {
+                on_close(window, cx);
+                cx.stop_propagation();
+            }
+        })
+        .capture_action({
+            let on_close = on_close.clone();
+            move |_: &gpui_component::input::Search, window, cx| {
+                on_close(window, cx);
+                cx.stop_propagation();
+            }
+        })
+        .capture_key_down({
             let on_close = on_close.clone();
             move |event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+                let m = &event.keystroke.modifiers;
+                let is_search_chord = if cfg!(target_os = "macos") {
+                    m.platform && !m.control && !m.alt && !m.shift
+                } else {
+                    m.control && !m.platform && !m.alt && !m.shift
+                };
+                if event.keystroke.key == "escape"
+                    || (is_search_chord && event.keystroke.key.as_str() == "f")
+                {
                     on_close(window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
                 }
             }
         });

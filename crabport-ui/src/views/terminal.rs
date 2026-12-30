@@ -217,6 +217,15 @@ pub struct TerminalView {
     /// Invoked when Blocks Mode composer draft or clear actions should mirror
     /// across sibling panes while tab-scoped sync input is enabled.
     on_blocks_sync: Option<Rc<dyn Fn(blocks::BlockSyncMsg, &mut Window, &mut App)>>,
+    /// Optional handler invoked when the user submits a Blocks slash command
+    /// (such as `/agent <prompt>`) from the Blocks composer. Returning `true`
+    /// indicates the command was handled so it is not forwarded to the shell.
+    on_blocks_slash_command: Option<
+        Rc<dyn Fn(u64, blocks::BlockSlashCommand, &mut Window, &mut App) -> bool>,
+    >,
+    /// Last `BlockEngine::snapshot_rev` synced into `blocks_bridge` so
+    /// steady-state frames skip rebuilding `plain_output()` for all blocks.
+    last_blocks_bridge_rev: u64,
     /// Invoked when the user right-clicks inside the terminal pane.
     /// Receives the click position (window-relative pixels) and the pane
     /// id, so the app can show a context menu with Copy/Paste/etc. actions
@@ -715,6 +724,8 @@ impl TerminalView {
             on_close_request: None,
             on_user_input: None,
             on_blocks_sync: None,
+            on_blocks_slash_command: None,
+            last_blocks_bridge_rev: u64::MAX,
             on_context_menu: None,
             sftp_progress: None,
             on_sftp_progress_changed: None,
@@ -1706,6 +1717,14 @@ impl TerminalView {
         self.on_blocks_sync = Some(Rc::new(f));
     }
 
+    /// Register a handler for Blocks mode slash commands (e.g. `/agent <prompt>`).
+    pub fn set_on_blocks_slash_command(
+        &mut self,
+        f: impl Fn(u64, blocks::BlockSlashCommand, &mut Window, &mut App) -> bool + 'static,
+    ) {
+        self.on_blocks_slash_command = Some(Rc::new(f));
+    }
+
     pub fn write_synced_bytes(&mut self, data: &[u8], cx: &mut Context<Self>) {
         if data.is_empty() {
             return;
@@ -2438,6 +2457,47 @@ impl TerminalView {
         if let Some(cb) = self.on_blocks_sync.clone() {
             cb(blocks::BlockSyncMsg::Draft(String::new()), window, cx);
         }
+        // Intercept registered Blocks slash commands (e.g. `/agent <prompt>`)
+        // before forwarding to the shell PTY.
+        if let Some(slash_cmd) = blocks::parse_slash_command(&cmd) {
+            let handled = self
+                .on_blocks_slash_command
+                .as_ref()
+                .is_some_and(|cb| cb(self.count, slash_cmd.clone(), window, cx));
+            if !handled {
+                let cwd = self.resolved_blocks_cwd().unwrap_or_default();
+                let prefs = self.blocks_engine_prefs();
+                let hint = match &slash_cmd {
+                    blocks::BlockSlashCommand::Agent { prompt } if prompt.is_empty() => {
+                        "Usage: /agent <instruction> (inline Agent execution hook ready)".to_string()
+                    }
+                    blocks::BlockSlashCommand::Agent { .. } => {
+                        "Agent slash-command hook reserved — inline execution not yet bound."
+                            .to_string()
+                    }
+                };
+                self.blocks.engine.push_synthetic_block(
+                    blocks::BlockKind::Agent,
+                    cmd,
+                    cwd,
+                    vec![blocks::BlockLine {
+                        spans: vec![blocks::BlockSpan {
+                            text: hint,
+                            fg: crate::color::text_muted(),
+                            bg: None,
+                            bold: false,
+                            italic: true,
+                            underline: false,
+                            hyperlink: None,
+                        }],
+                    }],
+                    blocks::BlockStatus::Done,
+                    prefs.max_blocks,
+                );
+            }
+            cx.notify();
+            return;
+        }
         self.run_blocks_command(&cmd, cx);
     }
 
@@ -3127,9 +3187,13 @@ impl Render for TerminalView {
                 }
                 let prefs = self.blocks_engine_prefs();
                 let still_running = self.blocks.sync_from_session(&self.session, prefs);
-                self.blocks_bridge
-                    .sync_snapshot(self.blocks.blocks(), self.blocks.selected_block());
-                if blocks_ui_active && still_running {
+                let snap_rev = self.blocks.engine.snapshot_rev;
+                if snap_rev != self.last_blocks_bridge_rev {
+                    self.last_blocks_bridge_rev = snap_rev;
+                    self.blocks_bridge
+                        .sync_snapshot(self.blocks.blocks(), self.blocks.selected_block());
+                }
+                if blocks_ui_active && still_running && self.blocks.needs_settle_poll() {
                     _window.request_animation_frame();
                 }
             }
@@ -3156,8 +3220,20 @@ impl Render for TerminalView {
                     on_copy_command: Rc::new(|cmd, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
                     }),
-                    on_copy_output: Rc::new(|out, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(out));
+                    on_copy_output: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |block_id, cx| {
+                            let out = ent
+                                .read(cx)
+                                .blocks
+                                .blocks()
+                                .iter()
+                                .find(|b| b.id == block_id)
+                                .map(|b| b.plain_output());
+                            if let Some(out) = out {
+                                cx.write_to_clipboard(ClipboardItem::new_string(out));
+                            }
+                        }
                     }),
                     on_rerun: Rc::new({
                         let ent = entity_for_blocks.clone();
@@ -3399,7 +3475,7 @@ impl Render for TerminalView {
                         let ent = entity_for_blocks;
                         move |window, cx| {
                             ent.update(cx, |this, cx| {
-                                this.open_search(window, cx);
+                                this.toggle_search(window, cx);
                             });
                         }
                     }),

@@ -15,7 +15,7 @@ use crabport_terminal::terminal::TerminalSession;
 
 use crate::bridge::PendingExternalBlock;
 use crate::prompt::{extract_cwd_from_prompt, line_matches_echoed_command, row_looks_like_prompt};
-use crate::types::{CommandBlock, BlockStatus, BlockLine, BlockSpan};
+use crate::types::{BlockKind, BlockLine, BlockSpan, BlockStatus, CommandBlock};
 
 /// Maximum retained command blocks per terminal pane.
 pub const MAX_BLOCKS: usize = 100;
@@ -59,6 +59,10 @@ pub struct BlockEngine {
     /// Last `grid_revision` scanned for idle prompt CWD detection so idle
     /// frames don't re-lock the terminal grid.
     last_prompt_scan_rev: u64,
+    /// Monotonically bumped whenever the AI-visible block snapshot changes
+    /// (add, clear, adopt, output change, status change, or selection change)
+    /// so UI frames skip rebuilding `BlockAiBridge` snapshots when idle.
+    pub snapshot_rev: u64,
 }
 
 impl Default for BlockEngine {
@@ -78,7 +82,12 @@ impl BlockEngine {
             pending_scroll_bottom: false,
             detected_cwd: None,
             last_prompt_scan_rev: u64::MAX,
+            snapshot_rev: 0,
         }
+    }
+
+    pub fn bump_snapshot_rev(&mut self) {
+        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
     }
 
     /// True if the latest block is still executing.
@@ -86,6 +95,74 @@ impl BlockEngine {
         self.blocks
             .last()
             .is_some_and(|b| b.status == BlockStatus::Running)
+    }
+
+    /// True when a running block is inside its short prompt-settle / silent
+    /// command window and needs another animation frame to check settle timing.
+    /// Once a long-running command (e.g. `sleep 60`, `tail -f`) is quietly
+    /// waiting for PTY output, this returns `false` so the UI stays at 0% idle
+    /// CPU until the PTY wakeup loop signals new bytes.
+    pub fn needs_settle_poll(&self) -> bool {
+        let Some(block) = self.blocks.last() else {
+            return false;
+        };
+        if block.status != BlockStatus::Running {
+            return false;
+        }
+        if block.last_prompt_returned || block.saw_alt_screen {
+            return true;
+        }
+        let now = Instant::now();
+        now.saturating_duration_since(block.last_output_at)
+            < PROMPT_SETTLE_IDLE + Duration::from_millis(80)
+            || now.saturating_duration_since(block.started_at)
+                < SILENT_CMD_SETTLE_MIN + Duration::from_millis(80)
+    }
+
+    /// Append a synthetic completed block (used by slash commands such as
+    /// `/agent` before/alongside live streaming integration).
+    pub fn push_synthetic_block(
+        &mut self,
+        kind: BlockKind,
+        command: String,
+        cwd: String,
+        lines: Vec<BlockLine>,
+        status: BlockStatus,
+        max_blocks: usize,
+    ) -> u64 {
+        let now = Instant::now();
+        let id = self.next_block_id;
+        self.next_block_id = self.next_block_id.wrapping_add(1);
+        self.blocks.push(CommandBlock {
+            id,
+            kind,
+            command,
+            cwd,
+            started_at: now,
+            finished_at: Some(now),
+            status,
+            lines,
+            output_rev: 1,
+            collapsed: false,
+            start_abs_line: 0,
+            start_osc_seq: 0,
+            last_seen_grid_rev: 0,
+            last_output_at: now,
+            last_abs_line: 0,
+            last_cursor_plain: String::new(),
+            last_prompt_returned: false,
+            saw_output: true,
+            saw_alt_screen: false,
+        });
+        let cap = max_blocks.clamp(10, 500);
+        if self.blocks.len() > cap {
+            let overflow = self.blocks.len() - cap;
+            self.blocks.drain(0..overflow);
+        }
+        self.selected_block = Some(id);
+        self.pending_scroll_bottom = true;
+        self.bump_snapshot_rev();
+        id
     }
 
     /// Commands executed in this session (oldest → newest), used to rank
@@ -158,6 +235,7 @@ impl BlockEngine {
             self.next_block_id = self.next_block_id.wrapping_add(1);
             self.blocks.push(CommandBlock {
                 id,
+                kind: BlockKind::Shell,
                 command: cmd.to_string(),
                 cwd,
                 started_at: now,
@@ -172,6 +250,7 @@ impl BlockEngine {
                 last_output_at: now,
                 last_abs_line: start_abs_line,
                 last_cursor_plain: String::new(),
+                last_prompt_returned: false,
                 saw_output: false,
                 saw_alt_screen: false,
             });
@@ -183,6 +262,7 @@ impl BlockEngine {
             self.selected_block = Some(id);
             self.pending_scroll_bottom = true;
         }
+        self.bump_snapshot_rev();
 
         self.history_cursor = None;
         self.history_draft.clear();
@@ -210,6 +290,7 @@ impl BlockEngine {
     pub fn clear_blocks(&mut self) {
         self.blocks.clear();
         self.selected_block = None;
+        self.bump_snapshot_rev();
     }
 
     /// Adopt commands queued out-of-band (e.g. from AI `terminal_run`) as live
@@ -245,6 +326,7 @@ impl BlockEngine {
             };
             self.blocks.push(CommandBlock {
                 id,
+                kind: BlockKind::Agent,
                 command: cmd.to_string(),
                 cwd,
                 started_at: ext.started_at,
@@ -259,6 +341,7 @@ impl BlockEngine {
                 last_output_at: ext.started_at,
                 last_abs_line: ext.start_abs_line,
                 last_cursor_plain: String::new(),
+                last_prompt_returned: false,
                 saw_output: false,
                 saw_alt_screen: false,
             });
@@ -269,6 +352,7 @@ impl BlockEngine {
             self.selected_block = Some(id);
             self.pending_scroll_bottom = true;
         }
+        self.bump_snapshot_rev();
         true
     }
 
@@ -365,6 +449,37 @@ impl BlockEngine {
             return true;
         }
 
+        let osc_finished = osc_seq > block.start_osc_seq;
+
+        // Fast path: when neither the terminal grid nor OSC prompt sequence
+        // advanced since our last poll, skip locking and snapshotting up to
+        // 2,000 grid rows — only check whether the prompt settle timer elapsed.
+        if !osc_finished && !block.saw_alt_screen && grid_rev == block.last_seen_grid_rev {
+            let cursor_advanced = block.last_abs_line > block.start_abs_line;
+            let idle_settled = now.saturating_duration_since(block.last_output_at)
+                >= PROMPT_SETTLE_IDLE
+                && (block.saw_output
+                    || cursor_advanced
+                    || now.saturating_duration_since(block.started_at) >= SILENT_CMD_SETTLE_MIN);
+            if block.last_prompt_returned && idle_settled {
+                block.finished_at = Some(now);
+                block.status = match session.osc_last_exit_code() {
+                    Some(0) => BlockStatus::Success,
+                    Some(code) => BlockStatus::Failed(code),
+                    None => BlockStatus::Done,
+                };
+                if prefs.auto_collapse_line_threshold > 0
+                    && block.lines.len() >= prefs.auto_collapse_line_threshold
+                {
+                    block.collapsed = true;
+                }
+                self.pending_scroll_bottom = true;
+                self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
+                return false;
+            }
+            return true;
+        }
+
         // Snapshot styled lines from `start_abs_line` through the live cursor.
         let (mut captured, cursor_plain, prev_plain, current_abs) =
             snapshot_styled_block_lines(session, block.start_abs_line, default_bg, &resolve_color);
@@ -408,7 +523,7 @@ impl BlockEngine {
 
         let prompt_returned =
             cursor_advanced && (prompt_on_cursor || prompt_on_wrapped || prompt_on_prev);
-        let osc_finished = osc_seq > block.start_osc_seq;
+        block.last_prompt_returned = prompt_returned;
 
         // Strip trailing prompt row(s) and trailing blanks BEFORE comparing
         // against `block.lines`, so stable prompt frames don't look like fresh
@@ -469,6 +584,7 @@ impl BlockEngine {
             block.lines = captured;
             block.output_rev = block.output_rev.wrapping_add(1);
             self.pending_scroll_bottom = true;
+            self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
         }
 
         if finished {
@@ -484,6 +600,7 @@ impl BlockEngine {
                 block.collapsed = true;
             }
             self.pending_scroll_bottom = true;
+            self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
             false
         } else {
             true

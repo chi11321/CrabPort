@@ -26,6 +26,7 @@ pub mod completion;
 pub mod engine;
 pub mod links;
 pub mod prompt;
+pub mod slash;
 pub mod spec;
 pub mod types;
 
@@ -44,11 +45,12 @@ pub use links::{
     link_at_offset, parse_file_uri,
 };
 pub use prompt::{extract_cwd_from_prompt, line_matches_echoed_command, row_looks_like_prompt};
+pub use slash::{BlockSlashCommand, SLASH_COMMANDS, SlashCommandSpec, parse_slash_command};
 pub use spec::{
     BUILTIN_SPECS_TOML, CatalogStats, CommandSpec, CompletionCatalog, PathCompletionMode,
     SubcommandSpec, TLDR_INDEX_URLS, global_catalog, reload_global_catalog,
 };
 pub use types::{
-    BlockLine, BlockSpan, BlockStatus, BlockSyncMsg, CommandBlock, format_duration_short,
-    preserve_indent_spaces,
+    BlockKind, BlockLine, BlockSpan, BlockStatus, BlockSyncMsg, CommandBlock,
+    format_duration_short, preserve_indent_spaces,
 };
