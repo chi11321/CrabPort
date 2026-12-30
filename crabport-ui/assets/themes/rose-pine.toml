@@ -1,0 +1,98 @@
+# Rosé Pine — poetic muted plum-charcoal dark with 5-step elevation
+# (`#13111c` → `#191724` → `#201d2e` → `#29263c` → `#34304c`).
+
+name = "rose-pine"
+
+[base]
+bg_base = "#191724"
+bg_sidebar = "#151320"
+bg_tab_bar = "#13111c"
+
+[border]
+border = "#35314a"
+
+[surface]
+surface_hover = "#29263c"
+surface_active = "#34304c"
+
+[text]
+text_primary = "#e0def4"
+text_muted = "#9893b3"
+
+[button]
+bg = "#26233a"
+bg_hover = "#312d4a"
+bg_selected = "#3c3759"
+bg_pressed = "#474269"
+bg_disabled = "#191724"
+border = "#3e3959"
+text_disabled = "#6e6a86"
+
+[button_primary]
+bg = "#a85c75"
+bg_hover = "#bd6c87"
+bg_selected = "#914d64"
+bg_disabled = "#4d2c3b"
+border = "#ebbcba"
+text_disabled = "#d9b0be"
+
+[button_ghost]
+bg = "#00000000"
+bg_hover = "#312d4aff"
+bg_selected = "#29263cff"
+bg_disabled = "#00000000"
+border = "#00000000"
+text_disabled = "#6e6a86ff"
+
+[tab_button]
+bg = "#13111c"
+bg_hover = "#1f1c2e"
+bg_selected = "#27243b"
+bg_pressed = "#312d4a"
+bg_disabled = "#0f0d17"
+border = "#35314a"
+text_disabled = "#4a4663"
+
+[input]
+bg = "#13111c"
+bg_focused = "#171522"
+bg_disabled = "#0f0d17"
+text_disabled = "#4a4663"
+border = "#35314a"
+border_hover = "#4d476b"
+border_focused = "#c4a7e7"
+border_error = "#eb6f92"
+placeholder = "#6e6a86"
+selection = "#c4a7e736"
+
+[command]
+overlay = "#00000060"
+bg = "#201d2e"
+border = "#393552"
+item_hover = "#29263c"
+item_active = "#34304c"
+group_label = "#7f7a99"
+
+[terminal]
+fg = "#e0def4"
+bg = "#191724"
+cursor = "#ebbcba"
+black = "#26233a"
+red = "#eb6f92"
+green = "#9ccfd8"
+yellow = "#f6c177"
+blue = "#31748f"
+magenta = "#c4a7e7"
+cyan = "#ebbcba"
+white = "#e0def4"
+bright_black = "#6e6a86"
+bright_red = "#f28ba8"
+bright_green = "#b2dde5"
+bright_yellow = "#fad298"
+bright_blue = "#4b91ad"
+bright_magenta = "#d3bcf0"
+bright_cyan = "#f2cfcd"
+bright_white = "#f0eefc"
+
+[selection]
+bg = "#44415a"

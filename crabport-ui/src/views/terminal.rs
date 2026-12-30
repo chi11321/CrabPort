@@ -2441,10 +2441,11 @@ impl TerminalView {
         self.blocks.clear_output_selection();
         self.blocks.engine.reset_history_cursor();
 
-        // Typing `/agent ` promotes directly into pinned Agent mode (fixed
-        // `/agent` badge on the left of the input + animated model/context bar).
+        // Typing `/agent ` (exact `/agent` token followed by whitespace)
+        // promotes directly into pinned Agent mode; `/agent1` or bare `/agent`
+        // without trailing space never triggers it.
         if !self.blocks.agent_mode
-            && let Some(rest) = text.trim_start().strip_prefix("/agent ")
+            && let Some(rest) = blocks::strip_agent_trigger(&text)
         {
             let rest_owned = rest.to_string();
             let end = rest_owned.len();
@@ -3039,7 +3040,7 @@ impl TerminalView {
     pub fn toggle_blocks_search_filter(&mut self, cx: &mut Context<Self>) {
         self.blocks_search_filter = !self.blocks_search_filter;
         if self.is_blocks_ui_active() {
-            self.recompute_matches();
+            self.recompute_matches(cx);
             self.blocks_search_active = if self.blocks_search_matches.is_empty() {
                 None
             } else {
@@ -3060,26 +3061,12 @@ impl TerminalView {
     }
 
     /// Resolve the block id that a Blocks-mode search should target: the
-    /// currently selected shell block, falling back to the latest shell block
-    /// (inline `/agent` blocks host their own interactive conversation view).
+    /// currently selected block (Shell OR Agent), falling back to the latest block.
     fn resolve_blocks_search_target(&self) -> Option<u64> {
-        let is_searchable = |b: &&blocks::CommandBlock| !self.blocks.agent_blocks.contains_key(&b.id);
         self.blocks
             .selected_block()
-            .filter(|id| {
-                self.blocks
-                    .blocks()
-                    .iter()
-                    .any(|b| b.id == *id && is_searchable(&b))
-            })
-            .or_else(|| {
-                self.blocks
-                    .blocks()
-                    .iter()
-                    .rev()
-                    .find(is_searchable)
-                    .map(|b| b.id)
-            })
+            .filter(|id| self.blocks.blocks().iter().any(|b| b.id == *id))
+            .or_else(|| self.blocks.blocks().last().map(|b| b.id))
     }
 
     /// Toggle the search overlay open/closed.
@@ -3126,7 +3113,12 @@ impl TerminalView {
             {
                 b.collapsed = false;
             }
-            self.blocks.scroll_to_block(target_id);
+            // Only scroll to the target block if it is currently off-screen;
+            // if the user is already reading partway down a tall block, keep
+            // their scroll position and let the sticky Ctrl+F bar pin at top.
+            if !self.blocks.is_block_visible_in_viewport(target_id) {
+                self.blocks.scroll_to_block(target_id);
+            }
         } else {
             self.blocks_search_block_id = None;
         }
@@ -3243,7 +3235,7 @@ impl TerminalView {
     /// Run the search for the current query and select the first match
     /// closest to the cursor.
     fn select_initial_match(&mut self, cx: &mut Context<Self>) {
-        self.recompute_matches();
+        self.recompute_matches(cx);
         if self.is_blocks_ui_active() {
             self.blocks_search_active = if self.blocks_search_matches.is_empty() {
                 None
@@ -3275,20 +3267,30 @@ impl TerminalView {
         self.select_initial_match(cx);
     }
 
-    fn current_blocks_sig(&self) -> (usize, u64) {
+    fn current_blocks_sig(&self, cx: &App) -> (usize, u64) {
         let len = self.blocks.blocks().len();
         let target_rev = self
             .blocks_search_block_id
-            .and_then(|id| self.blocks.blocks().iter().find(|b| b.id == id))
-            .map_or(0, |b| b.output_rev);
+            .map(|id| {
+                if let Some(agent_ent) = self.blocks.agent_blocks.get(&id) {
+                    agent_ent.read(cx).search_content_rev()
+                } else {
+                    self.blocks
+                        .blocks()
+                        .iter()
+                        .find(|b| b.id == id)
+                        .map_or(0, |b| b.output_rev)
+                }
+            })
+            .unwrap_or(0);
         (len, target_rev)
     }
 
     /// Re-run the search against the current terminal grid (or the single
-    /// targeted block in Blocks mode).
-    fn recompute_matches(&mut self) {
+    /// targeted block — Shell or Agent — in Blocks mode).
+    fn recompute_matches(&mut self, cx: &App) {
         if self.is_blocks_ui_active() {
-            self.blocks_search_sig = self.current_blocks_sig();
+            self.blocks_search_sig = self.current_blocks_sig(cx);
             if self.search_query.is_empty() {
                 self.blocks_search_matches.clear();
                 self.blocks_search_active = None;
@@ -3299,16 +3301,23 @@ impl TerminalView {
                 self.blocks_search_active = None;
                 return;
             };
-            let Some(target_block) = self.blocks.blocks().iter().find(|b| b.id == target_id) else {
+            if let Some(agent_ent) = self.blocks.agent_blocks.get(&target_id) {
+                self.blocks_search_matches = agent_ent
+                    .read(cx)
+                    .search_match_hits(&self.search_query, self.blocks_search_filter);
+            } else if let Some(target_block) =
+                self.blocks.blocks().iter().find(|b| b.id == target_id)
+            {
+                self.blocks_search_matches = blocks::compute_block_search_hits(
+                    std::slice::from_ref(target_block),
+                    &self.search_query,
+                    self.blocks_search_filter,
+                );
+            } else {
                 self.blocks_search_matches.clear();
                 self.blocks_search_active = None;
                 return;
-            };
-            self.blocks_search_matches = blocks::compute_block_search_hits(
-                std::slice::from_ref(target_block),
-                &self.search_query,
-                self.blocks_search_filter,
-            );
+            }
             if let Some(idx) = self.blocks_search_active
                 && idx >= self.blocks_search_matches.len()
             {
@@ -3409,8 +3418,14 @@ impl TerminalView {
                 {
                     b.collapsed = false;
                 }
-                self.blocks
-                    .scroll_to_block_line(hit.block_id, Some(hit.display_line_idx));
+                if self.blocks.agent_blocks.contains_key(&hit.block_id) {
+                    if !self.blocks.is_block_visible_in_viewport(hit.block_id) {
+                        self.blocks.scroll_to_block(hit.block_id);
+                    }
+                } else {
+                    self.blocks
+                        .scroll_to_block_line(hit.block_id, Some(hit.display_line_idx));
+                }
             }
             cx.notify();
             return;
@@ -3807,6 +3822,14 @@ impl Render for TerminalView {
                         move |block_id, cx| {
                             ent.update(cx, |this, cx| {
                                 this.notify_pane_focused(cx);
+                                if this
+                                    .blocks
+                                    .output_selection
+                                    .as_ref()
+                                    .is_some_and(|s| s.block_id != block_id)
+                                {
+                                    this.blocks.clear_output_selection();
+                                }
                                 this.blocks.set_selected_block(Some(block_id));
                                 cx.notify();
                             });
@@ -4156,13 +4179,9 @@ impl Render for TerminalView {
 
                 // Initialize model search input & lazily fetch `/models` once
                 // per configured provider whenever Agent controls are visible
-                // (typing `/agent`, in Agent mode, or context blocks attached).
+                // (in Agent mode, after `/agent `, or context blocks attached).
                 let show_agent_bar = self.blocks.agent_mode
-                    || input_state
-                        .read(cx)
-                        .value()
-                        .trim_start()
-                        .starts_with("/agent")
+                    || blocks::strip_agent_trigger(input_state.read(cx).value().as_ref()).is_some()
                     || !self.blocks.agent_context_block_ids.is_empty();
                 if show_agent_bar {
                     blocks::ensure_blocks_model_search(&mut self.blocks, _window, cx);
@@ -4207,9 +4226,9 @@ impl Render for TerminalView {
 
                 if self.search_visible
                     && !self.search_query.is_empty()
-                    && self.current_blocks_sig() != self.blocks_search_sig
+                    && self.current_blocks_sig(cx) != self.blocks_search_sig
                 {
-                    self.recompute_matches();
+                    self.recompute_matches(cx);
                 }
 
                 let active_hit = self
@@ -4227,9 +4246,30 @@ impl Render for TerminalView {
                     blocks::BlocksSearchState::default()
                 };
 
+                // Sync active search state into inline Agent blocks so Ctrl+F
+                // highlights, filters, and reserves top spacing inside Agent
+                // blocks just like Shell blocks.
+                for (&bid, agent_ent) in &self.blocks.agent_blocks {
+                    let is_target = self.search_visible && self.blocks_search_block_id == Some(bid);
+                    let next_search = if is_target {
+                        block_agent::AgentSearchState {
+                            bar_open: true,
+                            query: self.search_query.clone(),
+                            filter_only: self.blocks_search_filter,
+                            active_occ: active_hit.filter(|(b, _)| *b == bid).map(|(_, o)| o),
+                        }
+                    } else {
+                        block_agent::AgentSearchState::default()
+                    };
+                    agent_ent.update(cx, |v, cx| v.set_search_state(next_search, cx));
+                }
+
+                // Keep the Blocks search bar mounted (with a stable ID per pane)
+                // once `search_state` exists so closing smoothly animates its
+                // height & opacity down to 0 instead of vanishing abruptly.
+                let blocks_search_visible =
+                    blocks_ui_active && self.search_visible && self.blocks_search_block_id.is_some();
                 let blocks_search_bar = if blocks_ui_active
-                    && self.search_visible
-                    && let Some(target_id) = self.blocks_search_block_id
                     && let Some(state) = &self.search_state
                 {
                     let ent_filter = entity_for_blocks.clone();
@@ -4244,9 +4284,9 @@ impl Render for TerminalView {
                     });
                     Some(
                         search::render_search_bar(
-                            format!("block-search-{}-{}", self.count, target_id),
+                            format!("block-search-{}", self.count),
                             state,
-                            true,
+                            blocks_search_visible,
                             self.blocks_search_active,
                             self.blocks_search_matches.len(),
                             filter_toggle,

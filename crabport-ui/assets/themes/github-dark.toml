@@ -1,0 +1,98 @@
+# GitHub Dark — crisp high-contrast neutral slate with 5-step elevation
+# (`#090c10` → `#0d1117` → `#161b22` → `#202731` → `#2b3442`).
+
+name = "github-dark"
+
+[base]
+bg_base = "#0d1117"
+bg_sidebar = "#0b0e14"
+bg_tab_bar = "#090c10"
+
+[border]
+border = "#30363d"
+
+[surface]
+surface_hover = "#202731"
+surface_active = "#2b3442"
+
+[text]
+text_primary = "#e6edf3"
+text_muted = "#8b949e"
+
+[button]
+bg = "#21262d"
+bg_hover = "#2c333d"
+bg_selected = "#343d48"
+bg_pressed = "#3d4754"
+bg_disabled = "#161b22"
+border = "#363e47"
+text_disabled = "#6e7681"
+
+[button_primary]
+bg = "#2f81f7"
+bg_hover = "#4493f8"
+bg_selected = "#226fd9"
+bg_disabled = "#1b3a66"
+border = "#58a6ff"
+text_disabled = "#9ec5fa"
+
+[button_ghost]
+bg = "#00000000"
+bg_hover = "#2c333dff"
+bg_selected = "#202731ff"
+bg_disabled = "#00000000"
+border = "#00000000"
+text_disabled = "#6e7681ff"
+
+[tab_button]
+bg = "#090c10"
+bg_hover = "#161b22"
+bg_selected = "#1f2630"
+bg_pressed = "#2b3442"
+bg_disabled = "#06080b"
+border = "#30363d"
+text_disabled = "#484f58"
+
+[input]
+bg = "#090c10"
+bg_focused = "#0d1117"
+bg_disabled = "#06080b"
+text_disabled = "#484f58"
+border = "#30363d"
+border_hover = "#484f58"
+border_focused = "#58a6ff"
+border_error = "#f85149"
+placeholder = "#6e7681"
+selection = "#58a6ff36"
+
+[command]
+overlay = "#00000066"
+bg = "#161b22"
+border = "#30363d"
+item_hover = "#202731"
+item_active = "#2b3442"
+group_label = "#7d8590"
+
+[terminal]
+fg = "#e6edf3"
+bg = "#0d1117"
+cursor = "#58a6ff"
+black = "#484f58"
+red = "#ff7b72"
+green = "#3fb950"
+yellow = "#d29922"
+blue = "#58a6ff"
+magenta = "#bc8cff"
+cyan = "#39c5cf"
+white = "#b1bac4"
+bright_black = "#6e7681"
+bright_red = "#ffa198"
+bright_green = "#56d364"
+bright_yellow = "#e3b341"
+bright_blue = "#79c0ff"
+bright_magenta = "#d2a8ff"
+bright_cyan = "#56d4dd"
+bright_white = "#f0f6fc"
+
+[selection]
+bg = "#2d4c73"

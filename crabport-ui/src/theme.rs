@@ -47,14 +47,44 @@ static BUILTIN_THEMES: &[(&str, &str, &str)] = &[
         include_str!("../assets/themes/modern-dark.toml"),
     ),
     (
-        "mocha",
-        "Catppuccin Mocha",
-        include_str!("../assets/themes/mocha.toml"),
+        "github-dark",
+        "GitHub Dark",
+        include_str!("../assets/themes/github-dark.toml"),
+    ),
+    (
+        "one-dark",
+        "One Dark Pro",
+        include_str!("../assets/themes/one-dark.toml"),
     ),
     (
         "tokyo-night",
         "Tokyo Night",
         include_str!("../assets/themes/tokyo-night.toml"),
+    ),
+    (
+        "mocha",
+        "Catppuccin Mocha",
+        include_str!("../assets/themes/mocha.toml"),
+    ),
+    (
+        "rose-pine",
+        "Rosé Pine",
+        include_str!("../assets/themes/rose-pine.toml"),
+    ),
+    (
+        "nord",
+        "Nord",
+        include_str!("../assets/themes/nord.toml"),
+    ),
+    (
+        "kanagawa",
+        "Kanagawa Wave",
+        include_str!("../assets/themes/kanagawa.toml"),
+    ),
+    (
+        "gruvbox-dark",
+        "Gruvbox Dark",
+        include_str!("../assets/themes/gruvbox-dark.toml"),
     ),
 ];
 
@@ -314,16 +344,33 @@ pub fn save_custom_theme(cfg: &ThemeConfig) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
-    /// Every embedded theme must parse, and its `name` field must equal its
-    /// catalog id — the Settings dropdown and `config.toml` round-trip
-    /// depend on that equality.
+    /// Every embedded theme must parse, its `name` field must equal its
+    /// catalog id, and its 5-step surface elevation ladder must be strictly
+    /// monotonic (`input.bg` < `bg_base` < `command.bg` < `surface_hover` <
+    /// `surface_active`) so UI layers separate cleanly by luminance.
     #[test]
     fn builtin_themes_parse_and_names_match_ids() {
+        let luma = |hex: &str| -> u32 {
+            let (r, g, b, _) = crate::color::parse_color_parts(hex)
+                .unwrap_or_else(|| panic!("invalid color {hex:?}"));
+            (r as u32) * 299 + (g as u32) * 587 + (b as u32) * 114
+        };
+        assert_eq!(BUILTIN_THEMES.len(), 9);
         for (id, label, toml_text) in BUILTIN_THEMES {
             let cfg: ThemeConfig =
                 toml::from_str(toml_text).unwrap_or_else(|e| panic!("theme {id}: {e}"));
             assert_eq!(cfg.name, *id, "theme file name must match its id");
             assert!(!label.is_empty());
+
+            let step0 = luma(&cfg.input.bg);
+            let step1 = luma(&cfg.base.bg_base);
+            let step2 = luma(&cfg.command.bg);
+            let step3 = luma(&cfg.surface.surface_hover);
+            let step4 = luma(&cfg.surface.surface_active);
+            assert!(
+                step0 < step1 && step1 < step2 && step2 < step3 && step3 < step4,
+                "theme {id} elevation must strictly ascend: {step0} < {step1} < {step2} < {step3} < {step4}"
+            );
         }
     }
 }

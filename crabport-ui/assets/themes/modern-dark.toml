@@ -1,106 +1,101 @@
 # Modern Dark — the default palette.
-# Restrained carbon-graphite dark (Ghostty × Linear × Zed aesthetic) with
-# crisp neutral elevation, balanced slate-indigo accents, and calm readability.
-#
-# Structure mirrors `crabport_core::config::ThemeConfig`:
-#   [base] [border] [surface] [text]
-#   [button] [button_primary] [button_ghost] [tab_button]
-#   [input] [command] [terminal] [selection]
-# Missing tables / fields fall back to the modern-dark defaults, so a custom
-# theme can override just one group (e.g. [terminal]) and inherit the rest.
+# Cool steel-obsidian 5-step elevation ladder inspired by Motty's restrained
+# workbench aesthetic (`#0b0e15` recessed code/output → `#11141b` workspace
+# canvas → `#181c24` cards/composer → `#20242d` elevated headers/tool cards →
+# `#2b323c` active pills & user bubbles).
 
 name = "modern-dark"
 
 [base]
-bg_base = "#111216"
-bg_sidebar = "#0d0e12"
-bg_tab_bar = "#0c0d11"
+bg_base = "#11141b"
+bg_sidebar = "#0f1218"
+bg_tab_bar = "#161a22"
 
 [border]
-border = "#23252f"
+border = "#28303c"
 
 [surface]
-surface_hover = "#17191f"
-surface_active = "#1f222b"
+surface_hover = "#20242d"
+surface_active = "#2b323c"
 
 [text]
-text_primary = "#eceef2"
-text_muted = "#858a99"
+text_primary = "#e6ecf5"
+text_muted = "#8b95a7"
 
 [button]
-bg = "#1b1e26"
-bg_hover = "#242833"
-bg_selected = "#2a2f3d"
-bg_pressed = "#323848"
-bg_disabled = "#12141a"
-border = "#2a2e3b"
-text_disabled = "#5c6170"
+bg = "#1d222b"
+bg_hover = "#272d38"
+bg_selected = "#303745"
+bg_pressed = "#384152"
+bg_disabled = "#141820"
+border = "#2e3745"
+text_disabled = "#5e687a"
 
 [button_primary]
-bg = "#525ec4"
-bg_hover = "#5f6bd4"
-bg_selected = "#4752b3"
-bg_disabled = "#272c54"
-border = "#6370db"
-text_disabled = "#9aa2de"
+bg = "#4f65c7"
+bg_hover = "#5e74d9"
+bg_selected = "#4357b3"
+bg_disabled = "#25305c"
+border = "#6b82e3"
+text_disabled = "#9eb0e8"
 
 [button_ghost]
 bg = "#00000000"
-bg_hover = "#262a35ff"
-bg_selected = "#20232dff"
+bg_hover = "#272d38ff"
+bg_selected = "#20242dff"
 bg_disabled = "#00000000"
 border = "#00000000"
-text_disabled = "#646978ff"
+text_disabled = "#646e80ff"
 
 [tab_button]
-bg = "#0c0d11"
-bg_hover = "#15171e"
-bg_selected = "#1c1f28"
-bg_pressed = "#222631"
-bg_disabled = "#090a0d"
-border = "#23252f"
-text_disabled = "#2f3340"
+bg = "#161a22"
+bg_hover = "#1e232e"
+bg_selected = "#262c38"
+bg_pressed = "#2e3645"
+bg_disabled = "#0d1016"
+border = "#28303c"
+text_disabled = "#3b4454"
 
 [input]
-bg = "#0d0e12"
-bg_focused = "#12141a"
-bg_disabled = "#090a0d"
-text_disabled = "#2f3340"
-border = "#23252f"
-border_hover = "#353947"
-border_focused = "#6e7ae2"
-border_error = "#e57373"
-placeholder = "#5c6170"
-selection = "#6e7ae233"
+bg = "#0b0e15"
+bg_focused = "#0f131c"
+bg_disabled = "#080a0f"
+text_disabled = "#3b4454"
+border = "#28303c"
+border_hover = "#3a4454"
+border_focused = "#6e88e8"
+border_error = "#eb7582"
+placeholder = "#636d80"
+selection = "#6e88e838"
 
 [command]
 overlay = "#00000066"
-bg = "#14161c"
-border = "#262936"
-item_hover = "#1c1f28"
-item_active = "#242834"
-group_label = "#646978"
+bg = "#181c24"
+border = "#2d3544"
+item_hover = "#20242d"
+item_active = "#2b323c"
+group_label = "#737e91"
 
 [terminal]
-fg = "#eceef2"
-bg = "#111216"
-cursor = "#c8cce4"
-black = "#2b2e3b"
-red = "#e87c86"
-green = "#5ec492"
+fg = "#e6ecf5"
+bg = "#11141b"
+cursor = "#cbd5e6"
+black = "#2b323c"
+red = "#eb7582"
+green = "#4ec98b"
 yellow = "#e5c07b"
-blue = "#7aa2f7"
-magenta = "#b896f2"
-cyan = "#67c6d4"
-white = "#c5c9d4"
-bright_black = "#646978"
-bright_red = "#f2969e"
-bright_green = "#7ad6a8"
+blue = "#6da4f7"
+magenta = "#c09af2"
+cyan = "#5cc9d6"
+white = "#c8d0de"
+bright_black = "#687387"
+bright_red = "#f5939d"
+bright_green = "#6edba4"
 bright_yellow = "#efd196"
-bright_blue = "#96b8fa"
-bright_magenta = "#cbb0f7"
-bright_cyan = "#87d6e2"
-bright_white = "#eceef2"
+bright_blue = "#8fbafa"
+bright_magenta = "#d3b5f8"
+bright_cyan = "#7fd9e3"
+bright_white = "#f1f5fb"
 
 [selection]
-bg = "#52586a"
+bg = "#445269"

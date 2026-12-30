@@ -5,7 +5,7 @@
 //! [`BlockEngine`] + [`CompletionEngine`] with GPUI input, scroll, selectable
 //! ANSI output, tooltips, and declarative animations.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -21,7 +21,7 @@ pub use crabport_blocks::{
     SlashCommandSpec, SnippetHint, build_remote_commands_probe, build_remote_ls_command,
     detect_output_links, extract_command_after_prompt, extract_unexecuted_prompt_command,
     link_at_offset, local_available_commands, parse_ls_1ap_output, parse_remote_commands_output,
-    parse_slash_command, preserve_indent_spaces,
+    parse_slash_command, preserve_indent_spaces, strip_agent_trigger,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -37,17 +37,50 @@ use gpui_component::{Sizable, Size};
 use rust_i18n::t;
 
 use crate::color::*;
+use crate::components::button::Button;
 use crate::components::dropdown::Dropdown;
 use crate::components::scroll::ScrollView;
 use crate::components::tabs::{TabPane, Tabs};
 use crate::components::tooltip::TooltipController;
 use crate::views::panel::ai::{cached_model_catalog, picker_prefix};
 use crate::motion::{
-    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPRING_POPOVER, duration_base,
+    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, duration_base,
     duration_fast, duration_moderate, duration_popover, duration_slower,
 };
 use crate::views::terminal::color::ansi_color_to_rgb;
 use crate::views::terminal::fonts::{font_family, palette};
+
+/// Restrained dusty-pink accent used exclusively for Agent-related controls
+/// and identity badges so structural chrome stays clean neutral elevation.
+pub(crate) const AGENT_PINK: u32 = 0xe879a8;
+
+/// Compute the viewport-relative Y offset (px from the top of `blocks_wrap`)
+/// for the floating per-block `Ctrl+F` search bar.
+///
+/// While the target block's output top is inside the viewport, the bar rides
+/// naturally at the block's top-right corner. Once the block's top scrolls
+/// above the viewport (e.g. while reading or filtering a tall block), it pins
+/// cleanly at the top of the visible viewport so it stays reachable.
+fn compute_sticky_search_top(
+    block_top_y: f32,
+    block_bottom_y: f32,
+    header_h: f32,
+    scroll_top: f32,
+    viewport_h: f32,
+    multi_pane: bool,
+) -> f32 {
+    const SEARCH_BAR_H: f32 = 34.0;
+    let sticky_min_y: f32 = if multi_pane { 42.0 } else { 14.0 };
+    let natural_y = block_top_y + header_h - scroll_top + 10.0;
+    let max_in_block = block_bottom_y - scroll_top - SEARCH_BAR_H - 8.0;
+    let eff_vh = if viewport_h > 1.0 { viewport_h } else { 600.0 };
+    let viewport_max_y = (eff_vh - SEARCH_BAR_H - 10.0).max(sticky_min_y);
+    if max_in_block >= sticky_min_y {
+        natural_y.clamp(sticky_min_y, max_in_block.min(viewport_max_y))
+    } else {
+        sticky_min_y
+    }
+}
 
 /// Blocks exceeding this line count switch to outer-scroll-driven virtualized
 /// line-slice rendering so arbitrary multi-thousand-line outputs stay 120fps
@@ -505,6 +538,9 @@ pub struct BlocksState {
     /// straight into `active_agent_block_id` (creating one on the first send)
     /// until the user clicks the active Agent button to close Agent Mode.
     pub agent_mode: bool,
+    /// Tracks whether `input_state`'s placeholder currently reflects Agent Mode
+    /// so we only update `TextareaState::set_placeholder` on mode transitions.
+    placeholder_is_agent: bool,
     /// The single `BlockKind::Agent` block currently receiving initial and
     /// follow-up inputs from the bottom composer while `agent_mode == true`.
     pub active_agent_block_id: Option<u64>,
@@ -548,6 +584,10 @@ pub struct BlocksState {
     /// Last rendered Y offset (px from scroll top) per displayed block id,
     /// enabling instant jump-to-block for Ctrl+F search even when off-screen.
     last_block_offsets: HashMap<u64, f32>,
+    /// Last computed sticky Y offset (px from top of `blocks_wrap`) of the
+    /// per-block `Ctrl+F` search bar so its smooth close collapse stays
+    /// anchored in place after `target_block_id` clears.
+    last_search_pinned_y: f32,
     /// Last header height + font line height used during render, for accurate
     /// line-level search scrolling.
     last_header_h: f32,
@@ -617,6 +657,7 @@ impl BlocksState {
             link_modifier_held: false,
             agent_blocks: HashMap::new(),
             agent_mode: false,
+            placeholder_is_agent: false,
             active_agent_block_id: None,
             agent_context_block_ids: Vec::new(),
             context_picker_open: false,
@@ -634,6 +675,7 @@ impl BlocksState {
             feed_content_width: Rc::new(RefCell::new(0.0)),
             block_heights: Rc::new(RefCell::new(HashMap::new())),
             last_block_offsets: HashMap::new(),
+            last_search_pinned_y: 14.0,
             last_header_h: 32.0,
             last_line_h: 18.0,
             suppress_auto_open_once: false,
@@ -787,6 +829,27 @@ impl BlocksState {
 
     /// Scroll the Blocks feed so `block_id` is brought cleanly into view
     /// (works even when the block is currently virtualized off-screen).
+    /// True if `block_id`'s rendered card currently intersects the visible
+    /// scroll viewport (even if its top edge has scrolled above the viewport).
+    pub fn is_block_visible_in_viewport(&self, block_id: u64) -> bool {
+        let Some(&top_y) = self.last_block_offsets.get(&block_id) else {
+            return false;
+        };
+        let vh = f32::from(self.scroll_handle.bounds().size.height);
+        if vh <= 1.0 {
+            return false;
+        }
+        let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+        let h = self
+            .block_heights
+            .borrow()
+            .get(&block_id)
+            .map(|m| m.height)
+            .unwrap_or(self.last_header_h + 64.0);
+        let bottom_y = top_y + h;
+        bottom_y > scroll_top + 24.0 && top_y < scroll_top + vh - 24.0
+    }
+
     pub fn scroll_to_block(&self, block_id: u64) {
         self.scroll_to_block_line(block_id, None);
     }
@@ -1378,8 +1441,20 @@ pub fn render_blocks_view(
     let block_count = blocks.engine.blocks.len();
     let link_mod_held = is_link_modifier(&window.modifiers());
     blocks.link_modifier_held = link_mod_held;
+    if blocks.placeholder_is_agent != blocks.agent_mode {
+        blocks.placeholder_is_agent = blocks.agent_mode;
+        let next_placeholder = if blocks.agent_mode {
+            t!("terminal.blocks_agent_followup_placeholder").to_string()
+        } else {
+            t!("terminal.blocks_placeholder").to_string()
+        };
+        input_state.update(cx, |state, cx| {
+            state.set_placeholder(next_placeholder, window, cx);
+        });
+    }
     let canvas_bg_rgb = rgb(term_bg());
-    let list_px = if multi_pane { px(8.0) } else { px(12.0) };
+    let list_px_f: f32 = if multi_pane { 8.0 } else { 12.0 };
+    let list_px = px(list_px_f);
     let list_gap_px: f32 = if multi_pane { 8.0 } else { 10.0 };
     let list_gap = px(list_gap_px);
 
@@ -1389,6 +1464,7 @@ pub fn render_blocks_view(
     // blocks in the feed remain visible while only the target block highlights
     // and/or filters its own output lines.
     let displayed_indices: Vec<usize> = (0..blocks.engine.blocks.len()).collect();
+    let mut sticky_search_overlay: Option<AnyElement> = None;
 
     let blocks_body: AnyElement = if blocks.engine.blocks.is_empty() {
         blocks.last_block_offsets.clear();
@@ -1578,6 +1654,49 @@ pub fn render_blocks_view(
         let block_heights_rc = blocks.block_heights.clone();
         let feed_width_rc = blocks.feed_content_width.clone();
 
+        // Mount the per-block Ctrl+F search bar as a sticky overlay on
+        // `blocks_wrap`. Keeping it mounted while `visible == false` lets
+        // `render_search_bar`'s built-in close easing (`h(28 -> 0)` +
+        // `opacity(1 -> 0)`) play smoothly in place without occluding clicks.
+        let search_bar_visible = search.target_block_id.is_some();
+        if let Some(bar) = search_bar.take() {
+            let pinned_y = if let Some(target_id) = search.target_block_id
+                && let Some(target_pos) = displayed_indices
+                    .iter()
+                    .position(|&idx| blocks.engine.blocks[idx].id == target_id)
+            {
+                let (b_top, slot_end) = slot_ranges[target_pos];
+                let is_last_target = target_pos + 1 == total_disp;
+                let b_bottom = slot_end - if is_last_target { 0.0 } else { list_gap_px };
+                let y = compute_sticky_search_top(
+                    b_top,
+                    b_bottom,
+                    header_h,
+                    scroll_top,
+                    viewport_h,
+                    multi_pane,
+                );
+                blocks.last_search_pinned_y = y;
+                y
+            } else {
+                blocks.last_search_pinned_y
+            };
+            sticky_search_overlay = Some(
+                div()
+                    .absolute()
+                    .top(px(pinned_y))
+                    .right(px(list_px_f + 8.0))
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .when(search_bar_visible, |el| el.occlude())
+                    .child(bar)
+                    .into_any_element(),
+            );
+        }
+
+        let has_active_search_bar = search_bar_visible && sticky_search_overlay.is_some();
+
         for ((offset_pos, &b_idx), select_p) in
             visible_slice.iter().enumerate().zip(block_select_ps)
         {
@@ -1586,12 +1705,7 @@ pub fn render_blocks_view(
             let block_rev = block.output_rev;
             let block_top_y = slot_ranges[first_vis + offset_pos].0;
             let is_search_target = search.target_block_id == Some(block_id);
-            let block_search_bar = if is_search_target {
-                search_bar.take()
-            } else {
-                None
-            };
-            let block_search_open = block_search_bar.is_some();
+            let block_search_open = is_search_target && has_active_search_bar;
             let block_filter_active =
                 is_search_target && search.filter_only && !search.query.is_empty();
             let effective_collapsed = block.collapsed && !block_search_open;
@@ -1620,7 +1734,7 @@ pub fn render_blocks_view(
                 block_hovered_link,
                 link_mod_held,
                 search,
-                block_search_bar,
+                block_search_open,
                 block_top_y,
                 header_h,
                 scroll_top,
@@ -1924,7 +2038,7 @@ pub fn render_blocks_view(
 
     // Pinned bottom Blocks-style composer panel
     let draft_text = input_state.read(cx).value().to_string();
-    let draft_starts_agent = draft_text.trim_start().starts_with("/agent");
+    let draft_starts_agent = strip_agent_trigger(&draft_text).is_some();
     let agent_mode = blocks.agent_mode;
     let show_agent_controls = agent_mode
         || draft_starts_agent
@@ -1982,26 +2096,46 @@ pub fn render_blocks_view(
     let blocks_kb = crate::keybinds::resolve_blocks_keybinds();
     let complete_is_plain_tab = blocks_kb.complete_is_plain_tab();
 
-    let focus_accent = if agent_mode || draft_starts_agent {
-        term_magenta()
-    } else if sync_input {
+    let agent_visual_active = agent_mode || draft_starts_agent;
+    let focus_accent = if sync_input {
         term_yellow()
+    } else if agent_visual_active {
+        AGENT_PINK
     } else {
-        input_border_focused()
+        input_border_hover()
     };
-    let composer_rest_border: Hsla = if agent_mode && pane_active {
-        rgba((term_magenta() << 8) | 0xA8).into()
+    let composer_rest_border: Hsla = if agent_visual_active && pane_active {
+        rgba((AGENT_PINK << 8) | 0x7A).into()
     } else if pane_active {
-        rgba((border() << 8) | 0xB8).into()
+        rgba((border() << 8) | 0xE6).into()
     } else {
-        rgba((border() << 8) | 0x66).into()
+        rgba((border() << 8) | 0x70).into()
     };
-    let composer_focus_border: Hsla = rgba((focus_accent << 8) | 0xD8).into();
-    let composer_box_bg = if pane_active {
-        rgba((input_bg() << 8) | 0xF5)
+    let composer_focus_border: Hsla = if agent_visual_active {
+        rgba((AGENT_PINK << 8) | 0xC8).into()
     } else {
-        rgba((input_bg() << 8) | 0xC8)
+        rgba((focus_accent << 8) | 0xE6).into()
     };
+    // Pure neutral luminance elevation: Shell composer sits on recessed
+    // `input_bg`, while Agent mode lifts cleanly one step onto `command_bg`.
+    let composer_box_bg: Hsla = if agent_visual_active {
+        if pane_active {
+            rgba((command_bg() << 8) | 0xFA).into()
+        } else {
+            rgba((command_bg() << 8) | 0xC8).into()
+        }
+    } else if pane_active {
+        rgba((input_bg() << 8) | 0xFA).into()
+    } else {
+        rgba((input_bg() << 8) | 0xC8).into()
+    };
+    let composer_header_bg: Hsla = if agent_visual_active {
+        rgba((surface_hover() << 8) | if pane_active { 0xE6 } else { 0x99 }).into()
+    } else {
+        rgba((command_bg() << 8) | if pane_active { 0xE6 } else { 0x99 }).into()
+    };
+    let composer_header_border: Hsla = rgba((border() << 8) | 0x99).into();
+    let composer_agent_bar_bg: Hsla = rgba((command_bg() << 8) | 0xCC).into();
     let composer_id = ElementId::Name(format!("blocks-composer-box-{pane_id}").into());
     let composer_pad_x = if multi_pane { px(8.0) } else { px(12.0) };
     let composer_pad_b = if multi_pane { px(8.0) } else { px(10.0) };
@@ -2203,7 +2337,7 @@ pub fn render_blocks_view(
                     let checked = attached_set.contains(&bid);
                     let toggle_cb = on_toggle_context_block_list.clone();
                     let kind_accent = if is_agent_blk {
-                        term_magenta()
+                        AGENT_PINK
                     } else {
                         term_cyan()
                     };
@@ -2332,7 +2466,7 @@ pub fn render_blocks_view(
                 .rounded(RADIUS_LG)
                 .bg(rgba((command_bg() << 8) | 0xFA))
                 .border_1()
-                .border_color(rgba((term_magenta() << 8) | 0x88))
+                .border_color(rgba((border() << 8) | 0xCC))
                 .overflow_hidden()
                 .when(ctx_visible, |el| el.occlude())
                 .flex()
@@ -2362,7 +2496,7 @@ pub fn render_blocks_view(
                                     svg()
                                         .path("icons/layers.svg")
                                         .size(px(11.5))
-                                        .text_color(rgb(term_magenta())),
+                                        .text_color(rgb(text_muted())),
                                 )
                                 .child(
                                     div()
@@ -2384,7 +2518,7 @@ pub fn render_blocks_view(
                                     let all_cb = on_select_all_ctx.clone();
                                     let clr_cb = on_clear_ctx.clone();
                                     let select_all_color = match ctx_filter {
-                                        ContextBlockFilter::Agent => term_magenta(),
+                                        ContextBlockFilter::Agent => AGENT_PINK,
                                         ContextBlockFilter::Shell => term_cyan(),
                                         ContextBlockFilter::All => input_border_focused(),
                                     };
@@ -2525,12 +2659,22 @@ pub fn render_blocks_view(
                 let bid = *bid;
                 let is_agent_chip = *is_agent_chip;
                 let live = attached_set.contains(&bid);
+                let remove_cb = on_toggle_context_block_chip.clone();
                 let chip_accent = if is_agent_chip {
-                    term_magenta()
+                    AGENT_PINK
                 } else {
                     term_cyan()
                 };
-                let remove_cb = on_toggle_context_block_chip.clone();
+                let chip_bg = if is_agent_chip {
+                    rgba((AGENT_PINK << 8) | 0x1E)
+                } else {
+                    rgba((term_cyan() << 8) | 0x18)
+                };
+                let chip_border = if is_agent_chip {
+                    rgba((AGENT_PINK << 8) | 0x5A)
+                } else {
+                    rgba((term_cyan() << 8) | 0x4E)
+                };
                 let chip_el = div()
                     .id(ElementId::Name(
                         format!("blocks-ctx-chip-{pane_id}-{bid}").into(),
@@ -2539,9 +2683,9 @@ pub fn render_blocks_view(
                     .px_1p5()
                     .py_0p5()
                     .rounded(RADIUS_SM)
-                    .bg(rgba((chip_accent << 8) | 0x1E))
+                    .bg(chip_bg)
                     .border_1()
-                    .border_color(rgba((chip_accent << 8) | 0x55))
+                    .border_color(chip_border)
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2577,7 +2721,7 @@ pub fn render_blocks_view(
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(move |s| s.bg(rgba((chip_accent << 8) | 0x38)))
+                            .hover(move |s| s.bg(rgba((chip_accent << 8) | 0x33)))
                             .when(live, |el| {
                                 el.on_click(move |_e, w, cx| {
                                     cx.stop_propagation();
@@ -2588,7 +2732,7 @@ pub fn render_blocks_view(
                                 svg()
                                     .path("icons/x.svg")
                                     .size(px(9.5))
-                                    .text_color(rgb(text_muted())),
+                                    .text_color(rgba((chip_accent << 8) | 0xCC)),
                             ),
                     );
                 chips = chips.child(
@@ -2642,21 +2786,15 @@ pub fn render_blocks_view(
     };
     let stop_label_hover = stop_label.clone();
 
-    let run_accent = if agent_mode || draft_starts_agent {
-        term_magenta()
-    } else {
-        input_border_focused()
-    };
-    let run_rest_bg = rgba((run_accent << 8) | 0x24);
-    let run_hover_bg = rgba((run_accent << 8) | 0x44);
     let run_id = ElementId::Name(format!("blocks-run-btn-{pane_id}").into());
     let run_tooltip = tooltip.clone();
     let run_tooltip_click = tooltip.clone();
-    let run_label = if agent_mode || draft_starts_agent {
+    let run_label = if agent_visual_active {
         t!("terminal.blocks_agent_send").to_string()
     } else {
         t!("terminal.blocks_run").to_string()
     };
+    let draft_empty = draft_text.trim().is_empty();
 
     let agent_btn_tooltip = tooltip.clone();
     let agent_btn_tooltip_click = tooltip.clone();
@@ -2690,11 +2828,15 @@ pub fn render_blocks_view(
     let ctx_btn_id = ElementId::Name(format!("blocks-ctx-trigger-{pane_id}").into());
     let ctx_btn_active = blocks.context_picker_open || ctx_count > 0;
     let ctx_btn_bg = if ctx_btn_active {
-        rgba((term_magenta() << 8) | 0x24)
+        rgba((AGENT_PINK << 8) | 0x20)
     } else {
-        rgba((surface_hover() << 8) | 0x70)
+        rgba((surface_hover() << 8) | 0x99)
     };
-    let ctx_btn_hover_bg = rgba((term_magenta() << 8) | 0x36);
+    let ctx_btn_hover_bg = if ctx_btn_active {
+        rgba((AGENT_PINK << 8) | 0x34)
+    } else {
+        rgba((surface_active() << 8) | 0xFF)
+    };
 
     let on_exit_agent_badge = on_toggle_agent_mode.clone();
     let on_exit_agent_backspace = on_toggle_agent_mode.clone();
@@ -2707,8 +2849,8 @@ pub fn render_blocks_view(
     let ctx_picker_open_for_esc = blocks.context_picker_open;
     let model_combo_open_for_esc = blocks.model_combo_open;
     let agent_badge_id = ElementId::Name(format!("blocks-agent-badge-{pane_id}").into());
-    let agent_badge_bg = rgba((term_magenta() << 8) | 0x2C);
-    let agent_badge_hover_bg = rgba((term_magenta() << 8) | 0x44);
+    let agent_badge_bg = rgba((AGENT_PINK << 8) | 0x22);
+    let agent_badge_hover_bg = rgba((AGENT_PINK << 8) | 0x38);
 
     let composer = div()
         .w_full()
@@ -2735,52 +2877,61 @@ pub fn render_blocks_view(
                 .flex()
                 .flex_col()
                 .when(!pane_active, |el| el.opacity(0.76))
-                // Context header strip (host + cwd + Stop/Clear controls)
+                // Top rounded header cap (host + cwd + Stop/Clear controls).
+                // Clipping stays local to this cap so the upward Model
+                // Dropdown below is never clipped by the composer box.
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
                         .rounded_t(RADIUS_LG)
-                        .px(composer_inner_px)
-                        .py_1()
-                        .border_b_1()
-                        .border_color(rgba((border() << 8) | 0x4D))
-                        .bg(rgba((command_bg() << 8) | 0x80))
+                        .overflow_hidden()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .flex_col()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .px(composer_inner_px)
+                                .py_1()
+                                .border_b_1()
+                                .border_color(composer_header_border)
+                                .bg(composer_header_bg)
                                 .flex()
                                 .flex_row()
                                 .items_center()
+                                .justify_between()
                                 .gap_2()
-                                .min_w_0()
-                                .flex_1()
-                                .overflow_hidden()
                                 .child(
                                     div()
-                                        .max_w(px(140.0))
-                                        .min_w_0()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(RADIUS_SM)
-                                        .bg(rgba((surface_hover() << 8) | 0x99))
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap_1()
-                                        .flex_shrink_0()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .flex_1()
                                         .overflow_hidden()
                                         .child(
-                                            svg()
-                                                .path("icons/square-terminal.svg")
-                                                .size(px(11.0))
+                                            div()
+                                                .max_w(px(140.0))
+                                                .min_w_0()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(RADIUS_SM)
+                                                .bg(rgba((surface_active() << 8) | 0x80))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
                                                 .flex_shrink_0()
-                                                .text_color(rgb(text_muted())),
-                                        )
+                                                .overflow_hidden()
+                                                .child(
+                                                    svg()
+                                                        .path("icons/square-terminal.svg")
+                                                        .size(px(11.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(rgb(text_muted())),
+                                                )
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -2928,6 +3079,7 @@ pub fn render_blocks_view(
                                     )),
                                 ),
                         ),
+                        ),
                 )
                 // Animated Agent controls bar (Model selector + Context block
                 // scope picker): glides smoothly in/out on enter/exit, and
@@ -2940,8 +3092,8 @@ pub fn render_blocks_view(
                         .px(composer_inner_px)
                         .py_1()
                         .border_b_1()
-                        .border_color(rgba((border() << 8) | 0x38))
-                        .bg(rgba((term_magenta() << 8) | 0x0B))
+                        .border_color(rgba((border() << 8) | 0x80))
+                        .bg(composer_agent_bar_bg)
                         .flex()
                         .flex_row()
                         .items_center()
@@ -2963,9 +3115,9 @@ pub fn render_blocks_view(
                                 .bg(ctx_btn_bg)
                                 .border_1()
                                 .border_color(if ctx_btn_active {
-                                    rgba((term_magenta() << 8) | 0x88)
+                                    rgba((AGENT_PINK << 8) | 0x66)
                                 } else {
-                                    rgba((border() << 8) | 0x66)
+                                    rgba((border() << 8) | 0x99)
                                 })
                                 .flex()
                                 .flex_row()
@@ -2994,7 +3146,7 @@ pub fn render_blocks_view(
                                         .path("icons/layers.svg")
                                         .size(px(11.0))
                                         .text_color(rgb(if ctx_btn_active {
-                                            term_magenta()
+                                            AGENT_PINK
                                         } else {
                                             text_muted()
                                         })),
@@ -3003,11 +3155,7 @@ pub fn render_blocks_view(
                                     div()
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(if ctx_btn_active {
-                                            term_magenta()
-                                        } else {
-                                            text_primary()
-                                        }))
+                                        .text_color(rgb(text_primary()))
                                         .child(if ctx_count > 0 {
                                             t!(
                                                 "terminal.blocks_agent_context_count",
@@ -3308,7 +3456,7 @@ pub fn render_blocks_view(
                                 .rounded(RADIUS_SM)
                                 .bg(agent_badge_bg)
                                 .border_1()
-                                .border_color(rgba((term_magenta() << 8) | 0xA8))
+                                .border_color(rgba((AGENT_PINK << 8) | 0x6E))
                                 .opacity(bp)
                                 .flex()
                                 .flex_row()
@@ -3354,21 +3502,21 @@ pub fn render_blocks_view(
                                     svg()
                                         .path("icons/sparkles.svg")
                                         .size(px(11.0))
-                                        .text_color(rgb(term_magenta())),
+                                        .text_color(rgb(AGENT_PINK)),
                                 )
                                 .child(
                                     div()
                                         .font_family(mono_family.clone())
                                         .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(term_magenta()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(AGENT_PINK))
                                         .child("/agent"),
                                 )
                                 .child(
                                     svg()
                                         .path("icons/x.svg")
                                         .size(px(9.5))
-                                        .text_color(rgb(term_magenta())),
+                                        .text_color(rgba((AGENT_PINK << 8) | 0xBB)),
                                 )
                                 .into_any_element()
                         } else if draft_starts_agent {
@@ -3380,7 +3528,7 @@ pub fn render_blocks_view(
                                         .path("icons/sparkles.svg")
                                         .size(px(13.0))
                                         .text_color(rgb(if pane_active {
-                                            term_magenta()
+                                            AGENT_PINK
                                         } else {
                                             text_muted()
                                         })),
@@ -3392,7 +3540,7 @@ pub fn render_blocks_view(
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(if pane_active {
-                                    focus_accent
+                                    text_muted()
                                 } else {
                                     text_muted()
                                 }))
@@ -3420,18 +3568,14 @@ pub fn render_blocks_view(
                                     None,
                                 )),
                         )
-                        .child(
-                            div()
-                                .id(run_id.clone())
-                                .size(px(24.0))
-                                .rounded(RADIUS_MD)
-                                .bg(run_rest_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
+                        .child({
+                            let mut send_btn = Button::new(run_id)
+                                .icon("icons/send-horizontal.svg")
+                                .primary()
+                                .size_6()
                                 .flex_shrink_0()
-                                .cursor_pointer()
-                                .with_transition(run_id)
+                                .centered(true)
+                                .disabled(draft_empty)
                                 .on_hover(move |hovered, w, cx| {
                                     if let Some(t) = &run_tooltip {
                                         if *hovered {
@@ -3452,25 +3596,22 @@ pub fn render_blocks_view(
                                         t.update(cx, |ctrl, cx| ctrl.dismiss(cx));
                                     }
                                     on_submit(window, cx);
-                                })
-                                .transition_on_hover(
-                                    duration_fast(),
-                                    EASE_STANDARD,
-                                    move |hovered, el| {
-                                        if *hovered {
-                                            el.bg(run_hover_bg)
-                                        } else {
-                                            el.bg(run_rest_bg)
-                                        }
-                                    },
-                                )
-                                .child(
-                                    svg()
-                                        .path("icons/send-horizontal.svg")
-                                        .size(px(12.5))
-                                        .text_color(rgb(run_accent)),
-                                ),
-                        ),
+                                });
+                            if agent_visual_active {
+                                send_btn = send_btn
+                                    .bg((AGENT_PINK << 8) | 0xCC)
+                                    .bg_hover((AGENT_PINK << 8) | 0xE6)
+                                    .bg_selected((AGENT_PINK << 8) | 0xA8)
+                                    .bg_disabled((AGENT_PINK << 8) | 0x33)
+                                    .border_color((AGENT_PINK << 8) | 0xEE)
+                                    .icon_color(if draft_empty {
+                                        (AGENT_PINK << 8) | 0x88
+                                    } else {
+                                        text_primary()
+                                    });
+                            }
+                            send_btn
+                        }),
                 ),
         );
 
@@ -3512,6 +3653,7 @@ pub fn render_blocks_view(
             el.top(px((1.0 - feed_p) * 18.0)).opacity(feed_p)
         })
         .child(blocks_body)
+        .when_some(sticky_search_overlay, |el, overlay| el.child(overlay))
         .into_any_element();
     let composer_wrap = div()
         .relative()
@@ -3567,7 +3709,7 @@ fn render_command_block(
     block_hovered_link: Option<&HoveredOutputLink>,
     link_mod_held: bool,
     search: BlocksSearchState<'_>,
-    block_search_bar: Option<AnyElement>,
+    has_inline_search: bool,
     block_top_y: f32,
     header_h: f32,
     scroll_top: f32,
@@ -3588,61 +3730,59 @@ fn render_command_block(
         (v.awaiting_approval_count(), v.user_turn_count(), v.is_busy())
     });
     let awaiting_approvals = agent_meta.map_or(0, |(a, _, _)| a);
+    let is_agent_block = block.kind == BlockKind::Agent;
     let accent = if awaiting_approvals > 0 {
         term_yellow()
-    } else if agent_view.is_some() && block.status == BlockStatus::Running {
-        term_magenta()
     } else {
         match block.status {
             BlockStatus::Running => input_border_focused(),
             BlockStatus::Success => term_green(),
             BlockStatus::Failed(_) => term_red(),
-            BlockStatus::Done => {
-                if block.kind == BlockKind::Agent {
-                    term_magenta()
-                } else {
-                    border()
-                }
-            }
+            BlockStatus::Done => border(),
         }
     };
-    let stripe_color = match block.status {
-        BlockStatus::Done if block.kind != BlockKind::Agent => {
-            rgba((border() << 8) | if pane_active { 0x66 } else { 0x38 })
-        }
-        _ => rgba((accent << 8) | if pane_active { 0xD8 } else { 0x70 }),
-    };
+    // Clean monochrome elevation ladder (色阶) for block differentiation:
+    // - Feed canvas:       `bg_base`       (Step 1)
+    // - Shell output well: `input_bg`      (Step 0 — darkest recessed pane)
+    // - Agent block body:  `command_bg`    (Step 2 — lifted neutral slate)
+    // - Block header bar:  `surface_hover` (Step 3 — crisp neutral bar)
+    // - Tool cards inside: `surface_hover` (Step 3 — floats above Agent body)
+    // Soft pink (`AGENT_PINK`) is reserved purely for Agent controls & badges.
     let rest_border: Hsla = if is_active_agent_block && pane_active {
-        rgba((term_magenta() << 8) | 0xB8).into()
+        rgba((AGENT_PINK << 8) | 0x7A).into()
     } else if is_attached_context && pane_active {
-        let ctx_border = if agent_view.is_some() {
-            term_magenta()
-        } else {
-            term_cyan()
-        };
-        rgba((ctx_border << 8) | 0x90).into()
+        rgba((AGENT_PINK << 8) | 0x66).into()
     } else if pane_active {
-        rgba((border() << 8) | 0x80).into()
+        rgba((border() << 8) | 0xDD).into()
     } else {
-        rgba((border() << 8) | 0x4A).into()
+        rgba((border() << 8) | 0x66).into()
     };
-    let selected_border: Hsla = rgba((input_border_focused() << 8) | 0xCC).into();
-    let rest_bg: Hsla = if pane_active {
-        rgba((command_bg() << 8) | 0xC8).into()
+    let selected_border: Hsla = if is_agent_block {
+        rgba((AGENT_PINK << 8) | 0xAA).into()
     } else {
-        rgba((command_bg() << 8) | 0x80).into()
+        rgba((input_border_hover() << 8) | 0xFF).into()
     };
-    let selected_bg: Hsla = rgba((command_bg() << 8) | 0xF0).into();
+    let rest_bg: Hsla = if is_agent_block {
+        rgba((command_bg() << 8) | if pane_active { 0xFA } else { 0xBA }).into()
+    } else {
+        rgba((input_bg() << 8) | if pane_active { 0xFA } else { 0xBA }).into()
+    };
+    let selected_bg: Hsla = if is_agent_block {
+        rgb(command_bg()).into()
+    } else {
+        rgb(input_bg()).into()
+    };
     let card_border_color = lerp_hsla(rest_border, selected_border, select_p);
     let card_bg_color = lerp_hsla(rest_bg, selected_bg, select_p);
-    let header_rest_bg = rgba((surface_hover() << 8) | if pane_active { 0x30 } else { 0x1C });
-    let header_hover_bg = rgba((surface_hover() << 8) | 0x66);
+    let header_rest_bg: Hsla =
+        rgba((surface_hover() << 8) | if pane_active { 0xF5 } else { 0xA8 }).into();
+    let header_hover_bg: Hsla = rgb(surface_active()).into();
+    let header_divider_color: Hsla = rgba((border() << 8) | 0xCC).into();
     let card_px = if multi_pane { px(10.0) } else { px(12.0) };
 
     let is_search_target = search.target_block_id == Some(block_id);
     let block_query = if is_search_target { search.query } else { "" };
     let filter_active = is_search_target && search.filter_only && !block_query.is_empty();
-    let has_inline_search = is_search_target && block_search_bar.is_some();
 
     // Smooth expand/collapse presence (drives both output morph and subtle
     // leading chevron rotation 0° → 90°). While per-block search is open on
@@ -3657,16 +3797,25 @@ fn render_command_block(
     let expand_p = expand_sample.progress;
 
     let status_chip: Option<AnyElement> = if awaiting_approvals > 0 {
+        let amber = rgba((term_yellow() << 8) | 0xCC);
         Some(
             div()
                 .px_1p5()
                 .py_0p5()
                 .rounded(RADIUS_SM)
-                .bg(rgba((term_yellow() << 8) | 0x26))
-                .text_size(px(10.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(term_yellow()))
-                .child(t!("terminal.blocks_agent_needs_approval").to_string())
+                .bg(rgba((term_yellow() << 8) | 0x16))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(div().size(px(5.0)).rounded_full().bg(amber))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(amber)
+                        .child(t!("terminal.blocks_agent_needs_approval").to_string()),
+                )
                 .into_any_element(),
         )
     } else {
@@ -3793,7 +3942,6 @@ fn render_command_block(
     };
 
     let on_toggle_context_block = callbacks.on_toggle_context_block.clone();
-    let is_agent_card = agent_view.is_some();
 
     let output_area: AnyElement = if !expand_sample.is_mounted() {
         collapsed_summary(1.0).into_any_element()
@@ -3830,7 +3978,7 @@ fn render_command_block(
                 .child(label)
                 .into_any_element()
         } else {
-            let selection_bg: Hsla = rgba((input_border_focused() << 8) | 0x55).into();
+            let selection_bg: Hsla = rgba((input_border_focused() << 8) | 0x78).into();
             let is_dragging = block_sel.is_some_and(|s| s.dragging);
 
             let base_cwd = if !block.cwd.is_empty() {
@@ -3840,7 +3988,7 @@ fn render_command_block(
             };
             let filter_key = if filter_active { block_query } else { "" };
             let pad_y_px: f32 = if multi_pane { 6.0 } else { 8.0 };
-            let pad_top_px: f32 = if has_inline_search { 38.0 } else { pad_y_px };
+            let pad_top_px: f32 = if has_inline_search { 44.0 } else { pad_y_px };
             let filter_banner_h: f32 = if filter_active { 18.0 } else { 0.0 };
 
             // Outer-scroll-driven virtual line windowing for large blocks:
@@ -4001,7 +4149,7 @@ fn render_command_block(
             };
 
             let mut box_el = div()
-                .w_full()
+                .flex_1()
                 .min_w_0()
                 .min_h(px(min_expanded_h))
                 .overflow_hidden()
@@ -4042,7 +4190,9 @@ fn render_command_block(
             if bottom_spacer_h > 0.5 {
                 box_el = box_el.child(div().w_full().h(px(bottom_spacer_h)).flex_shrink_0());
             }
-            box_el.into_any_element()
+            // Pure neutral recessed luminance step (`input_bg`) separates shell
+            // command output from the elevated header bar without colored rails.
+            box_el.bg(rgb(input_bg())).into_any_element()
         };
 
         if expand_p >= 0.999 {
@@ -4053,19 +4203,6 @@ fn render_command_block(
                 .min_h(px(min_expanded_h))
                 .overflow_hidden()
                 .child(inner_output)
-                .when_some(block_search_bar, |el, bar| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_1p5()
-                            .right_2()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .occlude()
-                            .child(bar),
-                    )
-                })
                 .into_any_element()
         } else {
             let target_h =
@@ -4089,20 +4226,6 @@ fn render_command_block(
                         .opacity(content_opacity)
                         .child(inner_output),
                 )
-                .when_some(block_search_bar, |el, bar| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_1p5()
-                            .right_2()
-                            .opacity(content_opacity)
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .occlude()
-                            .child(bar),
-                    )
-                })
                 .when(summary_opacity > 0.001, |el| {
                     el.child(
                         div()
@@ -4119,15 +4242,6 @@ fn render_command_block(
 
     let block_elem_id = ElementId::Name(format!("blocks-block-{pane_id}-{block_id}").into());
     let header_elem_id = ElementId::Name(format!("blocks-header-{pane_id}-{block_id}").into());
-    let has_status_glow =
-        pane_active && !(block.status == BlockStatus::Done && block.kind != BlockKind::Agent);
-    let stripe_glow = BoxShadow {
-        color: rgba((accent << 8) | 0x36).into(),
-        offset: point(px(1.5), px(0.0)),
-        blur_radius: px(8.0),
-        spread_radius: px(0.0),
-        inset: false,
-    };
 
     div()
         .id(block_elem_id)
@@ -4140,17 +4254,15 @@ fn render_command_block(
         .border_color(card_border_color)
         .overflow_hidden()
         .flex()
-        .flex_row()
+        .flex_col()
         .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
             on_select(block_id, cx);
         })
-        // Main block column (header + output), inset slightly on the left to
-        // leave clean breathing room beside the floating status accent bar.
+        // Main block column (header + output)
         .child(
             div()
-                .flex_1()
+                .w_full()
                 .min_w_0()
-                .pl(px(4.0))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -4164,7 +4276,7 @@ fn render_command_block(
                         .px(card_px)
                         .py(if multi_pane { px(5.0) } else { px(6.0) })
                         .border_b_1()
-                        .border_color(rgba((border() << 8) | 0x42))
+                        .border_color(header_divider_color)
                         .bg(header_rest_bg)
                         .flex()
                         .flex_row()
@@ -4210,17 +4322,41 @@ fn render_command_block(
                                         ))),
                                 )
                                 .child(if block.kind == BlockKind::Agent {
-                                    svg()
-                                        .path("icons/sparkles.svg")
-                                        .size(px(12.0))
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(RADIUS_SM)
+                                        .bg(rgba((AGENT_PINK << 8) | 0x1F))
+                                        .border_1()
+                                        .border_color(rgba((AGENT_PINK << 8) | 0x55))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
                                         .flex_shrink_0()
-                                        .text_color(rgb(term_magenta()))
+                                        .child(
+                                            svg()
+                                                .path("icons/sparkles.svg")
+                                                .size(px(10.5))
+                                                .flex_shrink_0()
+                                                .text_color(rgb(AGENT_PINK)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(AGENT_PINK))
+                                                .child("Agent"),
+                                        )
                                         .into_any_element()
                                 } else {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(accent))
+                                        .text_color(rgb(match block.status {
+                                            BlockStatus::Failed(_) => term_red(),
+                                            _ => text_muted(),
+                                        }))
                                         .flex_shrink_0()
                                         .child("❯")
                                         .into_any_element()
@@ -4268,10 +4404,12 @@ fn render_command_block(
                                             .px_1p5()
                                             .py_0p5()
                                             .rounded(RADIUS_SM)
-                                            .bg(rgba((term_magenta() << 8) | 0x24))
+                                            .bg(rgba((AGENT_PINK << 8) | 0x20))
+                                            .border_1()
+                                            .border_color(rgba((AGENT_PINK << 8) | 0x55))
                                             .text_size(px(10.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(term_magenta()))
+                                            .text_color(rgb(AGENT_PINK))
                                             .child(t!("terminal.blocks_agent_active").to_string()),
                                     )
                                 })
@@ -4282,11 +4420,6 @@ fn render_command_block(
                                     } else {
                                         t!("terminal.blocks_agent_add_context").to_string()
                                     };
-                                    let ctx_btn_color = if is_agent_card {
-                                        term_magenta()
-                                    } else {
-                                        term_cyan()
-                                    };
                                     el.child(
                                         block_action_icon(
                                             ElementId::Name(
@@ -4294,7 +4427,7 @@ fn render_command_block(
                                                     .into(),
                                             ),
                                             "icons/layers.svg",
-                                            ctx_btn_color,
+                                            AGENT_PINK,
                                             tip,
                                             tooltip.clone(),
                                             move |w, cx| on_toggle_context_block(block_id, w, cx),
@@ -4335,19 +4468,6 @@ fn render_command_block(
                         ),
                 )
                 .child(output_area),
-        )
-        // Floating rounded left status accent pill inset cleanly inside the
-        // card's `RADIUS_LG` corners with a very subtle ambient glow.
-        .child(
-            div()
-                .absolute()
-                .left(px(3.0))
-                .top(px(7.0))
-                .bottom(px(7.0))
-                .w(px(2.5))
-                .rounded_full()
-                .bg(stripe_color)
-                .when(has_status_glow, |el| el.shadow(vec![stripe_glow])),
         )
 }
 
@@ -4657,6 +4777,11 @@ impl Element for BlockSelectableOutput {
         let text = self.text.clone();
         let block_id = self.block_id;
         let dragging = self.dragging;
+        // Share live drag state across MouseDown / MouseMove / MouseUp within
+        // the same frame so fast drags or same-frame mouse-down + move + up
+        // sequences are never dropped waiting for the next paint cycle.
+        let live_drag = Rc::new(Cell::new(dragging));
+        let live_drag_down = live_drag.clone();
 
         // Left mouse-down: Cmd/Ctrl+click on a detected link opens it;
         // otherwise start drag / double-click word / triple-click line selection.
@@ -4698,6 +4823,7 @@ impl Element for BlockSelectableOutput {
                 }
                 _ => (idx, idx, true),
             };
+            live_drag_down.set(start_drag);
             cx.stop_propagation();
             cb_down(
                 BlockOutputSelEvent::Begin {
@@ -4721,8 +4847,9 @@ impl Element for BlockSelectableOutput {
             let prev_hovered = self.hovered_link.clone();
             let prev_mod = self.link_mod_held;
             let cb_hover = self.on_hover_link.clone();
+            let live_drag_hover = live_drag.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble {
+                if phase != DispatchPhase::Bubble || live_drag_hover.get() {
                     return;
                 }
                 let mod_held = is_link_modifier(&event.modifiers);
@@ -4745,30 +4872,38 @@ impl Element for BlockSelectableOutput {
             });
         }
 
-        if dragging {
-            let layout_move = layout;
-            let text_len = text.len();
-            let cb_move = self.on_selection.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left)
-                {
-                    return;
-                }
-                let idx = layout_move
-                    .index_for_position(event.position)
-                    .unwrap_or_else(|i| i)
-                    .min(text_len);
-                cb_move(BlockOutputSelEvent::Drag { block_id, head: idx }, window, cx);
-            });
+        let layout_move = layout;
+        let text_len = text.len();
+        let cb_move = self.on_selection.clone();
+        let live_drag_move = live_drag.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !live_drag_move.get() {
+                return;
+            }
+            if event.pressed_button != Some(MouseButton::Left) && !event.dragging() {
+                live_drag_move.set(false);
+                cb_move(BlockOutputSelEvent::End { block_id }, window, cx);
+                return;
+            }
+            let idx = layout_move
+                .index_for_position(event.position)
+                .unwrap_or_else(|i| i)
+                .min(text_len);
+            cb_move(BlockOutputSelEvent::Drag { block_id, head: idx }, window, cx);
+        });
 
-            let cb_up = self.on_selection.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                    return;
-                }
-                cb_up(BlockOutputSelEvent::End { block_id }, window, cx);
-            });
-        }
+        let cb_up = self.on_selection.clone();
+        let live_drag_up = live_drag;
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !live_drag_up.get()
+            {
+                return;
+            }
+            live_drag_up.set(false);
+            cb_up(BlockOutputSelEvent::End { block_id }, window, cx);
+        });
     }
 }
 
@@ -5141,5 +5276,62 @@ mod tests {
         );
         assert!(pinned.start <= 960);
         assert!(pinned.end >= 1040);
+    }
+
+    #[core::prelude::v1::test]
+    fn output_selection_drag_extracts_text_and_plain_click_clears() {
+        let mut state = super::BlocksState::new();
+        let text = gpui::SharedString::from("\u{00A0}\u{00A0}hello world\nsecond line");
+
+        // Drag selection from "hello" across space to "world"
+        assert!(!state.apply_output_selection(super::BlockOutputSelEvent::Begin {
+            block_id: 7,
+            line_range: 0..2,
+            anchor: 4,
+            head: 4,
+            dragging: true,
+            text: text.clone(),
+        }));
+        assert!(!state.apply_output_selection(super::BlockOutputSelEvent::Drag {
+            block_id: 7,
+            head: 15,
+        }));
+        assert!(!state.apply_output_selection(super::BlockOutputSelEvent::End { block_id: 7 }));
+        assert!(state.has_output_selection());
+        assert_eq!(state.selected_output_text().as_deref(), Some("hello world"));
+
+        // Plain single click (empty drag) clears selection and requests composer refocus
+        assert!(!state.apply_output_selection(super::BlockOutputSelEvent::Begin {
+            block_id: 7,
+            line_range: 0..2,
+            anchor: 6,
+            head: 6,
+            dragging: true,
+            text,
+        }));
+        assert!(state.apply_output_selection(super::BlockOutputSelEvent::End { block_id: 7 }));
+        assert!(!state.has_output_selection());
+    }
+
+    #[core::prelude::v1::test]
+    fn sticky_search_bar_stays_pinned_when_block_top_scrolls_above_viewport() {
+        // Block spans Y = 100..2100 (header = 32px), viewport = 500px.
+        // 1. Block top visible at Y=100 (scroll_top=0): rides inside block at 100 + 32 + 10 = 142.
+        let y_visible = super::compute_sticky_search_top(100.0, 2100.0, 32.0, 0.0, 500.0, false);
+        assert!((y_visible - 142.0).abs() < 0.01);
+
+        // 2. Scrolled down into the middle of the block (scroll_top=900):
+        //    block top is far above viewport -> pins cleanly with single-pane top spacing (14px).
+        let y_scrolled = super::compute_sticky_search_top(100.0, 2100.0, 32.0, 900.0, 500.0, false);
+        assert!((y_scrolled - 14.0).abs() < 0.01);
+
+        // 3. Multi-pane mode pins comfortably below the top floating pane pill (42px).
+        let y_multi = super::compute_sticky_search_top(100.0, 2100.0, 32.0, 900.0, 500.0, true);
+        assert!((y_multi - 42.0).abs() < 0.01);
+
+        // 4. Even when scrolled completely past the block, stays pinned at top so
+        //    active Ctrl+F never disappears into off-screen space.
+        let y_past = super::compute_sticky_search_top(100.0, 400.0, 32.0, 900.0, 500.0, false);
+        assert!((y_past - 14.0).abs() < 0.01);
     }
 }
