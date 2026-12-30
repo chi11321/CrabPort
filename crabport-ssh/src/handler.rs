@@ -60,16 +60,45 @@ pub struct SshHandler {
     pub(crate) reverse_registry: ReverseForwardRegistry,
 }
 
-#[async_trait::async_trait]
+/// Extract `(algo, fingerprint)` from a server host key or certificate in the
+/// exact format persisted in CrabPort's `known_hosts` store.
+///
+/// - `algo` is the SSH algorithm identifier (e.g. `ssh-ed25519`, `ssh-rsa`,
+///   `ecdsa-sha2-nistp256`, or `*-cert-v01@openssh.com` for host certificates).
+/// - `fingerprint` is the unpadded base64 SHA-256 digest (without the
+///   `SHA256:` prefix), matching the format written by previous CrabPort
+///   releases so existing `known_hosts` entries keep matching without
+///   triggering spurious mismatch failures.
+fn host_key_algo_and_fingerprint(
+    server_public_key: &russh::keys::PublicKeyOrCertificate,
+) -> (String, String) {
+    let algo = match server_public_key {
+        russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => {
+            key.algorithm().as_str().to_string()
+        }
+        russh::keys::PublicKeyOrCertificate::Certificate(cert) => {
+            cert.algorithm().as_str().to_string()
+        }
+    };
+    let raw_fp = server_public_key
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    let fingerprint = raw_fp
+        .strip_prefix("SHA256:")
+        .unwrap_or(&raw_fp)
+        .to_string();
+    (algo, fingerprint)
+}
+
 impl client::Handler for SshHandler {
     type Error = anyhow::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::key::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let algo = server_public_key.name().to_string();
-        let fingerprint = server_public_key.fingerprint();
+        let (algo, fingerprint) = host_key_algo_and_fingerprint(server_public_key);
 
         // 1. Consult known_hosts (TOFU).
         if let Some(store) = &self.known_hosts {
@@ -161,8 +190,7 @@ impl client::Handler for SshHandler {
     /// registry to find the local `host:port` the inbound connection should
     /// be bridged to, then spawn a bidirectional copy between the SSH channel
     /// and a local `TcpStream`. If no forward is registered for this address
-    /// (e.g. it was just removed), we simply drop the channel — the server
-    /// will close it.
+    /// (e.g. it was just removed), we reject the channel open via `reply`.
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: russh::Channel<Msg>,
@@ -170,6 +198,7 @@ impl client::Handler for SshHandler {
         connected_port: u32,
         originator_address: &str,
         originator_port: u32,
+        reply: client::ChannelOpenHandle,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
         let target = match self
@@ -180,13 +209,15 @@ impl client::Handler for SshHandler {
             None => {
                 tracing::warn!(
                     "SSH: reverse forward hit with no registered target for {}:{} \
-                     (originator {}:{}) — dropping channel",
+                     (originator {}:{}) — rejecting channel",
                     connected_address,
                     connected_port,
                     originator_address,
                     originator_port
                 );
-                // Dropping `channel` closes it.
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
                 return Ok(());
             }
         };
@@ -206,7 +237,9 @@ impl client::Handler for SshHandler {
 
         // Spawn the bridge on the shared SSH tokio runtime. The handler must
         // return promptly so the russh event loop keeps draining other
-        // channels.
+        // channels. Moving `reply` into the task lets us reject with
+        // `ConnectFailed` if the local dial fails and accept only once the
+        // local socket is up.
         crate::TOKIO.spawn(async move {
             let tcp = match TcpStream::connect((target_host.as_str(), target_port)).await {
                 Ok(s) => s,
@@ -216,10 +249,12 @@ impl client::Handler for SshHandler {
                         target_host,
                         target_port
                     );
+                    reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
                     return;
                 }
             };
 
+            reply.accept().await;
             bridge(channel, tcp).await;
         });
 
@@ -271,4 +306,29 @@ pub(crate) async fn bridge(channel: russh::Channel<Msg>, tcp: TcpStream) {
             let _ = ch_tx.shutdown().await;
         }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_key_algo_and_fingerprint_matches_unpadded_sha256_format() {
+        let key = russh::keys::parse_public_key_base64(
+            "AAAAC3NzaC1lZDI1NTE5AAAAIK2pr+Bfus1hvPof4Wb/plZCzSbqadHH0u+/f4ODtKnE",
+        )
+        .expect("valid ed25519 public key");
+        let expected_fp = key
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string()
+            .strip_prefix("SHA256:")
+            .expect("ssh-key sha256 fingerprint starts with SHA256:")
+            .to_string();
+
+        let (algo, fp) = host_key_algo_and_fingerprint(&key.into());
+        assert_eq!(algo, "ssh-ed25519");
+        assert_eq!(fp, expected_fp);
+        assert!(!fp.starts_with("SHA256:"));
+        assert!(!fp.ends_with('='));
+    }
 }

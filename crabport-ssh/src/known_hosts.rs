@@ -15,9 +15,11 @@
 //! - `host` is the hostname or IP literal as given by the user (no
 //!   bracketing, no surrounding whitespace).
 //! - `port` is the SSH port.
-//! - `algo` is `russh::keys::key::PublicKey::name()`, e.g. `ssh-ed25519`.
-//! - `fingerprint` is the SHA-256 base64 fingerprint from
-//!   `russh::keys::key::PublicKey::fingerprint()`.
+//! - `algo` is the SSH public-key/certificate algorithm name (e.g.
+//!   `ssh-ed25519`, `ssh-rsa`).
+//! - `fingerprint` is the unpadded base64 SHA-256 fingerprint of the key
+//!   (from `russh::keys::PublicKey::fingerprint(HashAlg::Sha256)`, with the
+//!   `SHA256:` prefix stripped for compatibility with stored entries).
 //!
 //! The file is rewritten atomically on each successful new entry. It is
 //! intentionally line-oriented and grep-friendly so it can be inspected

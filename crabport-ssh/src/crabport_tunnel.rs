@@ -345,10 +345,8 @@ impl TunnelManager {
             },
         );
 
-        // `tcpip_forward` is `&mut self` on the russh Handle, so we need the
-        // async mutex.
         let bound_port = {
-            let mut h = handle.lock().await;
+            let h = handle.lock().await;
             h.tcpip_forward(bind_addr.clone(), bind_port as u32)
                 .await
                 .map_err(|e| {
@@ -362,14 +360,14 @@ impl TunnelManager {
 
         let bound_port = bound_port as u16;
 
-        // russh 0.45 quirk: for a fixed-port request the server's SUCCESS
-        // reply carries no payload, and russh resolves it to `Some(0)`. That
-        // 0 does NOT mean the server bound port 0 — it accepted the port we
-        // asked for. Re-keying the registry on `bound_port != bind_port`
-        // would therefore move the entry to a phantom `("addr", 0)` key and
-        // every inbound forwarded-tcpip hit would miss ("no registered
-        // target"). Only re-key when the server GENUINELY allocated a port,
-        // i.e. the caller asked for an ephemeral one (`bind_port == 0`).
+        // russh returns `0` for a fixed-port request (the server's SUCCESS
+        // reply carries no payload when `bind_port != 0`). That `0` does NOT
+        // mean the server bound port 0 — it accepted the port we asked for.
+        // Re-keying the registry on `bound_port != bind_port` would therefore
+        // move the entry to a phantom `("addr", 0)` key and every inbound
+        // forwarded-tcpip hit would miss ("no registered target"). Only re-key
+        // when the server GENUINELY allocated a port, i.e. the caller asked
+        // for an ephemeral one (`bind_port == 0`).
         let bound_port = if bound_port == 0 && bind_port != 0 {
             bind_port
         } else {

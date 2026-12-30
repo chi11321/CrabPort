@@ -24,7 +24,7 @@ use russh::client;
 
 use crate::backend::connect_russh;
 use crate::handler::{HostKeyVerifier, SshHandler};
-use crate::keys::decode_private_key;
+use crate::keys::{decode_private_key, private_key_for_auth};
 use crate::known_hosts::KnownHosts;
 use crate::session::JumpHostInfo;
 use ::crabport_tunnel::ReverseForwardRegistry;
@@ -84,12 +84,10 @@ async fn authenticate_hop(
     {
         let key_pair = decode_private_key(key, hop.passphrase.as_ref().map(|s| s.expose_secret()))
             .map_err(|e| format!("jump host {label}: private key decode failed: {e}"))?;
-        match sh
-            .authenticate_publickey(&hop.username, Arc::new(key_pair))
-            .await
-        {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!(
+        let key_with_hash = private_key_for_auth(sh, key_pair).await;
+        match sh.authenticate_publickey(&hop.username, key_with_hash).await {
+            Ok(client::AuthResult::Success) => Ok(()),
+            Ok(client::AuthResult::Failure { .. }) => Err(format!(
                 "jump host {label}: public key authentication failed"
             )),
             Err(e) => Err(format!(
@@ -101,8 +99,10 @@ async fn authenticate_hop(
             .authenticate_password(&hop.username, hop.password.expose_secret())
             .await
         {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!("jump host {label}: password authentication failed")),
+            Ok(client::AuthResult::Success) => Ok(()),
+            Ok(client::AuthResult::Failure { .. }) => {
+                Err(format!("jump host {label}: password authentication failed"))
+            }
             Err(e) => Err(format!(
                 "jump host {label}: password authentication failed: {e}"
             )),

@@ -1,6 +1,7 @@
-use russh::keys::key::KeyPair;
+use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Result of decoding a private-key file without a password phrase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +47,7 @@ impl std::error::Error for PrivateKeyFileError {}
 pub(crate) fn decode_private_key(
     key_str: &str,
     passphrase: Option<&str>,
-) -> Result<KeyPair, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<PrivateKey, Box<dyn std::error::Error + Send + Sync>> {
     // Try PEM-encoded key first (OpenSSH format: "-----BEGIN OPENSSH PRIVATE KEY-----")
     if key_str.contains("BEGIN") {
         let pair = russh::keys::decode_secret_key(key_str, passphrase)?;
@@ -60,6 +61,37 @@ pub(crate) fn decode_private_key(
     }
 
     Err("cannot decode private key: not a valid PEM key or file path".into())
+}
+
+/// Pair a decoded [`PrivateKey`] with the best RSA signature hash algorithm
+/// advertised by the server (`server-sig-algs`, RFC 8308).
+///
+/// Modern OpenSSH (>= 8.8) disables legacy `ssh-rsa` (SHA-1) by default, so
+/// RSA keys must negotiate `rsa-sha2-512` / `rsa-sha2-256` via
+/// [`russh::client::Handle::best_supported_rsa_hash`]. Non-RSA keys skip that
+/// probe completely so servers without `EXT_INFO` do not stall waiting for it.
+pub(crate) async fn private_key_for_auth<H>(
+    sh: &russh::client::Handle<H>,
+    key: PrivateKey,
+) -> PrivateKeyWithHashAlg
+where
+    H: russh::client::Handler,
+{
+    let hash_alg = if key.algorithm().is_rsa() {
+        match sh.best_supported_rsa_hash().await {
+            Ok(Some(hash_alg)) => hash_alg,
+            Ok(None) => None,
+            Err(e) => {
+                tracing::debug!(
+                    "SSH: failed to query server RSA signature algorithms ({e}); falling back to default"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg)
 }
 
 /// Inspect a private-key path using the same decoder as real SSH connections.
