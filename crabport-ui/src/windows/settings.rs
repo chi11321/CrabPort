@@ -1198,12 +1198,23 @@ impl SettingsWindow {
     // -------------------------------------------------------------------
 
     fn render_appearance_pane(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        const SUPPORTED_LOCALES: &[(&str, &str)] = &[
+            ("en", "English"),
+            ("zh-CN", "简体中文"),
+            ("zh-TW", "繁體中文"),
+            ("ja", "日本語"),
+            ("ko", "한국어"),
+            ("de", "Deutsch"),
+            ("fr", "Français"),
+            ("es", "Español"),
+            ("ru", "Русский"),
+        ];
         let handle = cx.entity().clone();
-        let locale_idx = if config::snapshot().appearance.locale == "zh-CN" {
-            1
-        } else {
-            0
-        };
+        let current_locale = config::snapshot().appearance.locale;
+        let locale_idx = SUPPORTED_LOCALES
+            .iter()
+            .position(|(code, _)| *code == current_locale.as_str())
+            .unwrap_or(0);
 
         // Theme dropdown is built from the merged catalog (built-in +
         // user-supplied `.toml` files under {data_dir}/crabport/themes/).
@@ -1226,16 +1237,21 @@ impl SettingsWindow {
         // --- Language dropdown ---
         let locale_dropdown = {
             let h_for_change = handle.clone();
-            Dropdown::new("settings-locale")
-                .item(t!("window.settings.appearance.language_en"))
-                .item(t!("window.settings.appearance.language_zh_cn"))
+            let mut dropdown = Dropdown::new("settings-locale");
+            for &(_, label) in SUPPORTED_LOCALES {
+                dropdown = dropdown.item(label);
+            }
+            dropdown
                 .selected(locale_idx)
                 .is_open(self.locale_dropdown_open)
                 .on_toggle(Self::dropdown_toggle(&handle, |v| {
                     &mut v.locale_dropdown_open
                 }))
                 .on_change(move |idx, _w, cx| {
-                    let locale = if idx == 1 { "zh-CN" } else { "en" };
+                    let locale = SUPPORTED_LOCALES
+                        .get(idx)
+                        .map(|(code, _)| *code)
+                        .unwrap_or("en");
                     let _ = config::update(|cfg| {
                         cfg.appearance.locale = locale.to_string();
                     });

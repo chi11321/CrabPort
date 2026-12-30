@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml"><img alt="CI" src="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml/badge.svg?branch=dev"></a>
-  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.0-6366f1.svg"></a>
+  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.1-6366f1.svg"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg">
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.100%2B-orange.svg">
@@ -41,11 +41,12 @@ Each host entry carries its own AES-256-GCM encrypted credentials, jump host / p
        alt="CrabPort v0.2 feature grid: Blocks Mode with smart completion, Multi-Pane Splits with Sync Input, permission-gated AI agent, multi-protocol terminal, SFTP Transfer Center, SSH tunnels, proxy routing and known hosts, history and snippets, RGBA Theme Editor, built-in silent updater, and encrypted vault">
 </p>
 
-### Blocks Mode & Smart Completion
-- **Structured command blocks**: every command and its ANSI-colored output live in a collapsible, virtualized block with automatic seamless fallback to classic PTY when entering full-screen TUIs (`vim`, `htop`, `less`, `tmux`).
+### Blocks Mode, Inline `/agent` & Smart Completion
+- **Full-output virtualized command blocks**: every command and its ANSI-colored output live in a collapsible block with two-level viewport + per-line virtualization (no 300-line truncation), sticky bottom auto-scroll, customizable Blocks keybinds, file-path paste, and automatic seamless fallback to classic PTY when entering full-screen TUIs (`vim`, `htop`, `less`, `tmux`).
+- **Inline `/agent` blocks & context picker**: type `/agent` directly in the Blocks composer to run multi-turn Agent conversations inside a single block with inline tool approval cards, a searchable provider·model selector, selectable Native/Agent context blocks, and fully copyable output.
 - **Context-aware completion**: merges session & persistent history, saved **Code Snippets** (matched by name or command), declarative TOML specs + community `tldr-pages` index, local login-shell `PATH` commands, and local/remote SSH directory entries — with chained `Tab` / `→` completion and virtual scrolling.
 - **Clickable output links**: `⌘+Click` (macOS) / `Ctrl+Click` (Windows & Linux) opens local folders in Finder/Explorer, opens files in their default app (including `:line:col` references and OSC 8 hyperlinks), or opens web URLs in your browser.
-- **Search & line filter**: press `⌘/Ctrl+F` to search across all blocks, or toggle the **Filter** button to render only matching lines per block.
+- **Per-block search & line filter**: press `⌘/Ctrl+F` to search inside a pane or focused block, or toggle the **Filter** button to render only matching lines.
 
 ### Multi-Pane Splits & Sync Input
 - Drag any terminal tab onto a pane's top, bottom, left, or right edge to split; merge, detach, or rearrange panes with FLIP layout transitions and persistent split ratios.
@@ -157,7 +158,7 @@ cargo install cargo-bundle --locked
 
 <p align="center">
   <img src="./assets/readme/roadmap.svg" width="100%"
-       alt="Roadmap: shipped in v0.2 — Blocks Mode, multi-pane splits and Sync Input, multi-pane AI agent, SFTP Transfer Center, SSH tunnels and proxies, RGBA Theme Editor, Known Hosts, built-in updater; next — inline /agent block execution, encrypted cross-device sync, plugin system">
+       alt="Roadmap: shipped in v0.2.1 — Blocks Mode with virtualized full output and inline /agent execution, multi-pane splits and Sync Input, multi-pane AI agent, SFTP Transfer Center, SSH tunnels and proxies, RGBA Theme Editor, Known Hosts, built-in updater; next — Agent image paste and vision, encrypted cross-device sync, plugin system">
 </p>
 
 ## License

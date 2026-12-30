@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml"><img alt="CI" src="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml/badge.svg?branch=dev"></a>
-  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.0-6366f1.svg"></a>
+  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.1-6366f1.svg"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg">
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.100%2B-orange.svg">
@@ -41,7 +41,7 @@
        alt="CrabPort v0.2 機能一覧">
 </p>
 
-- **Blocks モード & スマート補完**：コマンドと ANSI 出力を折りたたみ・仮想スクロール対応のブロックとして表示し、`vim` や `htop` などの全画面 TUI では自動的にクラシック PTY へ切り替えます。履歴・**スニペット**・TOML/`tldr-pages`・ログインシェルの `PATH`・ローカル／リモートパスを統合補完し、`Tab` / `→` による連続補完、`⌘/Ctrl+クリック` でのファイル／フォルダ起動、`⌘/Ctrl+F` の**行フィルター**に対応しています。
+- **Blocks モード・インライン `/agent` & スマート補完**：コマンドと ANSI 出力をブロック単位＋行単位の二重仮想スクロールで全量レンダリング（300 行上限なし）し、自動追従スクロール、Blocks ショートカットのカスタマイズ、ファイルパス貼り付け、全画面 TUI 自動切替に対応。入力欄から `/agent` でブロック内マルチターン対話・承認カード・コンテキスト選択を完結できます。
 - **マルチペイン分割 & Sync Input**：タブを上下左右の端へドラッグして分割し、FLIP アニメーションでスムーズに並び替え可能。**Sync Input** を有効にすると、同じタブ内の複数ペインへ同時に入力をブロードキャストできます。
 - **承認制マルチペイン AI エージェント**：各タブに軽量 AI エージェント（`crabport-agent`）を内蔵。分割された全ペインの状態を読み取り、コマンド実行・SFTP 転送・トンネル作成を必ず承認カード経由で実行します（ツールごとに「確認 / 許可 / 拒否」を設定可能）。
 - **SFTP 転送センター・SSH トンネル・Known Hosts**：タスクごとの一時停止／キャンセル、Shift 範囲選択、Local/Remote/Dynamic ポートフォワーディング、ホスト鍵管理を標準搭載。

@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml"><img alt="CI" src="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml/badge.svg?branch=dev"></a>
-  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.0-6366f1.svg"></a>
+  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.1-6366f1.svg"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg">
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.100%2B-orange.svg">
@@ -41,11 +41,12 @@
        alt="CrabPort v0.2 功能特性：Blocks 模式与智能补全、多窗格分屏与同步输入、审批式 AI Agent、多协议终端、SFTP 传输中心、SSH 隧道、代理与受信任主机、历史与代码片段、RGBA 主题编辑器、内置静默更新与加密凭据库">
 </p>
 
-### Blocks 模式与智能补全
-- **结构化命令块**：每条命令与 ANSI 彩色输出独立成块、支持折叠与视口虚拟渲染；进入 `vim`、`htop`、`less`、`tmux` 等全屏 TUI 时自动无感回退至经典 PTY。
+### Blocks 模式、内联 `/agent` 与智能补全
+- **全量虚拟化命令块**：每条命令与 ANSI 彩色输出独立成块，支持块级 + 块内行级双层虚拟滚动（解除 300 行截断限制）、底部自动跟随滚动、自定义 Blocks 快捷键、文件路径粘贴，以及进入 `vim`、`htop`、`less`、`tmux` 等全屏 TUI 时自动无感回退至经典 PTY。
+- **Blocks 内联 `/agent` 与上下文选择**：在命令栏直接输入 `/agent` 即可在单个命令块内完成多轮 AI 对话与工具审批，支持输入框内切换模型、按原生块/Agent 块筛选挂载上下文，以及全量文本选中与复制。
 - **全链路智能补全**：融合会话/持久化历史、全局**代码片段**（支持按名称或命令文本检索）、内置 TOML 规范 + 社区 `tldr-pages` 索引、本机登录 Shell `PATH` 扫描以及本地/远程 SSH 目录补全，支持 `Tab` / `→` 连续逐级补全与虚拟滚动浏览完整列表。
 - **输出可点击链接**：按住 `⌘+左键`（macOS）/ `Ctrl+左键`（Windows & Linux）可在访达/文件管理器中打开目录、用默认应用打开文件（兼容 `:line:col` 与 OSC 8 超链接），或在浏览器打开网页链接。
-- **块内搜索与行过滤**：`⌘/Ctrl+F` 实时高亮匹配项，开启**过滤按钮**后每个命令块内仅渲染匹配到的行，再次按下搜索快捷键即可关闭。
+- **块内搜索与行过滤**：`⌘/Ctrl+F` 在当前窗格或命令块内实时高亮匹配项，开启**过滤按钮**后仅渲染匹配行，再次按下搜索快捷键即可关闭。
 
 ### 多窗格分屏与同步输入
 - 支持将标签拖拽至终端上下左右四边自动预览分屏、跨标签合并/拆出窗格、FLIP 布局缓动重排，并持久化各窗格分屏比例。
@@ -157,7 +158,7 @@ cargo install cargo-bundle --locked
 
 <p align="center">
   <img src="./assets/readme/roadmap.zh-CN.svg" width="100%"
-       alt="路线图：v0.2 已完成 Blocks 模式、多窗格分屏同步输入、多窗格 AI Agent、SFTP 传输中心、SSH 隧道与代理、RGBA 主题编辑器、Known Hosts、内置静默更新；后续规划 Blocks 内联 /agent 执行、加密跨设备同步与插件系统">
+       alt="路线图：v0.2.1 已完成 Blocks 全量虚拟渲染与内联 /agent 执行、多窗格分屏同步输入、多窗格 AI Agent、SFTP 传输中心、SSH 隧道与代理、RGBA 主题编辑器、Known Hosts、内置静默更新；后续规划 AI Agent 图片粘贴与视觉输入、加密跨设备同步与插件系统">
 </p>
 
 ## 许可证

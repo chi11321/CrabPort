@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml"><img alt="CI" src="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml/badge.svg?branch=dev"></a>
-  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.0-6366f1.svg"></a>
+  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.1-6366f1.svg"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg">
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.100%2B-orange.svg">
@@ -41,7 +41,7 @@
        alt="CrabPort v0.2 기능 그리드">
 </p>
 
-- **Blocks 모드 & 스마트 자동완성**: 명령과 ANSI 출력을 접기 및 가상 스크롤이 가능한 블록으로 렌더링하며, `vim`·`htop`·`tmux` 같은 전체 화면 TUI 실행 시 자동으로 일반 PTY로 전환됩니다. 히스토리, **코드 스니펫**, TOML/`tldr-pages` 스펙, 로컬 로그인 셸 `PATH`, 로컬/원격 경로를 통합 완성하며 `Tab`/`→` 연쇄 완성, `⌘/Ctrl+클릭` 파일·폴더 열기, `⌘/Ctrl+F` **일치 줄 필터링**을 지원합니다.
+- **Blocks 모드 · 인라인 `/agent` & 스마트 자동완성**: 블록 단위 + 줄 단위 이중 가상 스크롤로 긴 출력을 잘림 없이 전체 렌더링하며, 하단 자동 추적 스크롤, Blocks 단축키 커스터마이징, 파일 경로 붙여넣기, 전체 화면 TUI 자동 전환을 지원합니다. 입력창에서 `/agent`로 단일 블록 내 멀티턴 대화·도구 승인·컨텍스트 블록 선택까지 바로 처리할 수 있습니다.
 - **멀티 팬 분할 & Sync Input**: 탭을 상하좌우 가장자리로 드래그해 즉시 분할하고 FLIP 레이아웃 전환으로 재배치할 수 있습니다. **Sync Input**을 켜면 같은 탭의 모든 팬에 명령을 동시에 브로드캐스트합니다.
 - **승인 기반 멀티 팬 AI 에이전트**: 탭마다 내장된 `crabport-agent`가 분할된 모든 터미널 팬을 인식하고, 명령 실행·SFTP 전송·터널 생성 전 항상 승인 카드를 표시합니다(도구별 확인 / 허용 / 거부 정책 지원).
 - **SFTP 전송 센터 · SSH 터널 · Known Hosts**: 작업별 일시정지/취소, Shift 범위 선택, Local/Remote/Dynamic 포트 포워딩 및 신뢰 호스트 키 관리 기능을 제공합니다.
