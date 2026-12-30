@@ -1,0 +1,99 @@
+# Gruvbox Dark — warm retro espresso dark with cozy 5-step elevation
+# (`#1a1918` → `#222120` → `#2a2826` → `#34312e` → `#403c38`) and zero cold
+# blue glare.
+
+name = "gruvbox-dark"
+
+[base]
+bg_base = "#222120"
+bg_sidebar = "#1d1c1b"
+bg_tab_bar = "#1a1918"
+
+[border]
+border = "#3c3836"
+
+[surface]
+surface_hover = "#34312e"
+surface_active = "#403c38"
+
+[text]
+text_primary = "#ebdbb2"
+text_muted = "#a89984"
+
+[button]
+bg = "#302d2a"
+bg_hover = "#3c3836"
+bg_selected = "#47423e"
+bg_pressed = "#524c47"
+bg_disabled = "#222120"
+border = "#4a4440"
+text_disabled = "#7c6f64"
+
+[button_primary]
+bg = "#b57614"
+bg_hover = "#ca871d"
+bg_selected = "#9c6510"
+bg_disabled = "#543b15"
+border = "#d79921"
+text_disabled = "#d9c298"
+
+[button_ghost]
+bg = "#00000000"
+bg_hover = "#3c3836ff"
+bg_selected = "#34312eff"
+bg_disabled = "#00000000"
+border = "#00000000"
+text_disabled = "#7c6f64ff"
+
+[tab_button]
+bg = "#1a1918"
+bg_hover = "#282624"
+bg_selected = "#322f2c"
+bg_pressed = "#3c3836"
+bg_disabled = "#141312"
+border = "#3c3836"
+text_disabled = "#504945"
+
+[input]
+bg = "#1a1918"
+bg_focused = "#201e1d"
+bg_disabled = "#141312"
+text_disabled = "#504945"
+border = "#3c3836"
+border_hover = "#524b47"
+border_focused = "#d79921"
+border_error = "#fb4934"
+placeholder = "#7c6f64"
+selection = "#d7992136"
+
+[command]
+overlay = "#00000060"
+bg = "#2a2826"
+border = "#423d3a"
+item_hover = "#34312e"
+item_active = "#403c38"
+group_label = "#928374"
+
+[terminal]
+fg = "#ebdbb2"
+bg = "#222120"
+cursor = "#ebdbb2"
+black = "#3c3836"
+red = "#cc241d"
+green = "#98971a"
+yellow = "#d79921"
+blue = "#458588"
+magenta = "#b16286"
+cyan = "#689d6a"
+white = "#a89984"
+bright_black = "#7c6f64"
+bright_red = "#fb4934"
+bright_green = "#b8bb26"
+bright_yellow = "#fabd2f"
+bright_blue = "#83a598"
+bright_magenta = "#d3869b"
+bright_cyan = "#8ec07c"
+bright_white = "#fbf1c7"
+
+[selection]
+bg = "#504945"

@@ -773,131 +773,134 @@ impl ThemeConfig {
         }
     }
 
-    /// "Modern Dark" — the default. Restrained carbon-graphite dark
-    /// (Ghostty × Linear × Zed aesthetic) with crisp neutral elevation and
-    /// calm slate-indigo accents.
+    /// "Modern Dark" — the default. Cool steel-obsidian 5-step elevation
+    /// ladder inspired by Motty (`#0b0e15` → `#11141b` → `#181c24` →
+    /// `#20242d` → `#2b323c`) so blocks, headers, tool cards, user bubbles,
+    /// and recessed outputs separate purely through crisp neutral luminance.
     pub fn modern_dark() -> Self {
         Self {
             name: "modern-dark".into(),
             base: tc!(ThemeBase;
-                bg_base: "#111216", bg_sidebar: "#0d0e12", bg_tab_bar: "#0c0d11"),
-            border: tc!(ThemeBorder; border: "#23252f"),
-            surface: tc!(ThemeSurface; surface_hover: "#17191f", surface_active: "#1f222b"),
-            text: tc!(ThemeText; text_primary: "#eceef2", text_muted: "#858a99"),
+                bg_base: "#11141b", bg_sidebar: "#0f1218", bg_tab_bar: "#161a22"),
+            border: tc!(ThemeBorder; border: "#28303c"),
+            surface: tc!(ThemeSurface; surface_hover: "#20242d", surface_active: "#2b323c"),
+            text: tc!(ThemeText; text_primary: "#e6ecf5", text_muted: "#8b95a7"),
             button: tc!(ThemeButton;
-                bg: "#1b1e26", bg_hover: "#242833", bg_selected: "#2a2f3d",
-                bg_pressed: "#323848", bg_disabled: "#12141a",
-                border: "#2a2e3b", text_disabled: "#5c6170"),
+                bg: "#1d222b", bg_hover: "#272d38", bg_selected: "#303745",
+                bg_pressed: "#384152", bg_disabled: "#141820",
+                border: "#2e3745", text_disabled: "#5e687a"),
             button_primary: tc!(ThemeButton;
-                bg: "#525ec4", bg_hover: "#5f6bd4", bg_selected: "#4752b3",
-                bg_disabled: "#272c54", border: "#6370db", text_disabled: "#9aa2de"),
+                bg: "#4f65c7", bg_hover: "#5e74d9", bg_selected: "#4357b3",
+                bg_disabled: "#25305c", border: "#6b82e3", text_disabled: "#9eb0e8"),
             button_ghost: tc!(ThemeButton;
-                bg: "#00000000", bg_hover: "#262a35ff", bg_selected: "#20232dff",
-                bg_disabled: "#00000000", border: "#00000000", text_disabled: "#646978ff"),
+                bg: "#00000000", bg_hover: "#272d38ff", bg_selected: "#20242dff",
+                bg_disabled: "#00000000", border: "#00000000", text_disabled: "#646e80ff"),
             tab_button: tc!(ThemeButton;
-                bg: "#0c0d11", bg_hover: "#15171e", bg_selected: "#1c1f28",
-                bg_pressed: "#222631", bg_disabled: "#090a0d",
-                border: "#23252f", text_disabled: "#2f3340"),
+                bg: "#161a22", bg_hover: "#1e232e", bg_selected: "#262c38",
+                bg_pressed: "#2e3645", bg_disabled: "#0d1016",
+                border: "#28303c", text_disabled: "#3b4454"),
             input: tc!(ThemeInput;
-                bg: "#0d0e12", bg_focused: "#12141a", bg_disabled: "#090a0d",
-                text_disabled: "#2f3340", border: "#23252f", border_hover: "#353947",
-                border_focused: "#6e7ae2", border_error: "#e57373",
-                placeholder: "#5c6170", selection: "#6e7ae233"),
+                bg: "#0b0e15", bg_focused: "#0f131c", bg_disabled: "#080a0f",
+                text_disabled: "#3b4454", border: "#28303c", border_hover: "#3a4454",
+                border_focused: "#6e88e8", border_error: "#eb7582",
+                placeholder: "#636d80", selection: "#6e88e838"),
             command: tc!(ThemeCommand;
-                overlay: "#00000066", bg: "#14161c", border: "#262936",
-                item_hover: "#1c1f28", item_active: "#242834", group_label: "#646978"),
+                overlay: "#00000066", bg: "#181c24", border: "#2d3544",
+                item_hover: "#20242d", item_active: "#2b323c", group_label: "#737e91"),
             terminal: tc!(ThemeTerminal;
-                fg: "#eceef2", bg: "#111216", cursor: "#c8cce4",
-                black: "#2b2e3b", red: "#e87c86", green: "#5ec492", yellow: "#e5c07b",
-                blue: "#7aa2f7", magenta: "#b896f2", cyan: "#67c6d4", white: "#c5c9d4",
-                bright_black: "#646978", bright_red: "#f2969e", bright_green: "#7ad6a8",
-                bright_yellow: "#efd196", bright_blue: "#96b8fa", bright_magenta: "#cbb0f7",
-                bright_cyan: "#87d6e2", bright_white: "#eceef2"),
-            selection: tc!(ThemeSelection; bg: "#52586a"),
+                fg: "#e6ecf5", bg: "#11141b", cursor: "#cbd5e6",
+                black: "#2b323c", red: "#eb7582", green: "#4ec98b", yellow: "#e5c07b",
+                blue: "#6da4f7", magenta: "#c09af2", cyan: "#5cc9d6", white: "#c8d0de",
+                bright_black: "#687387", bright_red: "#f5939d", bright_green: "#6edba4",
+                bright_yellow: "#efd196", bright_blue: "#8fbafa", bright_magenta: "#d3b5f8",
+                bright_cyan: "#7fd9e3", bright_white: "#f1f5fb"),
+            selection: tc!(ThemeSelection; bg: "#445269"),
         }
     }
 
-    /// "Catppuccin Mocha" — the legacy palette, kept for continuity.
+    /// "Catppuccin Mocha" — soothing pastel dark with 5-step elevation and
+    /// legible Overlay2 muted text.
     pub fn mocha() -> Self {
         Self {
             name: "mocha".into(),
             base: tc!(ThemeBase;
-                bg_base: "#1e1e2e", bg_sidebar: "#181825", bg_tab_bar: "#181825"),
-            border: tc!(ThemeBorder; border: "#313244"),
-            surface: tc!(ThemeSurface; surface_hover: "#24273a", surface_active: "#313244"),
-            text: tc!(ThemeText; text_primary: "#cdd6f4", text_muted: "#585b70"),
+                bg_base: "#1e1e2e", bg_sidebar: "#171724", bg_tab_bar: "#141420"),
+            border: tc!(ThemeBorder; border: "#36384d"),
+            surface: tc!(ThemeSurface; surface_hover: "#2f3146", surface_active: "#3a3d55"),
+            text: tc!(ThemeText; text_primary: "#cdd6f4", text_muted: "#9399b2"),
             button: tc!(ThemeButton;
-                bg: "#313244", bg_hover: "#45475a", bg_selected: "#585b70",
-                bg_pressed: "#6c7086", bg_disabled: "#1e1e2e",
-                border: "#45475a", text_disabled: "#585b70"),
+                bg: "#2b2d40", bg_hover: "#383b52", bg_selected: "#45475a",
+                bg_pressed: "#51546b", bg_disabled: "#1e1e2e",
+                border: "#45475a", text_disabled: "#6c7086"),
             button_primary: tc!(ThemeButton;
-                bg: "#3b82f6", bg_hover: "#2563eb", bg_selected: "#1d4ed8",
-                bg_disabled: "#1e3a5f", border: "#3b82f6", text_disabled: "#93c5fd"),
+                bg: "#5b79e3", bg_hover: "#6c89ef", bg_selected: "#4d69d1",
+                bg_disabled: "#2c365c", border: "#7f9bf5", text_disabled: "#a6b9f7"),
             button_ghost: tc!(ThemeButton;
-                bg: "#00000000", bg_hover: "#45475aff", bg_selected: "#313244ff",
-                bg_disabled: "#00000000", border: "#00000000", text_disabled: "#585b70ff"),
+                bg: "#00000000", bg_hover: "#383b52ff", bg_selected: "#2f3146ff",
+                bg_disabled: "#00000000", border: "#00000000", text_disabled: "#6c7086ff"),
             tab_button: tc!(ThemeButton;
-                bg: "#181825", bg_hover: "#24273a", bg_selected: "#313244",
-                bg_pressed: "#45475a", bg_disabled: "#11111b",
-                border: "#313244", text_disabled: "#45475a"),
+                bg: "#141420", bg_hover: "#222335", bg_selected: "#2c2e42",
+                bg_pressed: "#363950", bg_disabled: "#11111b",
+                border: "#36384d", text_disabled: "#45475a"),
             input: tc!(ThemeInput;
-                bg: "#181825", bg_focused: "#1e1e2e", bg_disabled: "#11111b",
-                text_disabled: "#45475a", border: "#313244", border_hover: "#45475a",
-                border_focused: "#89b4fa", border_error: "#ef4444",
-                placeholder: "#585b70", selection: "#89b4fa33"),
+                bg: "#141420", bg_focused: "#1a1a29", bg_disabled: "#11111b",
+                text_disabled: "#45475a", border: "#36384d", border_hover: "#4d5069",
+                border_focused: "#89b4fa", border_error: "#f38ba8",
+                placeholder: "#6c7086", selection: "#89b4fa36"),
             command: tc!(ThemeCommand;
-                overlay: "#00000050", bg: "#1e1e2e", border: "#313244",
-                item_hover: "#24273a", item_active: "#313244", group_label: "#585b70"),
+                overlay: "#0000005c", bg: "#252638", border: "#3b3e54",
+                item_hover: "#2f3146", item_active: "#3a3d55", group_label: "#7f849c"),
             terminal: tc!(ThemeTerminal;
-                fg: "#d6dcf5", bg: "#242436", cursor: "#f5e0dc",
-                black: "#414559", red: "#e57384", green: "#a8d2a6", yellow: "#e7d488",
-                blue: "#8fb2f7", magenta: "#e3b3d9", cyan: "#a3ded3", white: "#c2cadf",
-                bright_black: "#62667a", bright_red: "#ef9aae", bright_green: "#bce0b8",
-                bright_yellow: "#f1e0a6", bright_blue: "#a6c2fa", bright_magenta: "#efc8e7",
-                bright_cyan: "#b6e7de", bright_white: "#c3c8e0"),
-            selection: tc!(ThemeSelection; bg: "#585b70"),
+                fg: "#cdd6f4", bg: "#1e1e2e", cursor: "#f5e0dc",
+                black: "#45475a", red: "#f38ba8", green: "#a6e3a1", yellow: "#f9e2af",
+                blue: "#89b4fa", magenta: "#f5c2e7", cyan: "#94e2d5", white: "#bac2de",
+                bright_black: "#6c7086", bright_red: "#f5a3ba", bright_green: "#b9eab5",
+                bright_yellow: "#fbe9c2", bright_blue: "#a3c5fb", bright_magenta: "#f7d1ec",
+                bright_cyan: "#abe8de", bright_white: "#dce0f7"),
+            selection: tc!(ThemeSelection; bg: "#52556b"),
         }
     }
 
-    /// "Tokyo Night" — a popular cool-toned blue/indigo dark palette.
+    /// "Tokyo Night" — cool indigo-night palette with 5-step elevation and
+    /// legible muted text.
     pub fn tokyo_night() -> Self {
         Self {
             name: "tokyo-night".into(),
             base: tc!(ThemeBase;
-                bg_base: "#1a1b26", bg_sidebar: "#16161e", bg_tab_bar: "#16161e"),
-            border: tc!(ThemeBorder; border: "#2a2b3d"),
-            surface: tc!(ThemeSurface; surface_hover: "#1f2335", surface_active: "#292e42"),
-            text: tc!(ThemeText; text_primary: "#c0caf5", text_muted: "#565f89"),
+                bg_base: "#1a1b26", bg_sidebar: "#15161f", bg_tab_bar: "#12131b"),
+            border: tc!(ThemeBorder; border: "#2f344d"),
+            surface: tc!(ThemeSurface; surface_hover: "#292e42", surface_active: "#343b54"),
+            text: tc!(ThemeText; text_primary: "#c8d3f5", text_muted: "#828bb8"),
             button: tc!(ThemeButton;
-                bg: "#292e42", bg_hover: "#3b4261", bg_selected: "#414868",
-                bg_pressed: "#4c5375", bg_disabled: "#1a1b26",
-                border: "#3b4261", text_disabled: "#565f89"),
+                bg: "#25293b", bg_hover: "#31374f", bg_selected: "#3b4261",
+                bg_pressed: "#464f73", bg_disabled: "#1a1b26",
+                border: "#383f5c", text_disabled: "#565f89"),
             button_primary: tc!(ThemeButton;
-                bg: "#7aa2f7", bg_hover: "#89b4fa", bg_selected: "#6183bb",
-                bg_disabled: "#2e3a5f", border: "#7aa2f7", text_disabled: "#b4c5e8"),
+                bg: "#3d59a1", bg_hover: "#4c6ec2", bg_selected: "#334b8a",
+                bg_disabled: "#232f52", border: "#7aa2f7", text_disabled: "#9ab4e8"),
             button_ghost: tc!(ThemeButton;
-                bg: "#00000000", bg_hover: "#3b4261ff", bg_selected: "#292e42ff",
+                bg: "#00000000", bg_hover: "#31374fff", bg_selected: "#292e42ff",
                 bg_disabled: "#00000000", border: "#00000000", text_disabled: "#565f89ff"),
             tab_button: tc!(ThemeButton;
-                bg: "#16161e", bg_hover: "#1f2335", bg_selected: "#292e42",
-                bg_pressed: "#3b4261", bg_disabled: "#101014",
-                border: "#2a2b3d", text_disabled: "#3b4261"),
+                bg: "#12131b", bg_hover: "#1e2130", bg_selected: "#262b3e",
+                bg_pressed: "#31374f", bg_disabled: "#0e0f15",
+                border: "#2f344d", text_disabled: "#3b4261"),
             input: tc!(ThemeInput;
-                bg: "#16161e", bg_focused: "#1a1b26", bg_disabled: "#101014",
-                text_disabled: "#3b4261", border: "#2a2b3d", border_hover: "#3b4261",
+                bg: "#12131b", bg_focused: "#171824", bg_disabled: "#0e0f15",
+                text_disabled: "#3b4261", border: "#2f344d", border_hover: "#444d70",
                 border_focused: "#7aa2f7", border_error: "#f7768e",
-                placeholder: "#565f89", selection: "#7aa2f733"),
+                placeholder: "#5d6791", selection: "#7aa2f738"),
             command: tc!(ThemeCommand;
-                overlay: "#00000050", bg: "#1a1b26", border: "#2a2b3d",
-                item_hover: "#1f2335", item_active: "#292e42", group_label: "#565f89"),
+                overlay: "#0000005c", bg: "#202333", border: "#333954",
+                item_hover: "#292e42", item_active: "#343b54", group_label: "#6e78a8"),
             terminal: tc!(ThemeTerminal;
-                fg: "#b4bce0", bg: "#20223a", cursor: "#c0caf5",
-                black: "#3d3f58", red: "#e98097", green: "#9fd08a", yellow: "#e6cf8f",
-                blue: "#8fb0f8", magenta: "#c2a6f8", cyan: "#88d3ff", white: "#a6b0d6",
-                bright_black: "#4e5275", bright_red: "#f0a4b3", bright_green: "#b4dcab",
-                bright_yellow: "#f0dcae", bright_blue: "#9cb8f9", bright_magenta: "#cfb8fa",
-                bright_cyan: "#9bd9ff", bright_white: "#c0caf5"),
-            selection: tc!(ThemeSelection; bg: "#33467c"),
+                fg: "#c0caf5", bg: "#1a1b26", cursor: "#c0caf5",
+                black: "#414868", red: "#f7768e", green: "#9ece6a", yellow: "#e0af68",
+                blue: "#7aa2f7", magenta: "#bb9af7", cyan: "#7dcfff", white: "#a9b1d6",
+                bright_black: "#616b96", bright_red: "#ff8fa4", bright_green: "#b4de85",
+                bright_yellow: "#edc282", bright_blue: "#96b8fa", bright_magenta: "#ccaefa",
+                bright_cyan: "#99daff", bright_white: "#dce3fa"),
+            selection: tc!(ThemeSelection; bg: "#364a82"),
         }
     }
 }
@@ -1342,21 +1345,45 @@ fn normalize(cfg: &mut CrabPortConfig) {
         cfg.ai.active = DEFAULT_PROVIDER_ID.into();
     }
     // Migrate untouched previous `modern-dark` presets to the refined
-    // carbon-graphite `modern-dark` palette while leaving any user-customized
-    // colors untouched.
+    // 5-step carbon-graphite `modern-dark` palette while leaving any
+    // user-customized colors untouched.
     let is_legacy_modern_dark = cfg.appearance.theme.name == "modern-dark"
         && ((cfg
             .appearance
             .theme
             .base
             .bg_base
-            .eq_ignore_ascii_case("#13151b")
+            .eq_ignore_ascii_case("#111318")
             && cfg
                 .appearance
                 .theme
                 .button_primary
                 .bg
-                .eq_ignore_ascii_case("#4c56c0"))
+                .eq_ignore_ascii_case("#5663cf"))
+            || (cfg
+                .appearance
+                .theme
+                .base
+                .bg_base
+                .eq_ignore_ascii_case("#111216")
+                && cfg
+                    .appearance
+                    .theme
+                    .button_primary
+                    .bg
+                    .eq_ignore_ascii_case("#525ec4"))
+            || (cfg
+                .appearance
+                .theme
+                .base
+                .bg_base
+                .eq_ignore_ascii_case("#13151b")
+                && cfg
+                    .appearance
+                    .theme
+                    .button_primary
+                    .bg
+                    .eq_ignore_ascii_case("#4c56c0"))
             || (cfg
                 .appearance
                 .theme

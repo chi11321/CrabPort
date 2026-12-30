@@ -51,7 +51,9 @@ pub use prompt::{
     extract_command_after_prompt, extract_cwd_from_prompt, line_matches_echoed_command,
     row_looks_like_prompt,
 };
-pub use slash::{BlockSlashCommand, SLASH_COMMANDS, SlashCommandSpec, parse_slash_command};
+pub use slash::{
+    BlockSlashCommand, SLASH_COMMANDS, SlashCommandSpec, parse_slash_command, strip_agent_trigger,
+};
 pub use spec::{
     BUILTIN_SPECS_TOML, CatalogStats, CommandSpec, CompletionCatalog, PathCompletionMode,
     SubcommandSpec, TLDR_INDEX_URLS, global_catalog, reload_global_catalog,

@@ -1,78 +1,78 @@
-# Catppuccin Mocha — the legacy palette, kept for continuity.
-# Structure mirrors `crabport_core::config::ThemeConfig`; see modern-dark.toml
-# for the group layout.
+# Catppuccin Mocha — soothing pastel dark with balanced 5-step elevation
+# (`#141420` → `#1e1e2e` → `#252638` → `#2f3146` → `#3a3d55`) and legible
+# Overlay2 muted text.
 
 name = "mocha"
 
 [base]
 bg_base = "#1e1e2e"
-bg_sidebar = "#181825"
-bg_tab_bar = "#181825"
+bg_sidebar = "#171724"
+bg_tab_bar = "#141420"
 
 [border]
-border = "#313244"
+border = "#36384d"
 
 [surface]
-surface_hover = "#24273a"
-surface_active = "#313244"
+surface_hover = "#2f3146"
+surface_active = "#3a3d55"
 
 [text]
 text_primary = "#cdd6f4"
-text_muted = "#585b70"
+text_muted = "#9399b2"
 
 [button]
-bg = "#313244"
-bg_hover = "#45475a"
-bg_selected = "#585b70"
-bg_pressed = "#6c7086"
+bg = "#2b2d40"
+bg_hover = "#383b52"
+bg_selected = "#45475a"
+bg_pressed = "#51546b"
 bg_disabled = "#1e1e2e"
 border = "#45475a"
-text_disabled = "#585b70"
+text_disabled = "#6c7086"
 
 [button_primary]
-bg = "#3b82f6"
-bg_hover = "#2563eb"
-bg_selected = "#1d4ed8"
-bg_disabled = "#1e3a5f"
-border = "#3b82f6"
-text_disabled = "#93c5fd"
+bg = "#5b79e3"
+bg_hover = "#6c89ef"
+bg_selected = "#4d69d1"
+bg_disabled = "#2c365c"
+border = "#7f9bf5"
+text_disabled = "#a6b9f7"
 
 [button_ghost]
 bg = "#00000000"
-bg_hover = "#45475aff"
-bg_selected = "#313244ff"
+bg_hover = "#383b52ff"
+bg_selected = "#2f3146ff"
 bg_disabled = "#00000000"
 border = "#00000000"
-text_disabled = "#585b70ff"
+text_disabled = "#6c7086ff"
 
 [tab_button]
-bg = "#181825"
-bg_hover = "#24273a"
-bg_selected = "#313244"
-bg_pressed = "#45475a"
+bg = "#141420"
+bg_hover = "#222335"
+bg_selected = "#2c2e42"
+bg_pressed = "#363950"
 bg_disabled = "#11111b"
-border = "#313244"
+border = "#36384d"
 text_disabled = "#45475a"
 
 [input]
-bg = "#181825"
-bg_focused = "#1e1e2e"
+bg = "#141420"
+bg_focused = "#1a1a29"
 bg_disabled = "#11111b"
 text_disabled = "#45475a"
-border = "#313244"
-border_hover = "#45475a"
+border = "#36384d"
+border_hover = "#4d5069"
 border_focused = "#89b4fa"
-border_error = "#ef4444"
-placeholder = "#585b70"
-selection = "#89b4fa33"
+border_error = "#f38ba8"
+placeholder = "#6c7086"
+selection = "#89b4fa36"
 
 [command]
-overlay = "#00000050"
-bg = "#1e1e2e"
-border = "#313244"
-item_hover = "#24273a"
-item_active = "#313244"
-group_label = "#585b70"
+overlay = "#0000005c"
+bg = "#252638"
+border = "#3b3e54"
+item_hover = "#2f3146"
+item_active = "#3a3d55"
+group_label = "#7f849c"
 
 [terminal]
 fg = "#cdd6f4"
@@ -86,14 +86,14 @@ blue = "#89b4fa"
 magenta = "#f5c2e7"
 cyan = "#94e2d5"
 white = "#bac2de"
-bright_black = "#585b70"
-bright_red = "#f38ba8"
-bright_green = "#a6e3a1"
-bright_yellow = "#f9e2af"
-bright_blue = "#89b4fa"
-bright_magenta = "#f5c2e7"
-bright_cyan = "#94e2d5"
-bright_white = "#a6adc8"
+bright_black = "#6c7086"
+bright_red = "#f5a3ba"
+bright_green = "#b9eab5"
+bright_yellow = "#fbe9c2"
+bright_blue = "#a3c5fb"
+bright_magenta = "#f7d1ec"
+bright_cyan = "#abe8de"
+bright_white = "#dce0f7"
 
 [selection]
-bg = "#585b70"
+bg = "#52556b"

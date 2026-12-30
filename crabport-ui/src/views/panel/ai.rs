@@ -31,6 +31,7 @@
 //! background thread with `smol::unblock`), auto-fetched once per endpoint
 //! (editing an endpoint's URL produces a new key and re-fetches).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -65,7 +66,11 @@ use crate::ai;
 use crate::color::*;
 use crate::components::button::Button;
 use crate::components::dropdown::Dropdown;
-use crate::motion::RADIUS_MD;
+use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::Presence;
+use crate::motion::{
+    EASE_FLUID, EASE_STANDARD, RADIUS_MD, RADIUS_SM, duration_fast, duration_moderate,
+};
 use crate::views::terminal::{AgentTerminalHandles, TerminalView};
 use crate::views::tunnels::TunnelRegistry;
 
@@ -104,19 +109,21 @@ pub(crate) fn tool_title(name: &str) -> String {
     }
 }
 
-/// The card's accent color per tool: blue for reads, yellow for anything
-/// that runs a command, hits the network or moves files, magenta for tunnel
-/// lifecycle, muted for the unknown.
-pub(crate) fn tool_accent(name: &str) -> u32 {
-    match ToolKind::of(name) {
-        ToolKind::TerminalRead | ToolKind::LocalFs => term_blue(),
-        ToolKind::ExecCapture | ToolKind::Run | ToolKind::Fetch => term_yellow(),
-        ToolKind::Tunnel => term_magenta(),
-        ToolKind::Sftp => match name {
-            "sftp_list" => term_blue(),
-            _ => term_yellow(),
-        },
-        ToolKind::Unknown => text_muted(),
+/// Semantic icon for each agent tool (replaces the old universal sparkles icon).
+pub(crate) fn tool_icon(name: &str) -> &'static str {
+    match name {
+        "terminal_list" | "terminal_read" | "terminal_exec" | "terminal_run" => {
+            "icons/square-terminal.svg"
+        }
+        "read_file" => "icons/file.svg",
+        "read_directory" | "sftp_list" => "icons/folder.svg",
+        "sftp_download" => "icons/download.svg",
+        "sftp_upload" => "icons/upload.svg",
+        "fetch" => "icons/monitor-cloud.svg",
+        "tunnel_create" | "tunnel_open" | "tunnel_close" | "tunnel_delete" | "tunnel_list" => {
+            "icons/waypoints.svg"
+        }
+        _ => "icons/square-terminal.svg",
     }
 }
 
@@ -1498,6 +1505,7 @@ impl AiPanel {
         msg_index: usize,
         call_index: usize,
         allow: bool,
+        always_allow: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(state) = self.tool_state_mut(msg_index, call_index) else {
@@ -1506,6 +1514,7 @@ impl AiPanel {
         if state.decision != ToolDecision::Pending {
             return;
         }
+        let tool_name = state.call.name.clone();
         // The model's arguments were unparseable: nothing may run, and it must
         // be told that instead of assuming success.
         if state.args.is_none() {
@@ -1526,6 +1535,35 @@ impl AiPanel {
                 ToolDecision::Denied,
                 cx,
             );
+            return;
+        }
+
+        if always_allow {
+            let _ = config::update(|cfg| {
+                cfg.ai
+                    .agent
+                    .set_permission(&tool_name, ToolPermission::Allow);
+            });
+            let sibling_indices: Vec<usize> = self
+                .messages
+                .get(msg_index)
+                .map(|m| {
+                    m.tool_calls
+                        .iter()
+                        .enumerate()
+                        .filter(|(ix, c)| {
+                            *ix != call_index
+                                && c.decision == ToolDecision::Pending
+                                && c.call.name == tool_name
+                        })
+                        .map(|(ix, _)| ix)
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.run_tool(msg_index, call_index, cx);
+            for sib in sibling_indices {
+                self.run_tool(msg_index, sib, cx);
+            }
             return;
         }
 
@@ -3145,34 +3183,208 @@ fn render_list_item(
     }
 }
 
-/// The authorization card for one tool call.
+/// Callbacks wired into [`render_shared_tool_card`] by either [`AiPanel`] or
+/// [`crate::views::terminal::block_agent::BlockAgentView`].
+pub(crate) struct ToolCardCallbacks {
+    pub(crate) on_toggle: Rc<dyn Fn(&mut App)>,
+    pub(crate) on_allow: Rc<dyn Fn(&mut App)>,
+    pub(crate) on_always_allow: Option<Rc<dyn Fn(&mut App)>>,
+    pub(crate) on_deny: Rc<dyn Fn(&mut App)>,
+    pub(crate) on_stop: Rc<dyn Fn(&mut App)>,
+}
+
+struct ToolArgsSummary {
+    /// Primary verbatim monospace line (command, path, URL, JSON args, etc.).
+    code: Option<String>,
+    /// Whether the code block should offer a compact copy button (e.g. shell command).
+    copyable: bool,
+    /// Optional muted directory/context prefix rendered above the code line.
+    meta: Option<String>,
+    /// Optional muted secondary note (expected behavior / purpose / body).
+    note: Option<String>,
+}
+
+fn summarize_tool_args(
+    state: &ToolCallState,
+    cwd: Option<&str>,
+    tunnel: Option<&str>,
+) -> Option<ToolArgsSummary> {
+    let name = state.call.name.as_str();
+    let kind = ToolKind::of(name);
+    let is_execute = matches!(kind, ToolKind::ExecCapture | ToolKind::Run);
+
+    if is_execute {
+        let command = state.arg_str("command").unwrap_or("").trim().to_string();
+        let expected = state.arg_str("expected").unwrap_or("").trim().to_string();
+        let meta = cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if command.is_empty() && meta.is_none() && expected.is_empty() {
+            return None;
+        }
+        return Some(ToolArgsSummary {
+            code: (!command.is_empty()).then_some(command),
+            copyable: true,
+            meta,
+            note: (!expected.is_empty()).then_some(expected),
+        });
+    }
+
+    let purpose = state.arg_str("purpose").unwrap_or("").trim().to_string();
+    let mut code: Option<String> = None;
+    let mut meta: Option<String> = None;
+    let mut note: Option<String> = (!purpose.is_empty()).then_some(purpose);
+
+    match kind {
+        ToolKind::TerminalRead => {
+            if name != "terminal_list" {
+                let lines = state.arg_u64("lines").unwrap_or(200);
+                code = Some(format!(r#"{{"lines":{lines}}}"#));
+            }
+        }
+        ToolKind::Fetch => {
+            let method = state
+                .arg_str("method")
+                .map(|m| m.to_uppercase())
+                .unwrap_or_else(|| "GET".to_string());
+            let url = state.arg_str("url").unwrap_or("").trim();
+            if !url.is_empty() {
+                code = Some(format!("{method} {url}"));
+            }
+            if let Some(proxy) = state.arg_str("proxy").filter(|s| !s.trim().is_empty()) {
+                meta = Some(format!("{}: {proxy}", t!("ai_panel.tool_field_proxy")));
+            }
+            if let Some(expected) = state.arg_str("expected").filter(|s| !s.trim().is_empty()) {
+                note = Some(expected.trim().to_string());
+            } else if let Some(req_body) = state.arg_str("body").filter(|s| !s.trim().is_empty()) {
+                let single: String = req_body.split_whitespace().collect::<Vec<_>>().join(" ");
+                note = Some(single);
+            }
+        }
+        ToolKind::LocalFs => {
+            let path = state.arg_str("path").unwrap_or("").trim();
+            if !path.is_empty() {
+                code = Some(path.to_string());
+            }
+        }
+        ToolKind::Tunnel => {
+            if name == "tunnel_create" {
+                let kind_arg = state.arg_str("kind").unwrap_or("dynamic");
+                let bind = format!(
+                    "{}:{}",
+                    state.arg_str("bind_addr").unwrap_or("127.0.0.1"),
+                    state.arg_u64("bind_port").unwrap_or(0)
+                );
+                let line = if kind_arg != "dynamic" {
+                    format!(
+                        "{kind_arg}  {bind} → {}:{}",
+                        state.arg_str("target_host").unwrap_or("?"),
+                        state.arg_u64("target_port").unwrap_or(0)
+                    )
+                } else {
+                    format!("dynamic  {bind}")
+                };
+                code = Some(line);
+                if let Some(expected) = state.arg_str("expected").filter(|s| !s.trim().is_empty()) {
+                    note = Some(expected.trim().to_string());
+                }
+            } else if let Some(t_desc) = tunnel.filter(|s| !s.trim().is_empty()) {
+                code = Some(t_desc.to_string());
+            }
+        }
+        ToolKind::Sftp => {
+            let line = match name {
+                "sftp_list" => state.arg_str("path").unwrap_or("").trim().to_string(),
+                "sftp_download" => format!(
+                    "{} → {}",
+                    state.arg_str("remote_path").unwrap_or(""),
+                    state.arg_str("local_path").unwrap_or("")
+                ),
+                _ => format!(
+                    "{} → {}",
+                    state.arg_str("local_path").unwrap_or(""),
+                    state.arg_str("remote_path").unwrap_or("")
+                ),
+            };
+            if !line.trim().is_empty() {
+                code = Some(line);
+            }
+        }
+        ToolKind::Unknown => {
+            let raw = state.call.arguments.trim();
+            if !raw.is_empty() && raw != "{}" {
+                code = Some(raw.to_string());
+            }
+        }
+        ToolKind::ExecCapture | ToolKind::Run => {}
+    }
+
+    if code.is_none() && meta.is_none() && note.is_none() {
+        None
+    } else {
+        Some(ToolArgsSummary {
+            code,
+            copyable: false,
+            meta,
+            note,
+        })
+    }
+}
+
+/// Extract a compact single-line preview of a settled tool's output for the
+/// collapsed Motty-style `> Show output  <preview>` footer row.
+pub(crate) fn tool_output_preview(state: &ToolCallState) -> Option<String> {
+    if let Some(table) = &state.table
+        && !table.rows.is_empty()
+    {
+        let first = table.rows[0].join(" · ");
+        let preview = if table.rows.len() > 1 {
+            format!("{} ({} rows)", first.trim(), table.rows.len())
+        } else {
+            first.trim().to_string()
+        };
+        if !preview.is_empty() {
+            return Some(preview);
+        }
+    }
+    let result = state.result.as_deref()?;
+    let line = result
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+/// Unified, calm Motty-style tool call card shared by [`AiPanel`] and
+/// [`crate::views::terminal::block_agent::BlockAgentView`].
 ///
-/// Nothing runs without the user's click: the card spells out what the call
-/// would do — the lines it would read and why, or the exact command, the
-/// directory it runs in and what the model expects — then offers
-/// deny/approve. Once decided it shows the outcome instead of the buttons, so
-/// the transcript keeps a record of both the request and what came of it.
+/// Uses restrained dark neutral surfaces with hairline borders, semantic muted
+/// tool icons, a recessed inner monospace arguments strip (omitted when the
+/// tool takes no arguments), and a compact footer for either inline approval
+/// actions or a collapsible `> Show output <preview>` row.
 #[allow(clippy::too_many_arguments)]
-fn tool_card(
-    message_ix: usize,
-    call_ix: usize,
+pub(crate) fn render_shared_tool_card(
+    id_prefix: String,
     state: Rc<ToolCallState>,
     cwd: Option<&str>,
     target_terminal: Option<&str>,
     tunnel: Option<&str>,
-    entity: &WeakEntity<AiPanel>,
     md_style: &TextViewStyle,
-    _window: &mut Window,
-    _cx: &mut App,
+    callbacks: ToolCardCallbacks,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let name = state.call.name.clone();
     let kind = ToolKind::of(&name);
     let title = tool_title(&name);
-    let accent = tool_accent(&name);
-    let is_execute = matches!(kind, ToolKind::ExecCapture | ToolKind::Run);
-    // The elapsed readout: live while running (the card ticks), frozen to
-    // the final duration once settled — but only when the wait was long
-    // enough to mean something ("0.0s" on instant calls is noise).
+    let icon_path = tool_icon(&name);
+
     let elapsed: Option<String> = if state.running {
         state
             .started_at
@@ -3184,413 +3396,569 @@ fn tool_card(
             .map(format_elapsed)
     };
 
-    // Collapsible like the thinking section: while the card needs attention
-    // (awaiting a click, or running) it stays expanded no matter what the
-    // flag says; once the result has settled the header folds the rest away.
-    let collapsible = !state.running && state.decision != ToolDecision::Pending;
-    let expanded = state.expanded || !collapsible;
-    let chevron_group: SharedString = format!("ai-tool-group-{message_ix}-{call_ix}").into();
-    let header = div()
-        .id(ElementId::Name(
-            format!("ai-tool-header-{message_ix}-{call_ix}").into(),
-        ))
-        .group(chevron_group.clone())
+    let settled = !state.running && state.decision != ToolDecision::Pending;
+    let has_table = state.table.as_ref().is_some_and(|t| !t.rows.is_empty());
+    let has_text_result = state
+        .result
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty());
+    let has_output = has_table || has_text_result;
+    let collapsible = settled && has_output;
+    let output_expanded = state.expanded && collapsible;
+
+    // Pure neutral luminance elevation (色阶): Tool card sits at Step 3
+    // (`surface_hover`) floating cleanly above the Agent block (`command_bg`),
+    // with Step 0 (`input_bg`) recessed args & tool output wells inside.
+    let card_border = if state.decision == ToolDecision::Pending {
+        rgba((input_border_hover() << 8) | 0xFF)
+    } else {
+        rgba((border() << 8) | 0xDD)
+    };
+    let card_bg: Hsla = rgb(surface_hover()).into();
+    let header_bg: Hsla = rgba((surface_active() << 8) | 0x80).into();
+
+    // --- Tier 1: Compact Header (semantic icon + neutral title + calm status) ---
+    let status_el: AnyElement = if state.running {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(loading_spinner(
+                ElementId::Name(format!("{id_prefix}-loader").into()),
+                12.0,
+                text_muted(),
+            ))
+            .when_some(elapsed.clone(), |el, label| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_family(TerminalView::mono_font_family())
+                        .text_color(rgb(text_muted()))
+                        .child(label),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(text_muted()))
+                    .child(t!("ai_panel.tool_exec_running").to_string()),
+            )
+            .into_any_element()
+    } else {
+        match state.decision {
+            ToolDecision::Pending => {
+                let amber = rgba((term_yellow() << 8) | 0xCC);
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().size(px(6.0)).rounded_full().bg(amber))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(amber)
+                            .child(t!("terminal.blocks_agent_needs_approval").to_string()),
+                    )
+                    .into_any_element()
+            }
+            ToolDecision::Allowed => {
+                let (icon, color, label) = if state.cancelled {
+                    (
+                        "icons/circle-x.svg",
+                        rgba((text_muted() << 8) | 0xDD),
+                        t!("ai_panel.tool_status_stopped").to_string(),
+                    )
+                } else if state.timed_out {
+                    (
+                        "icons/circle-alert.svg",
+                        rgba((term_yellow() << 8) | 0xCC),
+                        format!("{}s", EXEC_CAPTURE_TIMEOUT.as_secs()),
+                    )
+                } else if let Some(code) = state.exit_code.filter(|c| *c != 0) {
+                    (
+                        "icons/circle-x.svg",
+                        rgba((term_red() << 8) | 0xCC),
+                        t!("ai_panel.tool_exit_code", code = code.to_string()).to_string(),
+                    )
+                } else {
+                    (
+                        "icons/circle-check.svg",
+                        rgba((term_green() << 8) | 0xCC),
+                        t!("ai_panel.tool_done").to_string(),
+                    )
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .when_some(elapsed.clone(), |el, dur_label| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_family(TerminalView::mono_font_family())
+                                .text_color(rgba((text_muted() << 8) | 0xBB))
+                                .child(dur_label),
+                        )
+                    })
+                    .child(svg().path(icon).size(px(12.5)).text_color(color))
+                    .child(div().text_size(px(11.5)).text_color(color).child(label))
+                    .into_any_element()
+            }
+            ToolDecision::Denied => {
+                let red = rgba((term_red() << 8) | 0xBB);
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(svg().path("icons/circle-x.svg").size(px(12.5)).text_color(red))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(red)
+                            .child(t!("ai_panel.tool_status_denied").to_string()),
+                    )
+                    .into_any_element()
+            }
+            ToolDecision::Unavailable => {
+                let muted = rgba((text_muted() << 8) | 0xDD);
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        svg()
+                            .path("icons/circle-alert.svg")
+                            .size(px(12.5))
+                            .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(muted)
+                            .child(t!("ai_panel.tool_status_unavailable").to_string()),
+                    )
+                    .into_any_element()
+            }
+        }
+    };
+
+    let on_toggle_hdr = callbacks.on_toggle.clone();
+    let hdr_id = ElementId::Name(format!("{id_prefix}-hdr").into());
+    let header_hover_bg: Hsla = rgb(surface_active()).into();
+    let header_base = div()
+        .id(hdr_id.clone())
+        .w_full()
+        .px_2p5()
+        .py_1p5()
+        .bg(header_bg)
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .when(collapsible, |el| {
-            el.cursor_pointer().on_click({
-                let entity = entity.clone();
-                move |_event, _window, cx| {
-                    let _ = entity.update(cx, |panel, cx| {
-                        panel.toggle_tool_card(message_ix, call_ix, cx)
-                    });
-                }
-            })
-        })
+        .gap_2()
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap_1p5()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
                 .child(
                     svg()
-                        .path("icons/sparkles.svg")
-                        .size(px(12.0))
-                        .text_color(rgb(accent)),
+                        .path(icon_path)
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(text_muted())),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(accent))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(text_primary()))
+                        .truncate()
                         .child(title),
-                ),
+                )
+                .when_some(target_terminal, |el, target_label| {
+                    el.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(RADIUS_SM)
+                            .bg(rgba((bg_base() << 8) | 0xCC))
+                            .border_1()
+                            .border_color(rgba((border() << 8) | 0x70))
+                            .font_family(TerminalView::mono_font_family())
+                            .text_size(px(10.5))
+                            .text_color(rgb(text_muted()))
+                            .truncate()
+                            .child(target_label.to_string()),
+                    )
+                }),
         )
-        // The elapsed readout ticks while the call runs (a 500ms ticker
-        // notifies the panel) and freezes at the final duration once
-        // settled; long waits — the kind a user asks "is it stuck?" about —
-        // are what makes it worth having.
-        .child(
+        .child(div().flex_shrink_0().child(status_el));
+
+    let header: AnyElement = if collapsible {
+        header_base
+            .cursor_pointer()
+            .with_transition(hdr_id)
+            .on_click(move |_e, _w, cx| {
+                cx.stop_propagation();
+                on_toggle_hdr(cx);
+            })
+            .transition_on_hover(
+                duration_fast(),
+                EASE_STANDARD,
+                move |hovered, el| {
+                    if *hovered {
+                        el.bg(header_hover_bg)
+                    } else {
+                        el.bg(header_bg)
+                    }
+                },
+            )
+            .into_any_element()
+    } else {
+        header_base.into_any_element()
+    };
+
+    // --- Tier 2: Recessed Dark Arguments / Command Strip (only when non-empty) ---
+    let args_summary = summarize_tool_args(&state, cwd, tunnel);
+    let args_section: Option<AnyElement> =
+        if args_summary.is_some() || state.args.is_none() || state.cancelled || state.timed_out {
+            let mut col = div()
+                .w_full()
+                .px_2p5()
+                .pt_2()
+                .pb_2()
+                .border_t_1()
+                .border_color(rgba((border() << 8) | 0x99))
+                .flex()
+                .flex_col()
+                .gap_1();
+            if let Some(summary) = args_summary {
+                if let Some(meta) = summary.meta {
+                    col = col.child(
+                        div()
+                            .font_family(TerminalView::mono_font_family())
+                            .text_size(px(10.5))
+                            .text_color(rgb(text_muted()))
+                            .truncate()
+                            .child(meta),
+                    );
+                }
+                if let Some(code_str) = summary.code {
+                    let copy_text = code_str.clone();
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(RADIUS_SM)
+                            .bg(rgb(input_bg()))
+                            .border_1()
+                            .border_color(rgba((border() << 8) | 0xAA))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    SelectableText::new(
+                                        ElementId::Name(format!("{id_prefix}-arg-code").into()),
+                                        code_str,
+                                    )
+                                    .size(px(11.5))
+                                    .color(text_primary())
+                                    .monospace(true),
+                                ),
+                            )
+                            .when(summary.copyable, |el| {
+                                el.child(
+                                    Button::new(ElementId::Name(
+                                        format!("{id_prefix}-copy").into(),
+                                    ))
+                                    .ghost()
+                                    .icon("icons/copy.svg")
+                                    .icon_color(text_muted())
+                                    .flex_shrink_0()
+                                    .size_5()
+                                    .centered(true)
+                                    .on_click(move |_e, _w, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.clone(),
+                                        ));
+                                    }),
+                                )
+                            }),
+                    );
+                }
+                if let Some(note) = summary.note {
+                    col = col.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(text_muted()))
+                            .child(note),
+                    );
+                }
+            }
+            if state.args.is_none() {
+                col = col.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(input_border_error()))
+                        .child(t!("ai_panel.tool_bad_args").to_string()),
+                );
+            }
+            if state.cancelled {
+                let caption = match kind {
+                    ToolKind::ExecCapture => t!("ai_panel.tool_capture_cancelled").to_string(),
+                    _ => t!("ai_panel.tool_run_cancelled").to_string(),
+                };
+                col = col.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(text_muted()))
+                        .child(caption),
+                );
+            } else if state.timed_out {
+                col = col.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgba((term_yellow() << 8) | 0xCC))
+                        .child(
+                            t!(
+                                "ai_panel.tool_capture_timed_out",
+                                secs = EXEC_CAPTURE_TIMEOUT.as_secs()
+                            )
+                            .to_string(),
+                        ),
+                );
+            }
+            Some(col.into_any_element())
+        } else {
+            None
+        };
+
+    // --- Tier 3: Compact Footer (Approval Actions / Running Stop / Collapsible Output) ---
+    let footer: Option<AnyElement> = if state.decision == ToolDecision::Pending {
+        let on_deny = callbacks.on_deny;
+        let on_allow = callbacks.on_allow;
+        let on_always = callbacks.on_always_allow;
+        Some(
             div()
+                .w_full()
+                .px_2p5()
+                .py_1p5()
+                .border_t_1()
+                .border_color(rgba((border() << 8) | 0x55))
+                .bg(rgba((bg_base() << 8) | 0x45))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap_1p5()
+                .child(
+                    Button::new(ElementId::Name(format!("{id_prefix}-deny").into()))
+                        .ghost()
+                        .child(t!("ai_panel.tool_deny").to_string())
+                        .w_auto()
+                        .h(px(24.0))
+                        .px_2p5()
+                        .text_xs()
+                        .centered(true)
+                        .on_click(move |_e, _w, cx| {
+                            cx.stop_propagation();
+                            on_deny(cx);
+                        }),
+                )
+                .when_some(on_always, |el, cb| {
+                    el.child(
+                        Button::new(ElementId::Name(format!("{id_prefix}-always").into()))
+                            .child(t!("terminal.blocks_agent_always_allow").to_string())
+                            .w_auto()
+                            .h(px(24.0))
+                            .px_2p5()
+                            .text_xs()
+                            .centered(true)
+                            .on_click(move |_e, _w, cx| {
+                                cx.stop_propagation();
+                                cb(cx);
+                            }),
+                    )
+                })
+                .child(
+                    Button::new(ElementId::Name(format!("{id_prefix}-allow").into()))
+                        .primary()
+                        .child(t!("ai_panel.tool_allow").to_string())
+                        .w_auto()
+                        .h(px(24.0))
+                        .px_2p5()
+                        .text_xs()
+                        .centered(true)
+                        .on_click(move |_e, _w, cx| {
+                            cx.stop_propagation();
+                            on_allow(cx);
+                        }),
+                )
+                .into_any_element(),
+        )
+    } else if state.running {
+        let on_stop = callbacks.on_stop;
+        let red = term_red();
+        Some(
+            div()
+                .w_full()
+                .px_2p5()
+                .py_1p5()
+                .border_t_1()
+                .border_color(rgba((border() << 8) | 0x45))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
-                .children(elapsed.map(|label| {
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .font_family(TerminalView::mono_font_family())
-                        .child(label)
-                }))
-                .when(!state.running, |el| {
-                    el.when_some(state_icon(&state.decision, false), |el, (path, color)| {
-                        el.child(svg().path(path).size(px(14.0)).text_color(rgb(color)))
-                    })
-                })
-                .when(state.running, |el| {
-                    el.child(loading_spinner(
-                        ElementId::Name(format!("ai-tool-loader-{message_ix}-{call_ix}").into()),
-                        14.0,
-                        text_muted(),
-                    ))
-                })
-                .when(collapsible, |el| {
+                .justify_end()
+                .child(
+                    Button::new(ElementId::Name(format!("{id_prefix}-stop").into()))
+                        .icon("icons/square.svg")
+                        .icon_color(red)
+                        .bg((red << 8) | 0x22)
+                        .bg_hover((red << 8) | 0x38)
+                        .bg_selected((red << 8) | 0x4D)
+                        .border_color((red << 8) | 0x66)
+                        .size_6()
+                        .centered(true)
+                        .on_click(move |_e, _w, cx| {
+                            cx.stop_propagation();
+                            on_stop(cx);
+                        }),
+                )
+                .into_any_element(),
+        )
+    } else if has_output {
+        let preview = tool_output_preview(&state);
+        let on_toggle = callbacks.on_toggle;
+        let toggle_label = if output_expanded {
+            t!("ai_panel.tool_hide_output").to_string()
+        } else {
+            t!("ai_panel.tool_show_output").to_string()
+        };
+
+        let out_presence = Presence::new(
+            ElementId::Name(format!("{id_prefix}-out-presence").into()),
+            output_expanded,
+            duration_moderate(),
+            EASE_FLUID,
+        )
+        .sample(window, cx);
+        let out_p = out_presence.progress.clamp(0.0, 1.0);
+        let toggle_id = ElementId::Name(format!("{id_prefix}-out-toggle").into());
+        let toggle_rest_bg: Hsla = rgba((command_bg() << 8) | 0xAA).into();
+        let toggle_hover_bg: Hsla = rgba((surface_active() << 8) | 0x88).into();
+        let preview_opacity = (1.0 - out_p * 1.4).clamp(0.0, 1.0);
+
+        let toggle_row = div()
+            .id(toggle_id.clone())
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .border_t_1()
+            .border_color(rgba((border() << 8) | 0x99))
+            .bg(toggle_rest_bg)
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .with_transition(toggle_id)
+            .on_click(move |_e, _w, cx| {
+                cx.stop_propagation();
+                on_toggle(cx);
+            })
+            .transition_on_hover(
+                duration_fast(),
+                EASE_STANDARD,
+                move |hovered, el| {
+                    if *hovered {
+                        el.bg(toggle_hover_bg)
+                    } else {
+                        el.bg(toggle_rest_bg)
+                    }
+                },
+            )
+            .child(
+                svg()
+                    .path("icons/chevron-right.svg")
+                    .size(px(10.5))
+                    .flex_shrink_0()
+                    .text_color(rgb(text_muted()))
+                    .with_transformation(Transformation::rotate(radians(
+                        out_p * std::f32::consts::FRAC_PI_2,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .text_color(rgb(text_muted()))
+                    .child(toggle_label),
+            )
+            .when(preview_opacity > 0.01, |el| {
+                el.when_some(preview, |el, snippet| {
                     el.child(
                         div()
-                            .id(ElementId::Name(
-                                format!("ai-tool-chevron-{message_ix}-{call_ix}").into(),
-                            ))
-                            .opacity(0.5)
-                            .group_hover(chevron_group, |style| style.opacity(1.0))
-                            .child(
-                                svg()
-                                    .path("icons/chevron-down.svg")
-                                    .size(px(12.0))
-                                    .text_color(rgb(text_muted()))
-                                    .with_transformation(Transformation::rotate(radians(
-                                        if expanded { std::f32::consts::PI } else { 0.0 },
-                                    ))),
-                            ),
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .opacity(preview_opacity)
+                            .font_family(TerminalView::mono_font_family())
+                            .text_size(px(11.0))
+                            .text_color(rgba((text_muted() << 8) | 0xB8))
+                            .child(snippet),
                     )
-                }),
-        );
-    let card = div()
-        .w_full()
-        .rounded(RADIUS_MD)
-        .border_1()
-        .border_color(rgba((accent << 8) | 0x66))
-        .bg(rgba((accent << 8) | 0x14))
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .text_size(px(CONVERSATION_TEXT_SIZE))
-        .child(header);
-    let mut body = div().flex().flex_col().gap_1().w_full();
-    if let Some(target_label) = target_terminal {
-        body = body.child(tool_card_field(
-            t!("ai_panel.tool_field_terminal").as_ref(),
-            target_label.to_string(),
-            true,
-        ));
-    }
+                })
+            });
 
-    // Body: the fields the user asked for, per tool — the arguments spell out
-    // exactly what a click would do.
-    if is_execute {
-        let command = state.arg_str("command").unwrap_or("");
-        let expected = state.arg_str("expected").unwrap_or("");
-        body = body
-            .child(tool_card_field(
-                t!("ai_panel.tool_field_path").as_ref(),
-                cwd.map(str::to_string)
-                    .unwrap_or_else(|| t!("ai_panel.tool_field_path_unknown").to_string()),
-                false,
-            ))
-            .child(command_block(
-                format!("ai-tool-{message_ix}-{call_ix}"),
-                command.to_string(),
-            ));
-        if !expected.is_empty() {
-            body = body.child(tool_card_field(
-                t!("ai_panel.tool_field_expected").as_ref(),
-                expected.to_string(),
-                false,
-            ));
-        }
-    } else {
-        let purpose = state.arg_str("purpose").unwrap_or("");
-        match kind {
-            ToolKind::TerminalRead => {
-                if state.call.name != "terminal_list" {
-                    let lines = state.arg_u64("lines").unwrap_or(200);
-                    body = body.child(tool_card_field(
-                        t!("ai_panel.tool_field_read").as_ref(),
-                        t!("ai_panel.tool_field_read_lines", lines = lines).to_string(),
-                        false,
-                    ));
-                }
-            }
-            ToolKind::Fetch => {
-                let url = state.arg_str("url").unwrap_or("");
-                body = body.child(tool_card_field(
-                    t!("ai_panel.tool_field_url").as_ref(),
-                    url.to_string(),
-                    true,
-                ));
-                if let Some(proxy) = state.arg_str("proxy") {
-                    body = body.child(tool_card_field(
-                        t!("ai_panel.tool_field_proxy").as_ref(),
-                        proxy.to_string(),
-                        true,
-                    ));
-                }
-                if let Some(method) = state.arg_str("method")
-                    && !method.eq_ignore_ascii_case("GET")
-                {
-                    body = body.child(tool_card_field(
-                        t!("ai_panel.tool_field_method").as_ref(),
-                        method.to_string(),
-                        false,
-                    ));
-                }
-                if let Some(request_body) = state.arg_str("body") {
-                    body = body.child(tool_card_field(
-                        t!("ai_panel.tool_field_body").as_ref(),
-                        request_body.to_string(),
-                        true,
-                    ));
-                }
-                if let Some(expected) = state.arg_str("expected")
-                    && !expected.is_empty()
-                {
-                    body = body.child(tool_card_field(
-                        t!("ai_panel.tool_field_expected").as_ref(),
-                        expected.to_string(),
-                        false,
-                    ));
-                }
-            }
-            ToolKind::LocalFs => {
-                let label = if name == "read_file" {
-                    t!("ai_panel.tool_field_local_file")
-                } else {
-                    t!("ai_panel.tool_field_local_dir")
-                };
-                body = body.child(tool_card_field(
-                    label.as_ref(),
-                    state.arg_str("path").unwrap_or("").to_string(),
-                    true,
-                ));
-            }
-            ToolKind::Tunnel => {
-                if let Some(tunnel) = tunnel {
-                    body = body.child(tool_card_field(
-                        t!("ai_panel.tool_field_tunnel").as_ref(),
-                        tunnel.to_string(),
-                        false,
-                    ));
-                }
-                if name == "tunnel_create" {
-                    let kind_arg = state.arg_str("kind").unwrap_or("dynamic");
-                    body = body.child(tool_card_field(
-                        t!("ai_panel.tool_field_tunnel_kind").as_ref(),
-                        kind_arg.to_string(),
-                        false,
-                    ));
-                    let bind = state
-                        .arg_str("bind_addr")
-                        .unwrap_or("127.0.0.1")
-                        .to_string()
-                        + ":"
-                        + &state.arg_u64("bind_port").unwrap_or(0).to_string();
-                    body = body.child(tool_card_field(
-                        t!("ai_panel.tool_field_bind").as_ref(),
-                        bind,
-                        true,
-                    ));
-                    if kind_arg != "dynamic" {
-                        let target = format!(
-                            "{}:{}",
-                            state.arg_str("target_host").unwrap_or("?"),
-                            state.arg_u64("target_port").unwrap_or(0)
-                        );
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_target").as_ref(),
-                            target,
-                            true,
-                        ));
-                    }
-                    if let Some(expected) = state.arg_str("expected")
-                        && !expected.is_empty()
-                    {
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_expected").as_ref(),
-                            expected.to_string(),
-                            false,
-                        ));
-                    }
-                }
-            }
-            ToolKind::Sftp => {
-                let (label, value) = match name.as_str() {
-                    "sftp_list" => (
-                        t!("ai_panel.tool_field_remote_dir"),
-                        state.arg_str("path").unwrap_or("").to_string(),
-                    ),
-                    "sftp_download" => (
-                        t!("ai_panel.tool_field_remote_path"),
-                        state.arg_str("remote_path").unwrap_or("").to_string(),
-                    ),
-                    _ => (
-                        t!("ai_panel.tool_field_local_path"),
-                        state.arg_str("local_path").unwrap_or("").to_string(),
-                    ),
-                };
-                body = body.child(tool_card_field(label.as_ref(), value, true));
-                let second = match name.as_str() {
-                    "sftp_download" => Some((
-                        t!("ai_panel.tool_field_local_path"),
-                        state.arg_str("local_path").unwrap_or("").to_string(),
-                    )),
-                    "sftp_upload" => Some((
-                        t!("ai_panel.tool_field_remote_path"),
-                        state.arg_str("remote_path").unwrap_or("").to_string(),
-                    )),
-                    _ => None,
-                };
-                if let Some((label, value)) = second {
-                    body = body.child(tool_card_field(label.as_ref(), value, true));
-                }
-            }
-            ToolKind::ExecCapture | ToolKind::Run | ToolKind::Unknown => {}
-        }
-        if !purpose.is_empty() {
-            body = body.child(tool_card_field(
-                t!("ai_panel.tool_field_purpose").as_ref(),
-                purpose.to_string(),
-                false,
-            ));
-        }
-    }
+        let expanded_body: Option<AnyElement> = out_presence.is_mounted().then(|| {
+            let result = state.result.clone().unwrap_or_default();
+            let est_lines = state
+                .table
+                .as_ref()
+                .map(|t| t.rows.len().min(TOOL_TABLE_MAX_ROWS) + 2)
+                .unwrap_or_else(|| result.lines().count().max(1));
+            let est_h = (est_lines as f32 * 18.0 + 36.0).clamp(48.0, 420.0);
 
-    // Malformed arguments: say so instead of offering a decision that would
-    // do nothing.
-    if state.args.is_none() {
-        body = body.child(
-            div()
-                .text_xs()
-                .text_color(rgb(input_border_error()))
-                .child(t!("ai_panel.tool_bad_args").to_string()),
-        );
-    }
-
-    // How the call ended, in the same muted register as the field labels:
-    // the green check in the corner already says "it ran", so only a stop, a
-    // timeout or a non-zero status is worth spelling out.
-    if state.cancelled {
-        let caption = match kind {
-            ToolKind::ExecCapture => t!("ai_panel.tool_capture_cancelled").to_string(),
-            _ => t!("ai_panel.tool_run_cancelled").to_string(),
-        };
-        body = body.child(div().text_xs().text_color(rgb(text_muted())).child(caption));
-    } else if state.timed_out {
-        body = body.child(
-            div().text_xs().text_color(rgb(term_yellow())).child(
-                t!(
-                    "ai_panel.tool_capture_timed_out",
-                    secs = EXEC_CAPTURE_TIMEOUT.as_secs()
-                )
-                .to_string(),
-            ),
-        );
-    } else if let Some(code) = state.exit_code.filter(|code| *code != 0) {
-        body = body.child(
-            div()
-                .text_xs()
-                .text_color(rgb(term_red()))
-                .child(t!("ai_panel.tool_exit_code", code = code.to_string()).to_string()),
-        );
-    }
-
-    match state.decision {
-        ToolDecision::Pending => {
-            let h_allow = entity.clone();
-            let h_deny = entity.clone();
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        Button::new(ElementId::Name(
-                            format!("ai-tool-deny-{message_ix}-{call_ix}").into(),
-                        ))
-                        .child(t!("ai_panel.tool_deny").to_string())
-                        .w_auto()
-                        .px_2()
-                        .centered(true)
-                        .on_click(move |_e, _w, cx| {
-                            let _ = h_deny.update(cx, |panel, cx| {
-                                panel.resolve_tool(message_ix, call_ix, false, cx)
-                            });
-                        }),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(
-                            format!("ai-tool-allow-{message_ix}-{call_ix}").into(),
-                        ))
-                        .child(t!("ai_panel.tool_allow").to_string())
-                        .primary()
-                        .w_auto()
-                        .px_2()
-                        .centered(true)
-                        .on_click(move |_e, _w, cx| {
-                            let _ = h_allow.update(cx, |panel, cx| {
-                                panel.resolve_tool(message_ix, call_ix, true, cx)
-                            });
-                        }),
-                    ),
-            )
-        }
-        ToolDecision::Allowed | ToolDecision::Denied | ToolDecision::Unavailable => {
-            // The header icon already says what the user decided (and whether
-            // a command is still running); here we only show what came back.
-            // While an execution is in flight the result is not in yet, so the
-            // card says so rather than looking empty.
-            let result = state
-                .result
-                .clone()
-                .unwrap_or_else(|| t!("ai_panel.tool_exec_running").to_string());
-            // A list-style result renders as the native table the outcome
-            // carried (the model got the same cells as JSON); everything else
-            // stays a code fence.
-            let result_view: AnyElement = match &state.table {
+            let inner: AnyElement = match &state.table {
                 Some(table) if !table.rows.is_empty() => {
-                    tool_result_table(table, format!("ai-tool-table-{message_ix}-{call_ix}"))
+                    tool_result_table(table, format!("{id_prefix}-tbl"))
                 }
-                _ if result.trim().is_empty() => div().into_any_element(),
                 _ => {
-                    let border_color = match state.decision {
-                        ToolDecision::Allowed => rgb(border()),
-                        _ => rgba((term_red() << 8) | 0x66),
+                    let is_err = state.decision != ToolDecision::Allowed
+                        || state.exit_code.is_some_and(|c| c != 0);
+                    let border_col = if is_err {
+                        rgba((term_red() << 8) | 0x66)
+                    } else {
+                        rgba((border() << 8) | 0xAA)
                     };
                     div()
                         .w_full()
-                        .text_size(px(CONVERSATION_TEXT_SIZE))
-                        .border_l_1()
-                        .border_color(border_color)
-                        .pl_2()
+                        .rounded(RADIUS_SM)
+                        .bg(rgb(input_bg()))
+                        .border_1()
+                        .border_color(border_col)
+                        .px_2p5()
+                        .py_1p5()
+                        .text_size(px(12.0))
                         .child(
                             TextView::markdown(
-                                ElementId::Name(
-                                    format!("ai-tool-result-{message_ix}-{call_ix}").into(),
-                                ),
+                                ElementId::Name(format!("{id_prefix}-res").into()),
                                 {
                                     let fence = code_fence(&result);
                                     format!("{fence}\n{}\n{fence}", result.trim())
@@ -3603,57 +3971,115 @@ fn tool_card(
                         .into_any_element()
                 }
             };
-            body = body.child(result_view);
-            if state.running {
-                // Stop is on every running card now: the command executors
-                // stop for real (their worker settles the card with the kept
-                // output), tools without a stop token of their own — fetch,
-                // SFTP waits, tunnel lifecycle — settle right here as
-                // "stopped waiting", like a deny; the work may still finish
-                // in the background.
-                let red = term_red();
-                let h = entity.clone();
-                body = body.child(
-                    div().flex().flex_row().justify_end().child(
-                        Button::new(ElementId::Name(
-                            format!("ai-tool-stop-{message_ix}-{call_ix}").into(),
-                        ))
-                        .icon("icons/square.svg")
-                        .icon_color(red)
-                        .bg((red << 8) | 0x33)
-                        .bg_hover((red << 8) | 0x4d)
-                        .bg_selected((red << 8) | 0x66)
-                        .border_color((red << 8) | 0x99)
-                        .size_6()
-                        .centered(true)
-                        .on_click(move |_e, _w, cx| {
-                            let _ = h.update(cx, |panel, cx| {
-                                panel.stop_tool_call(message_ix, call_ix, cx)
-                            });
-                        }),
-                    ),
-                );
+            let body_box = div()
+                .w_full()
+                .bg(rgba((command_bg() << 8) | 0xAA))
+                .px_2p5()
+                .pb_2()
+                .child(inner);
+            if out_p >= 0.999 {
+                body_box.into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .max_h(px(est_h * out_p))
+                    .overflow_hidden()
+                    .opacity(out_p)
+                    .child(
+                        div()
+                            .relative()
+                            .top(px((1.0 - out_p) * -4.0))
+                            .child(body_box),
+                    )
+                    .into_any_element()
             }
-        }
-    }
+        });
 
-    card.when(expanded, |el| el.child(body)).into_any_element()
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(toggle_row)
+                .when_some(expanded_body, |el, body| el.child(body))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    div()
+        .w_full()
+        .rounded(RADIUS_MD)
+        .border_1()
+        .border_color(card_border)
+        .bg(card_bg)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .text_size(px(CONVERSATION_TEXT_SIZE))
+        .child(header)
+        .when_some(args_section, |el, args| el.child(args))
+        .when_some(footer, |el, foot| el.child(foot))
+        .into_any_element()
 }
 
-/// The corner glyph for a card: a check once the call ran, a cross when the
-/// user refused it, a loader while a command is still producing output, and
-/// a muted alert when the connection can't run the call at all.
-/// `None` while it is still waiting for a click.
-pub(crate) fn state_icon(decision: &ToolDecision, running: bool) -> Option<(&'static str, u32)> {
-    if running {
-        return Some(("icons/loader-circle.svg", text_muted()));
-    }
-    match decision {
-        ToolDecision::Pending => None,
-        ToolDecision::Allowed => Some(("icons/check.svg", term_green())),
-        ToolDecision::Denied => Some(("icons/x.svg", term_red())),
-        ToolDecision::Unavailable => Some(("icons/circle-alert.svg", text_muted())),
-    }
+/// The authorization card for one tool call inside [`AiPanel`].
+#[allow(clippy::too_many_arguments)]
+fn tool_card(
+    message_ix: usize,
+    call_ix: usize,
+    state: Rc<ToolCallState>,
+    cwd: Option<&str>,
+    target_terminal: Option<&str>,
+    tunnel: Option<&str>,
+    entity: &WeakEntity<AiPanel>,
+    md_style: &TextViewStyle,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let e_toggle = entity.clone();
+    let e_allow = entity.clone();
+    let e_always = entity.clone();
+    let e_deny = entity.clone();
+    let e_stop = entity.clone();
+    render_shared_tool_card(
+        format!("ai-tool-{message_ix}-{call_ix}"),
+        state,
+        cwd,
+        target_terminal,
+        tunnel,
+        md_style,
+        ToolCardCallbacks {
+            on_toggle: Rc::new(move |cx| {
+                let _ = e_toggle.update(cx, |panel, cx| {
+                    panel.toggle_tool_card(message_ix, call_ix, cx)
+                });
+            }),
+            on_allow: Rc::new(move |cx| {
+                let _ = e_allow.update(cx, |panel, cx| {
+                    panel.resolve_tool(message_ix, call_ix, true, false, cx)
+                });
+            }),
+            on_always_allow: Some(Rc::new(move |cx| {
+                let _ = e_always.update(cx, |panel, cx| {
+                    panel.resolve_tool(message_ix, call_ix, true, true, cx)
+                });
+            })),
+            on_deny: Rc::new(move |cx| {
+                let _ = e_deny.update(cx, |panel, cx| {
+                    panel.resolve_tool(message_ix, call_ix, false, false, cx)
+                });
+            }),
+            on_stop: Rc::new(move |cx| {
+                let _ = e_stop.update(cx, |panel, cx| {
+                    panel.stop_tool_call(message_ix, call_ix, cx)
+                });
+            }),
+        },
+        window,
+        cx,
+    )
 }
 
 /// A rotating loader icon — the shared "this is working" glyph for the
@@ -3855,6 +4281,8 @@ impl Element for SelectableTextEl {
         let hitbox_down = hitbox.clone();
         let layout_down = layout.clone();
         let view_id = self.view_id;
+        let live_drag = Rc::new(Cell::new(self.dragging));
+        let live_drag_down = live_drag.clone();
 
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
@@ -3878,6 +4306,7 @@ impl Element for SelectableTextEl {
                 }
                 _ => (idx, idx, true),
             };
+            live_drag_down.set(dragging);
             let fh = state_down.update(cx, |s, _| {
                 s.anchor = anchor;
                 s.head = head;
@@ -3889,39 +4318,17 @@ impl Element for SelectableTextEl {
             cx.stop_propagation();
         });
 
-        if self.dragging {
-            let text_len = self.text.len();
-            let state_move = self.state.clone();
-            let layout_move = layout;
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble
-                    || event.pressed_button != Some(MouseButton::Left)
-                {
-                    return;
-                }
-                let idx = layout_move
-                    .index_for_position(event.position)
-                    .unwrap_or_else(|i| i)
-                    .min(text_len);
+        let text_len = self.text.len();
+        let state_move = self.state.clone();
+        let layout_move = layout;
+        let live_drag_move = live_drag.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble || !live_drag_move.get() {
+                return;
+            }
+            if event.pressed_button != Some(MouseButton::Left) && !event.dragging() {
+                live_drag_move.set(false);
                 let changed = state_move.update(cx, |s, _| {
-                    if s.dragging && s.head != idx {
-                        s.head = idx;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if changed {
-                    cx.notify(view_id);
-                }
-            });
-
-            let state_up = self.state.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                    return;
-                }
-                let changed = state_up.update(cx, |s, _| {
                     if s.dragging {
                         s.dragging = false;
                         true
@@ -3932,8 +4339,47 @@ impl Element for SelectableTextEl {
                 if changed {
                     cx.notify(view_id);
                 }
+                return;
+            }
+            let idx = layout_move
+                .index_for_position(event.position)
+                .unwrap_or_else(|i| i)
+                .min(text_len);
+            let changed = state_move.update(cx, |s, _| {
+                if s.dragging && s.head != idx {
+                    s.head = idx;
+                    true
+                } else {
+                    false
+                }
             });
-        }
+            if changed {
+                cx.notify(view_id);
+            }
+        });
+
+        let state_up = self.state.clone();
+        let live_drag_up = live_drag;
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !live_drag_up.get()
+            {
+                return;
+            }
+            live_drag_up.set(false);
+            let changed = state_up.update(cx, |s, _| {
+                if s.dragging {
+                    s.dragging = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                cx.notify(view_id);
+            }
+        });
     }
 }
 
@@ -3957,7 +4403,7 @@ impl RenderOnce for SelectableText {
 
         let mut styled = StyledText::new(self.text.clone());
         if let Some(range) = sel_range {
-            let sel_bg: Hsla = rgba((input_border_focused() << 8) | 0x55).into();
+            let sel_bg: Hsla = rgba((input_border_focused() << 8) | 0x78).into();
             styled = styled.with_highlights(vec![(
                 range,
                 HighlightStyle {
@@ -4050,65 +4496,6 @@ impl RenderOnce for SelectableText {
     }
 }
 
-/// The command an approval card asks about, as a mono block with a copy
-/// button — the one thing the user might want verbatim (paste it into the
-/// terminal themselves, or hand it to a snippet).
-pub(crate) fn command_block(base_id: String, command: String) -> AnyElement {
-    if command.trim().is_empty() {
-        return div().into_any_element();
-    }
-    let h = command.clone();
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(text_muted()))
-                .child(t!("ai_panel.tool_field_command").to_string()),
-        )
-        .child(
-            div()
-                .w_full()
-                .mt_0p5()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .rounded(RADIUS_MD)
-                .border_1()
-                .border_color(rgb(border()))
-                .bg(rgb(surface_hover()))
-                .pl_2()
-                .pr_1()
-                .py_1p5()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        SelectableText::new(
-                            ElementId::Name(format!("{base_id}-cmd-txt").into()),
-                            command,
-                        )
-                        .size(px(12.0))
-                        .color(text_primary())
-                        .monospace(true),
-                    ),
-                )
-                .child(
-                    Button::new(ElementId::Name(format!("{base_id}-copy").into()))
-                        .icon("icons/copy.svg")
-                        .icon_color(text_muted())
-                        .flex_shrink_0()
-                        .size_5()
-                        .centered(true)
-                        .on_click(move |_e, _w, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(h.clone()));
-                        }),
-                ),
-        )
-        .into_any_element()
-}
-
 /// How many rows of a result table the card shows before the "…more" note —
 /// the card sits inside a scrollable list; five hundred rows would push
 /// everything else out of the viewport.
@@ -4167,10 +4554,10 @@ pub(crate) fn tool_result_table(table: &ToolTable, base_id: String) -> AnyElemen
     }
     div()
         .w_full()
-        .rounded(RADIUS_MD)
+        .rounded(RADIUS_SM)
         .border_1()
-        .border_color(rgb(border()))
-        .bg(rgb(surface_hover()))
+        .border_color(rgba((border() << 8) | 0x66))
+        .bg(rgb(bg_base()))
         .p_2()
         .child(body)
         .into_any_element()
@@ -4194,33 +4581,6 @@ pub(crate) fn code_fence(text: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
-/// One labelled field of a tool card: a muted caption over the selectable
-/// value, rendered in the mono face when it is something typed into a shell.
-pub(crate) fn tool_card_field(label: &str, value: String, monospace: bool) -> AnyElement {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    label.hash(&mut hasher);
-    value.hash(&mut hasher);
-    let field_id = ElementId::Name(format!("ai-field-{:x}", hasher.finish()).into());
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(text_muted()))
-                .child(label.to_string()),
-        )
-        .child(
-            SelectableText::new(field_id, value)
-                .size(px(CONVERSATION_TEXT_SIZE))
-                .color(text_primary())
-                .monospace(monospace),
-        )
-        .into_any_element()
-}
-
 /// Zed-style assistant turn: the thinking section (when present) sits above
 /// the answer, both rendered as their own selectable Markdown views.
 #[allow(clippy::too_many_arguments)]
@@ -4235,12 +4595,12 @@ fn assistant_block(
     cx: &mut App,
 ) -> AnyElement {
     let mut col = div().flex().flex_col().gap_2().w_full();
-    if !reasoning.is_empty() {
+    if !reasoning.trim().is_empty() {
         col = col.child(thinking_section(
             ix, reasoning, expanded, entity, md_style, window, cx,
         ));
     }
-    if !content.is_empty() {
+    if !content.trim().is_empty() {
         col = col.child(
             div().w_full().text_size(px(CONVERSATION_TEXT_SIZE)).child(
                 TextView::markdown(
@@ -4256,10 +4616,115 @@ fn assistant_block(
     col.into_any_element()
 }
 
+/// Shared animated disclosure row (used by Thinking and Context Summary in
+/// both [`AiPanel`] and [`crate::views::terminal::block_agent::BlockAgentView`]):
+/// smooth hover pill tint, rotating chevron, and fluid expand/collapse reveal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn animated_disclosure(
+    id_prefix: String,
+    icon_path: &'static str,
+    title: String,
+    body_text: SharedString,
+    expanded: bool,
+    on_toggle: impl Fn(&mut App) + 'static,
+    md_style: &TextViewStyle,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let presence = Presence::new(
+        ElementId::Name(format!("{id_prefix}-presence").into()),
+        expanded,
+        duration_moderate(),
+        EASE_FLUID,
+    )
+    .sample(window, cx);
+    let p = presence.progress.clamp(0.0, 1.0);
+
+    let hdr_id = ElementId::Name(format!("{id_prefix}-hdr").into());
+    let rest_bg: Hsla = rgba((surface_hover() << 8) | 0x00).into();
+    let hover_bg: Hsla = rgba((surface_hover() << 8) | 0xB8).into();
+
+    let header = div()
+        .id(hdr_id.clone())
+        .w_full()
+        .px_1p5()
+        .py_0p5()
+        .mx(px(-6.0))
+        .rounded(RADIUS_SM)
+        .bg(rest_bg)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .cursor_pointer()
+        .with_transition(hdr_id)
+        .on_click(move |_event, _window, cx| {
+            cx.stop_propagation();
+            on_toggle(cx);
+        })
+        .transition_on_hover(
+            duration_fast(),
+            EASE_STANDARD,
+            move |hovered, el| {
+                if *hovered {
+                    el.bg(hover_bg)
+                } else {
+                    el.bg(rest_bg)
+                }
+            },
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    svg()
+                        .path(icon_path)
+                        .size(px(12.0))
+                        .text_color(rgb(text_muted())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(text_muted()))
+                        .child(title),
+                ),
+        )
+        .child(
+            svg()
+                .path("icons/chevron-down.svg")
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(rgba((text_muted() << 8) | 0xCC))
+                .with_transformation(Transformation::rotate(radians(p * std::f32::consts::PI))),
+        );
+
+    let mut col = div().flex().flex_col().w_full().child(header);
+    if presence.is_mounted() {
+        let est_lines = body_text.lines().count().max(1);
+        let est_h = (est_lines as f32 * 18.0 + 32.0).clamp(40.0, 360.0);
+        let body = thinking_body(body_text, format!("{id_prefix}-body"), md_style, window, cx);
+        if p >= 0.999 {
+            col = col.child(body);
+        } else {
+            col = col.child(
+                div()
+                    .w_full()
+                    .max_h(px(est_h * p))
+                    .overflow_hidden()
+                    .opacity(p)
+                    .child(div().relative().top(px((1.0 - p) * -4.0)).child(body)),
+            );
+        }
+    }
+    col.into_any_element()
+}
+
 /// Thinking disclosure, matching Zed's thinking block: the whole header row
-/// is the click target, and the trailing chevron hints at the state
-/// (pointing down while collapsed, up while expanded; it brightens on
-/// hover). The body renders its own selectable Markdown view.
+/// is the click target with smooth hover, rotating chevron, and fluid expand.
 #[allow(clippy::too_many_arguments)]
 fn thinking_section(
     ix: usize,
@@ -4270,116 +4735,53 @@ fn thinking_section(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let group: SharedString = format!("ai-think-group-{ix}").into();
-    let header = div()
-        .id(ElementId::Name(format!("ai-think-header-{ix}").into()))
-        .group(group.clone())
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .cursor_pointer()
-        .on_click({
-            let entity = entity.clone();
-            move |_event, _window, cx| {
-                let _ = entity.update(cx, |panel, cx| panel.toggle_thinking(ix, cx));
-            }
-        })
-        .child(thinking_header_label())
-        .child(
-            div()
-                .id(ElementId::Name(format!("ai-think-chevron-{ix}").into()))
-                .opacity(0.5)
-                .group_hover(group, |style| style.opacity(1.0))
-                .child(
-                    svg()
-                        .path("icons/chevron-down.svg")
-                        .size(px(12.0))
-                        .text_color(rgb(text_muted()))
-                        .with_transformation(Transformation::rotate(radians(if expanded {
-                            std::f32::consts::PI
-                        } else {
-                            0.0
-                        }))),
-                ),
-        );
-    let mut col = div().flex().flex_col().w_full().child(header);
-    if expanded {
-        col = col.child(thinking_body(
-            reasoning,
-            format!("ai-think-{ix}"),
-            md_style,
-            window,
-            cx,
-        ));
-    }
-    col.into_any_element()
+    let entity = entity.clone();
+    animated_disclosure(
+        format!("ai-think-{ix}"),
+        "icons/sparkles.svg",
+        t!("ai_panel.thinking").to_string(),
+        reasoning,
+        expanded,
+        move |cx| {
+            let _ = entity.update(cx, |panel, cx| panel.toggle_thinking(ix, cx));
+        },
+        md_style,
+        window,
+        cx,
+    )
 }
 
 /// The compacted-history marker: a dim one-liner where the summarized turns
 /// used to be. The whole header row is the click target (same affordance as
-/// the thinking block) and the summary itself is one click away, so the
-/// transcript stays honest about what happened to the history.
+/// the thinking block) with smooth hover and fluid expand/collapse.
 fn summary_block(
     ix: usize,
     text: SharedString,
     expanded: bool,
     entity: &WeakEntity<AiPanel>,
     md_style: &TextViewStyle,
-    _window: &mut Window,
-    _cx: &mut App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let h = entity.clone();
-    let mut col = div().flex().flex_col().gap_1().w_full().child(
-        div()
-            .id(ElementId::Name(format!("ai-summary-header-{ix}").into()))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .on_click(move |_e, _w, cx| {
-                let _ = h.update(cx, |panel, cx| panel.toggle_summary(ix, cx));
-            })
-            .child(
-                svg()
-                    .path("icons/history.svg")
-                    .size(px(12.0))
-                    .text_color(rgb(text_muted())),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(text_muted()))
-                    .child(t!("ai_panel.context_summary").to_string()),
-            ),
-    );
-    if expanded {
-        col = col.child(
-            div()
-                .ml_1p5()
-                .pl_3()
-                .border_l_1()
-                .border_color(rgb(border()))
-                .text_xs()
-                .text_color(rgb(text_muted()))
-                .child(
-                    TextView::markdown(
-                        ElementId::Name(format!("ai-summary-{ix}").into()),
-                        text,
-                    )
-                    .selectable(true)
-                    .h_auto()
-                    .style(md_style.clone()),
-                ),
-        );
-    }
-    col.into_any_element()
+    animated_disclosure(
+        format!("ai-summary-{ix}"),
+        "icons/history.svg",
+        t!("ai_panel.context_summary").to_string(),
+        text,
+        expanded,
+        move |cx| {
+            let _ = h.update(cx, |panel, cx| panel.toggle_summary(ix, cx));
+        },
+        md_style,
+        window,
+        cx,
+    )
 }
 
-/// Zed-style user bubble: a bordered box on the raised surface so user
-/// turns read as distinct from the assistant's unlabeled content. Own
-/// selectable Markdown view.
+/// Calm user bubble inspired by Motty: compact right-indented elevated slate
+/// surface (`surface_active`) with a subtle hairline border so user turns read
+/// distinctly above both the canvas and tool call cards.
 pub(crate) fn user_bubble(
     text: SharedString,
     id: String,
@@ -4389,15 +4791,16 @@ pub(crate) fn user_bubble(
 ) -> AnyElement {
     div()
         .w_full()
+        .pl_6()
         .child(
             div()
                 .w_full()
                 .px_3()
                 .py_2()
                 .rounded(RADIUS_MD)
-                .bg(rgb(surface_hover()))
+                .bg(rgba((surface_active() << 8) | 0xD8))
                 .border_1()
-                .border_color(rgb(border()))
+                .border_color(rgba((input_border_hover() << 8) | 0x66))
                 .text_size(px(CONVERSATION_TEXT_SIZE))
                 .child(
                     TextView::markdown(ElementId::Name(id.into()), text)
@@ -4481,8 +4884,8 @@ pub(crate) fn streaming_block(
             ))
             .into_any_element();
     }
-    if !reasoning.is_empty() {
-        let text = if streaming && content.is_empty() {
+    if !reasoning.trim().is_empty() {
+        let text = if streaming && content.trim().is_empty() {
             SharedString::from(format!("{reasoning}▍"))
         } else {
             reasoning
@@ -4510,7 +4913,7 @@ pub(crate) fn streaming_block(
                 ),
         );
     }
-    if !content.is_empty() {
+    if !content.trim().is_empty() {
         let text = if streaming {
             SharedString::from(format!("{content}▍"))
         } else {
