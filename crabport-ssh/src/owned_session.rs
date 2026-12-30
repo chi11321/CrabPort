@@ -27,7 +27,7 @@ use crate::backend::connect_russh;
 use crate::crabport_tunnel::CrabPortTunnel;
 use crate::handler::{HostKeyVerifier, SshHandler};
 use crate::jump::{JumpChainGuard, connect_through_jumps};
-use crate::keys::decode_private_key;
+use crate::keys::{decode_private_key, private_key_for_auth};
 use crate::known_hosts::KnownHosts;
 use crate::session::SshConnectionInfo;
 use ::crabport_tunnel::ReverseForwardRegistry;
@@ -162,12 +162,13 @@ impl OwnedSession {
                         return;
                     }
                 };
+                let key_with_hash = private_key_for_auth(&sh, key_pair).await;
                 match sh
-                    .authenticate_publickey(&info.username, Arc::new(key_pair))
+                    .authenticate_publickey(&info.username, key_with_hash)
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(client::AuthResult::Success) => {}
+                    Ok(client::AuthResult::Failure { .. }) => {
                         *status.write() = RemoteStatus::Disconnected;
                         let _ = tx.send(Err("public key authentication failed".into()));
                         return;
@@ -184,8 +185,8 @@ impl OwnedSession {
                     .authenticate_password(&info.username, info.password.expose_secret())
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(client::AuthResult::Success) => {}
+                    Ok(client::AuthResult::Failure { .. }) => {
                         *status.write() = RemoteStatus::Disconnected;
                         let _ = tx.send(Err("password authentication failed".into()));
                         return;
