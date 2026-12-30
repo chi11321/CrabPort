@@ -518,11 +518,14 @@ impl RenderOnce for Dropdown {
                         .size(px(12.0))
                         .text_color(rgb(text_muted())),
                 )
-                .child(
+                .child(crate::clipboard::attach_input_paste(
                     gpui_component::input::Input::new(&s)
                         .appearance(false)
                         .bordered(false),
-                )
+                    s.clone(),
+                    crate::clipboard::PasteContext::SingleLineInput,
+                    None,
+                ))
         });
 
         // Create button (if creatable + query doesn't match).

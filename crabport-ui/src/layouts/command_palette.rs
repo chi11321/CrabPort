@@ -218,16 +218,21 @@ fn render_search_bar(search_state: Option<&Entity<InputState>>, is_open: bool) -
     // keeps blinking / receiving keystrokes through the hidden layer.
     if is_open {
         if let Some(state) = search_state {
-            gpui_component::input::Input::new(state)
-                .prefix(
-                    svg()
-                        .path("icons/search.svg")
-                        .size_4()
-                        .text_color(rgb(text_muted())),
-                )
-                .appearance(false)
-                .bordered(false)
-                .into_any_element()
+            crate::clipboard::attach_input_paste(
+                gpui_component::input::Input::new(state)
+                    .prefix(
+                        svg()
+                            .path("icons/search.svg")
+                            .size_4()
+                            .text_color(rgb(text_muted())),
+                    )
+                    .appearance(false)
+                    .bordered(false),
+                state.clone(),
+                crate::clipboard::PasteContext::SingleLineInput,
+                None,
+            )
+            .into_any_element()
         } else {
             placeholder_search_bar()
         }

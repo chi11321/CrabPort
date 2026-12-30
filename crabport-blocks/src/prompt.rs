@@ -76,6 +76,94 @@ pub fn row_looks_like_prompt(line: &str) -> bool {
     false
 }
 
+/// Extract an unexecuted command typed after a shell prompt on `line`.
+///
+/// Used when transitioning from classic Terminal mode into Blocks mode so
+/// anything the user already typed at the prompt (without pressing Enter yet)
+/// is carried seamlessly into the Blocks composer instead of being stranded in
+/// the raw PTY line buffer.
+///
+/// Returns `None` if `line` does not begin with a recognizable shell prompt,
+/// looks like a password/passphrase prompt, or has no command text after the
+/// prompt marker.
+pub fn extract_command_after_prompt(line: &str) -> Option<String> {
+    let trimmed_end = line.trim_end();
+    if trimmed_end.is_empty() {
+        return None;
+    }
+
+    // Never sync password / passphrase / confirmation prompts into the composer.
+    let lower = trimmed_end.to_ascii_lowercase();
+    if lower.contains("password")
+        || lower.contains("passphrase")
+        || lower.contains("[sudo]")
+        || lower.contains("verification code")
+    {
+        return None;
+    }
+
+    let trimmed = trimmed_end.trim_start();
+
+    // 1. Windows PowerShell: `PS C:\Users\dev> git status`
+    if let Some(rest) = trimmed.strip_prefix("PS ")
+        && let Some(gt) = rest.find('>')
+    {
+        let path_part = rest[..gt].trim();
+        if !path_part.is_empty()
+            && (path_part.contains('\\') || path_part.contains('/') || path_part.contains(':'))
+        {
+            let cmd = rest[gt + 1..].trim();
+            return (!cmd.is_empty()).then(|| cmd.to_string());
+        }
+    }
+
+    // 2. Windows cmd.exe: `C:\Users\dev> dir`
+    if trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && let Some(gt) = trimmed.find('>')
+    {
+        let cmd = trimmed[gt + 1..].trim();
+        return (!cmd.is_empty()).then(|| cmd.to_string());
+    }
+
+    // 3. Unicode prompt sigils (Starship / Oh-My-Zsh / Fish): `~/repo ❯ cmd`
+    for glyph in ['❯', '➜', 'λ'] {
+        if let Some(pos) = trimmed.find(glyph) {
+            let after = &trimmed[pos + glyph.len_utf8()..];
+            // Require whitespace after the glyph (or check right after glyph).
+            if after.starts_with(char::is_whitespace) {
+                let cmd = after.trim();
+                if !cmd.is_empty() {
+                    return Some(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    // 4. POSIX prompts (`user@host:~/dir$ cmd`, `[root@box /etc]# cmd`,
+    //    `weed@Mac Crabport % cmd`, `~/dir % cmd`, `$ cmd`):
+    //    Find the first prompt sigil (`$`, `#`, `%`) followed by whitespace
+    //    whose left side (including the sigil) satisfies `row_looks_like_prompt`.
+    for (idx, ch) in trimmed.char_indices() {
+        if !matches!(ch, '$' | '#' | '%') {
+            continue;
+        }
+        let after_idx = idx + ch.len_utf8();
+        let after = &trimmed[after_idx..];
+        if !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let prefix = &trimmed[..after_idx];
+        if row_looks_like_prompt(prefix) {
+            let cmd = after.trim();
+            return (!cmd.is_empty()).then(|| cmd.to_string());
+        }
+    }
+
+    None
+}
+
 /// Extract a working directory path from common local and SSH shell prompts
 /// when OSC 7 isn't configured or hasn't been emitted yet.
 ///
@@ -318,5 +406,39 @@ mod tests {
             Some("~/Projects/CrabPort".to_string())
         );
         assert_eq!(extract_cwd_from_prompt("echo hello"), None);
+    }
+
+    #[test]
+    fn extract_command_after_prompt_handles_common_shells() {
+        assert_eq!(
+            extract_command_after_prompt("weed@Mac Crabport % git status --short"),
+            Some("git status --short".to_string())
+        );
+        assert_eq!(
+            extract_command_after_prompt("ubuntu@prod:~/app$ ls -la | grep foo"),
+            Some("ls -la | grep foo".to_string())
+        );
+        assert_eq!(
+            extract_command_after_prompt("[root@box /etc/nginx]# cat nginx.conf"),
+            Some("cat nginx.conf".to_string())
+        );
+        assert_eq!(
+            extract_command_after_prompt("PS C:\\Users\\dev\\repo> cargo test"),
+            Some("cargo test".to_string())
+        );
+        assert_eq!(
+            extract_command_after_prompt("C:\\Windows\\System32> ipconfig /all"),
+            Some("ipconfig /all".to_string())
+        );
+        assert_eq!(
+            extract_command_after_prompt("~/projects ❯ echo $HOME"),
+            Some("echo $HOME".to_string())
+        );
+        assert_eq!(extract_command_after_prompt("weed@Mac Crabport % "), None);
+        assert_eq!(extract_command_after_prompt("plain output line"), None);
+        assert_eq!(
+            extract_command_after_prompt("[sudo] password for weed: secret"),
+            None
+        );
     }
 }

@@ -19,8 +19,9 @@ pub use crabport_blocks::{
     CompletionContext, CompletionEngine, CompletionItem, CompletionKind, LinkDetectContext,
     OutputLink, OutputLinkTarget, PendingExternalBlock, RemoteEntryHint, SLASH_COMMANDS,
     SlashCommandSpec, SnippetHint, build_remote_commands_probe, build_remote_ls_command,
-    detect_output_links, link_at_offset, local_available_commands, parse_ls_1ap_output,
-    parse_remote_commands_output, parse_slash_command, preserve_indent_spaces,
+    detect_output_links, extract_command_after_prompt, extract_unexecuted_prompt_command,
+    link_at_offset, local_available_commands, parse_ls_1ap_output, parse_remote_commands_output,
+    parse_slash_command, preserve_indent_spaces,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -54,6 +55,13 @@ const BLOCKS_TOP_PAD_SEARCH: f32 = 42.0;
 /// block rendering so fast wheel/trackpad scrolling never shows blank flashes.
 const VIRTUAL_OVERSCAN_PX: f32 = 420.0;
 const COLLAPSED_SUMMARY_H: f32 = 28.0;
+/// Minimum height (px) reserved for an expanded block's output area so an
+/// inline per-block search bar fits cleanly without clipping even on short or
+/// empty-output blocks.
+const MIN_EXPANDED_OUTPUT_H: f32 = 44.0;
+/// Minimum height (px) of a block's output area while its inline search bar is
+/// open (gives room for the 28px bar + top clearance + at least one row).
+const MIN_SEARCH_OUTPUT_H: f32 = 60.0;
 
 /// One search match inside a Blocks command block's output.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,9 +72,11 @@ pub struct BlockSearchHit {
     pub occ_in_block: usize,
 }
 
-/// Active Blocks search & filter parameters passed into [`render_blocks_view`].
+/// Active per-block search & filter parameters passed into [`render_blocks_view`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BlocksSearchState<'a> {
+    /// Specific block id currently being searched (`None` when search is closed).
+    pub target_block_id: Option<u64>,
     pub query: &'a str,
     pub filter_only: bool,
     /// `(block_id, occ_in_block)` of the currently active match.
@@ -79,6 +89,7 @@ struct MeasuredBlockHeight {
     output_rev: u64,
     collapsed: bool,
     filter_active: bool,
+    search_open: bool,
     height: f32,
 }
 
@@ -401,7 +412,7 @@ pub struct BlocksState {
     /// menu is open (matching `Dropdown`); snapped on open and held on close so
     /// open/close uses pure non-scaling `Popover` slide + fade.
     comp_menu_height: MotionScalar,
-    comp_menu_was_open: bool,
+    pub(crate) comp_menu_was_open: bool,
 }
 
 impl Default for BlocksState {
@@ -839,7 +850,7 @@ pub struct BlocksRenderCallbacks {
     pub on_copy_command: Rc<dyn Fn(String, &mut App)>,
     pub on_copy_output: Rc<dyn Fn(u64, &mut App)>,
     pub on_rerun: Rc<dyn Fn(String, &mut App)>,
-    pub on_toggle_collapse: Rc<dyn Fn(u64, &mut App)>,
+    pub on_toggle_collapse: Rc<dyn Fn(u64, &mut Window, &mut App)>,
     pub on_select_block: Rc<dyn Fn(u64, &mut App)>,
     pub on_output_selection: Rc<dyn Fn(BlockOutputSelEvent, &mut Window, &mut App)>,
     pub on_hover_link: Rc<dyn Fn(u64, Option<HoveredOutputLink>, Point<Pixels>, bool, &mut App)>,
@@ -913,10 +924,12 @@ pub fn ensure_blocks_input_state(
         InputEvent::Change => {
             this.on_blocks_draft_changed(window, cx);
         }
-        InputEvent::Focus | InputEvent::Blur => {
-            if matches!(event, InputEvent::Blur) {
-                this.blocks.completion.dismiss();
-            }
+        InputEvent::Focus => {
+            this.notify_pane_focused(cx);
+            cx.notify();
+        }
+        InputEvent::Blur => {
+            this.blocks.completion.dismiss();
             cx.notify();
         }
     })
@@ -939,6 +952,7 @@ pub fn render_blocks_view(
     is_local: bool,
     completion_enabled: bool,
     search: BlocksSearchState<'_>,
+    mut search_bar: Option<AnyElement>,
     transition_p: f32,
     top_pad: Pixels,
     cwd_label: &str,
@@ -958,27 +972,13 @@ pub fn render_blocks_view(
     let list_px = if multi_pane { px(8.0) } else { px(12.0) };
     let list_gap_px: f32 = if multi_pane { 8.0 } else { 10.0 };
     let list_gap = px(list_gap_px);
-    let filter_active = search.filter_only && !search.query.is_empty();
 
     let animate_borders = transition_p >= 0.999;
 
-    // Collect indices of blocks to display (when filter mode is active, keep
-    // only blocks with at least one matching output line or matching command).
-    let displayed_indices: Vec<usize> = if filter_active {
-        blocks
-            .engine
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, b)| {
-                let has_out = b.lines.iter().any(|l| line_matches_query(l, search.query));
-                let has_cmd = !find_case_insensitive_ranges(&b.command, search.query).is_empty();
-                (has_out || has_cmd).then_some(idx)
-            })
-            .collect()
-    } else {
-        (0..blocks.engine.blocks.len()).collect()
-    };
+    // Blocks search is scoped strictly inside `search.target_block_id`, so all
+    // blocks in the feed remain visible while only the target block highlights
+    // and/or filters its own output lines.
+    let displayed_indices: Vec<usize> = (0..blocks.engine.blocks.len()).collect();
 
     let blocks_body: AnyElement = if blocks.engine.blocks.is_empty() {
         blocks.last_block_offsets.clear();
@@ -1003,26 +1003,6 @@ pub fn render_blocks_view(
                     .child(t!("terminal.blocks_empty_hint").to_string()),
             )
             .into_any_element()
-    } else if displayed_indices.is_empty() {
-        blocks.last_block_offsets.clear();
-        div()
-            .flex_1()
-            .min_w_0()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .px(list_px)
-            .pt(top_pad)
-            .child(
-                div()
-                    .font_family(mono_family.clone())
-                    .text_size(px(12.0))
-                    .text_color(rgb(text_muted()))
-                    .child(t!("terminal.blocks_search_no_results").to_string()),
-            )
-            .into_any_element()
     } else {
         // Compute per-block heights (using measured heights where available)
         // and cumulative Y offsets so we only construct, shape, and paint
@@ -1036,33 +1016,46 @@ pub fn render_blocks_view(
 
         for (pos, &b_idx) in displayed_indices.iter().enumerate() {
             let b = &blocks.engine.blocks[b_idx];
-            let effective_collapsed = b.collapsed && !filter_active;
+            let is_search_target = search.target_block_id == Some(b.id);
+            let block_search_open = is_search_target && search_bar.is_some();
+            let block_filter_active =
+                is_search_target && search.filter_only && !search.query.is_empty();
+            let effective_collapsed = b.collapsed && !block_search_open;
             let card_h = measured_map
                 .get(&b.id)
                 .filter(|m| {
                     m.output_rev == b.output_rev
                         && m.collapsed == effective_collapsed
-                        && m.filter_active == filter_active
+                        && m.filter_active == block_filter_active
+                        && m.search_open == block_search_open
                 })
                 .map(|m| m.height)
                 .unwrap_or_else(|| {
                     if effective_collapsed {
                         header_h + COLLAPSED_SUMMARY_H
-                    } else if filter_active {
+                    } else if block_filter_active {
                         let matched = b
                             .lines
                             .iter()
                             .filter(|l| line_matches_query(l, search.query))
                             .count()
                             .min(MAX_RENDERED_LINES_PER_BLOCK);
-                        header_h + (matched.max(1) as f32 * line_h + 36.0)
+                        let body_h = (matched.max(1) as f32 * line_h + 44.0).max(MIN_SEARCH_OUTPUT_H);
+                        header_h + body_h
                     } else {
                         let vis_lines = b.lines.len().min(MAX_RENDERED_LINES_PER_BLOCK);
-                        if vis_lines == 0 {
-                            header_h + COLLAPSED_SUMMARY_H
+                        let min_body = if block_search_open {
+                            MIN_SEARCH_OUTPUT_H
                         } else {
-                            header_h + (vis_lines as f32 * line_h + 18.0)
-                        }
+                            MIN_EXPANDED_OUTPUT_H
+                        };
+                        let extra = if block_search_open { 42.0 } else { 18.0 };
+                        let body_h = if vis_lines == 0 {
+                            min_body
+                        } else {
+                            (vis_lines as f32 * line_h + extra).max(min_body)
+                        };
+                        header_h + body_h
                     }
                 });
             let is_last = pos + 1 == displayed_indices.len();
@@ -1077,7 +1070,7 @@ pub fn render_blocks_view(
         let scroll_top = (-f32::from(blocks.scroll_handle.offset().y)).max(0.0);
         let total_disp = displayed_indices.len();
 
-        let (first_vis, last_vis) = if viewport_h > 1.0 && total_disp > 8 {
+        let (mut first_vis, mut last_vis) = if viewport_h > 1.0 && total_disp > 8 {
             let win_top = (scroll_top - VIRTUAL_OVERSCAN_PX).max(0.0);
             let win_bottom = scroll_top + viewport_h + VIRTUAL_OVERSCAN_PX;
             let first = slot_ranges
@@ -1093,6 +1086,17 @@ pub fn render_blocks_view(
         } else {
             (0, total_disp - 1)
         };
+        // Keep the searched block mounted while its inline search input is open
+        // so typing or Esc never loses the focused InputState during scroll.
+        if search_bar.is_some()
+            && let Some(target_id) = search.target_block_id
+            && let Some(target_pos) = displayed_indices
+                .iter()
+                .position(|&idx| blocks.engine.blocks[idx].id == target_id)
+        {
+            first_vis = first_vis.min(target_pos);
+            last_vis = last_vis.max(target_pos);
+        }
 
         let top_spacer_h = if first_vis > 0 {
             (slot_ranges[first_vis].0 - f32::from(top_pad)).max(0.0)
@@ -1146,7 +1150,16 @@ pub fn render_blocks_view(
             let block = &blocks.engine.blocks[b_idx];
             let block_id = block.id;
             let block_rev = block.output_rev;
-            let effective_collapsed = block.collapsed && !filter_active;
+            let is_search_target = search.target_block_id == Some(block_id);
+            let block_search_bar = if is_search_target {
+                search_bar.take()
+            } else {
+                None
+            };
+            let block_search_open = block_search_bar.is_some();
+            let block_filter_active =
+                is_search_target && search.filter_only && !search.query.is_empty();
+            let effective_collapsed = block.collapsed && !block_search_open;
             let is_last = first_vis + offset_pos + 1 == total_disp;
             let block_sel = output_sel_ref.filter(|s| s.block_id == block_id);
             let block_hovered_link = hovered_link_ref.filter(|h| h.block_id == block_id);
@@ -1165,6 +1178,7 @@ pub fn render_blocks_view(
                 block_hovered_link,
                 link_mod_held,
                 search,
+                block_search_bar,
                 render_cache,
                 &mono_family,
                 font_size,
@@ -1185,7 +1199,8 @@ pub fn render_blocks_view(
                             MeasuredBlockHeight {
                                 output_rev: block_rev,
                                 collapsed: effective_collapsed,
-                                filter_active,
+                                filter_active: block_filter_active,
+                                search_open: block_search_open,
                                 height: h,
                             },
                         );
@@ -1484,6 +1499,8 @@ pub fn render_blocks_view(
     let has_comp_candidates = completion_enabled && !blocks.completion.items.is_empty();
     let has_output_sel = blocks.has_output_selection();
     let is_multiline_draft = input_state.read(cx).value().contains('\n');
+    let blocks_kb = crate::keybinds::resolve_blocks_keybinds();
+    let complete_is_plain_tab = blocks_kb.complete_is_plain_tab();
 
     let focus_accent = if sync_input {
         term_yellow()
@@ -1764,10 +1781,12 @@ pub fn render_blocks_view(
                         //   completions with ↑/↓, completes & executes.
                         // - `Escape`: dismisses the completion popup.
                         .capture_action(move |_: &IndentInline, window, cx| {
-                            if completion_enabled {
-                                on_accept_completion(window, cx);
+                            if complete_is_plain_tab {
+                                if completion_enabled {
+                                    on_accept_completion(window, cx);
+                                }
+                                cx.stop_propagation();
                             }
-                            cx.stop_propagation();
                         })
                         .capture_action(move |_: &MoveRight, window, cx| {
                             if completion_enabled && has_comp_candidates {
@@ -1815,9 +1834,10 @@ pub fn render_blocks_view(
                                 cx.stop_propagation();
                             }
                         })
-                        // Key-down fallback for Tab / Right (when unbound),
-                        // Cmd/Ctrl+F search, Ctrl+C / Ctrl+L, and Blocks block
-                        // shortcuts (Alt+↑/↓/Enter/R/C).
+                        // Key-down fallback for customizable Blocks shortcuts
+                        // (configured in Settings → Keybinds), Right-arrow
+                        // completion, Cmd/Ctrl+F search, Cmd/Ctrl+C output
+                        // selection copy, and Ctrl+C interrupt.
                         .capture_key_down(move |event: &KeyDownEvent, window, cx| {
                             let m = &event.keystroke.modifiers;
                             let is_primary_mod = if cfg!(target_os = "macos") {
@@ -1831,9 +1851,10 @@ pub fn render_blocks_view(
                                 cx.stop_propagation();
                                 return;
                             }
-                            if !m.control && !m.alt && !m.platform && !m.shift
-                                && event.keystroke.key.as_str() == "tab"
-                            {
+                            if crate::keybinds::BlocksKeybinds::matches(
+                                &blocks_kb.complete,
+                                &event.keystroke,
+                            ) {
                                 if completion_enabled
                                     && (comp_open_for_keys || has_comp_candidates)
                                 {
@@ -1862,35 +1883,59 @@ pub fn render_blocks_view(
                                     return;
                                 }
                             }
-                            if m.alt && !m.control && !m.platform && !m.shift {
-                                match event.keystroke.key.as_str() {
-                                    "up" => {
-                                        on_select_adj_block(-1, cx);
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                    "down" => {
-                                        on_select_adj_block(1, cx);
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                    "enter" => {
-                                        on_toggle_sel_block(cx);
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                    "r" => {
-                                        on_rerun_sel_block(cx);
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                    "c" => {
-                                        on_copy_sel_block(cx);
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                    _ => {}
-                                }
+                            if crate::keybinds::BlocksKeybinds::matches(
+                                &blocks_kb.select_prev,
+                                &event.keystroke,
+                            ) {
+                                on_select_adj_block(-1, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if crate::keybinds::BlocksKeybinds::matches(
+                                &blocks_kb.select_next,
+                                &event.keystroke,
+                            ) {
+                                on_select_adj_block(1, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if crate::keybinds::BlocksKeybinds::matches(
+                                &blocks_kb.toggle_block,
+                                &event.keystroke,
+                            ) {
+                                on_toggle_sel_block(cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if crate::keybinds::BlocksKeybinds::matches(
+                                &blocks_kb.rerun_block,
+                                &event.keystroke,
+                            ) {
+                                on_rerun_sel_block(cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if crate::keybinds::BlocksKeybinds::matches(
+                                &blocks_kb.copy_block,
+                                &event.keystroke,
+                            ) {
+                                on_copy_sel_block(cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if crate::keybinds::BlocksKeybinds::matches(
+                                &blocks_kb.clear,
+                                &event.keystroke,
+                            ) {
+                                on_clear_key(window, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
                             }
                             let is_copy_chord = if cfg!(target_os = "macos") {
                                 m.platform && !m.control && !m.alt && !m.shift
@@ -1906,20 +1951,16 @@ pub fn render_blocks_view(
                                 cx.stop_propagation();
                                 return;
                             }
-                            if m.control && !m.alt && !m.platform && !m.shift {
-                                match event.keystroke.key.as_str() {
-                                    "c" => {
-                                        let empty = input_for_keys.read(cx).value().is_empty();
-                                        if empty || has_running {
-                                            on_interrupt_key(cx);
-                                            cx.stop_propagation();
-                                        }
-                                    }
-                                    "l" => {
-                                        on_clear_key(window, cx);
-                                        cx.stop_propagation();
-                                    }
-                                    _ => {}
+                            if m.control
+                                && !m.alt
+                                && !m.platform
+                                && !m.shift
+                                && event.keystroke.key.as_str() == "c"
+                            {
+                                let empty = input_for_keys.read(cx).value().is_empty();
+                                if empty || has_running {
+                                    on_interrupt_key(cx);
+                                    cx.stop_propagation();
                                 }
                             }
                         })
@@ -1942,12 +1983,15 @@ pub fn render_blocks_view(
                                 .min_w_0()
                                 .overflow_hidden()
                                 .font_family(mono_family.clone())
-                                .child(
+                                .child(crate::clipboard::attach_textarea_paste(
                                     Textarea::new(input_state)
                                         .appearance(false)
                                         .bordered(false)
                                         .with_size(Size::Small),
-                                ),
+                                    input_state.clone(),
+                                    crate::clipboard::PasteContext::Shell,
+                                    None,
+                                )),
                         )
                         .child(
                             div()
@@ -2092,6 +2136,7 @@ fn render_command_block(
     block_hovered_link: Option<&HoveredOutputLink>,
     link_mod_held: bool,
     search: BlocksSearchState<'_>,
+    block_search_bar: Option<AnyElement>,
     render_cache: &mut HashMap<u64, CachedBlockOutput>,
     mono_family: &str,
     font_size: Pixels,
@@ -2129,14 +2174,17 @@ fn render_command_block(
     let header_hover_bg = rgba((surface_hover() << 8) | 0x66);
     let card_px = if multi_pane { px(10.0) } else { px(12.0) };
 
-    let filter_active = search.filter_only && !search.query.is_empty();
+    let is_search_target = search.target_block_id == Some(block_id);
+    let block_query = if is_search_target { search.query } else { "" };
+    let filter_active = is_search_target && search.filter_only && !block_query.is_empty();
+    let has_inline_search = is_search_target && block_search_bar.is_some();
 
     // Smooth expand/collapse presence (drives both output morph and subtle
-    // leading chevron rotation 0° → 90°). While line-filtering is active,
-    // keep matching blocks expanded so filtered lines are immediately visible.
+    // leading chevron rotation 0° → 90°). While per-block search is open on
+    // this block, keep it expanded so the inline search bar stays accessible.
     let expand_sample = Presence::new(
         ElementId::Name(format!("blocks-expand-{pane_id}-{block_id}").into()),
-        !block.collapsed || filter_active,
+        !block.collapsed || has_inline_search,
         duration_moderate(),
         EASE_FLUID,
     )
@@ -2198,7 +2246,7 @@ fn render_command_block(
             let mut matched: Vec<&BlockLine> = Vec::new();
             let mut total_matched = 0usize;
             for line in &block.lines {
-                if line_matches_query(line, search.query) {
+                if line_matches_query(line, block_query) {
                     total_matched += 1;
                     if matched.len() < MAX_RENDERED_LINES_PER_BLOCK {
                         matched.push(line);
@@ -2217,16 +2265,21 @@ fn render_command_block(
         };
 
     let line_h = f32::from(font_size) * 1.38;
+    let min_expanded_h = if has_inline_search {
+        MIN_SEARCH_OUTPUT_H
+    } else {
+        MIN_EXPANDED_OUTPUT_H
+    };
     let estimated_content_h = if filtered_refs.is_empty() {
-        COLLAPSED_SUMMARY_H
+        min_expanded_h
     } else {
         let extra = if truncated_count > 0 || filter_active {
             20.0
         } else {
             0.0
-        };
+        } + if has_inline_search { 30.0 } else { 0.0 };
         (filtered_refs.len() as f32 * line_h + 16.0 + extra)
-            .clamp(COLLAPSED_SUMMARY_H, 1200.0)
+            .clamp(min_expanded_h, 1200.0)
     };
 
     let collapsed_summary = |opacity: f32| {
@@ -2263,8 +2316,9 @@ fn render_command_block(
             div()
                 .w_full()
                 .min_w_0()
-                .h(px(COLLAPSED_SUMMARY_H))
+                .min_h(px(min_expanded_h))
                 .px_3()
+                .when(has_inline_search, |el| el.pt(px(36.0)).pb_2())
                 .flex()
                 .items_center()
                 .text_size(px(11.0))
@@ -2283,7 +2337,7 @@ fn render_command_block(
             } else {
                 fallback_cwd
             };
-            let filter_key = if filter_active { search.query } else { "" };
+            let filter_key = if filter_active { block_query } else { "" };
             let (full_text, raw_runs, links) = cached_block_output(
                 render_cache,
                 block.id,
@@ -2326,8 +2380,8 @@ fn render_command_block(
                     },
                 );
             }
-            if !search.query.is_empty() {
-                let match_ranges = find_case_insensitive_ranges(full_text.as_ref(), search.query);
+            if !block_query.is_empty() {
+                let match_ranges = find_case_insensitive_ranges(full_text.as_ref(), block_query);
                 let match_bg: Hsla = rgba((term_yellow() << 8) | 0x44).into();
                 let active_bg: Hsla = rgba((term_yellow() << 8) | 0xCC).into();
                 let active_fg: Hsla = rgb(0x111111).into();
@@ -2378,12 +2432,15 @@ fn render_command_block(
                 on_open_link,
             };
 
+            let pad_y = if multi_pane { px(6.0) } else { px(8.0) };
             let mut box_el = div()
                 .w_full()
                 .min_w_0()
+                .min_h(px(min_expanded_h))
                 .overflow_hidden()
                 .px(card_px)
-                .py(if multi_pane { px(6.0) } else { px(8.0) })
+                .pb(pad_y)
+                .pt(if has_inline_search { px(38.0) } else { pad_y })
                 .flex()
                 .flex_col()
                 .font_family(mono_family.to_string())
@@ -2429,10 +2486,25 @@ fn render_command_block(
 
         if expand_p >= 0.999 {
             div()
+                .relative()
                 .w_full()
                 .min_w_0()
+                .min_h(px(min_expanded_h))
                 .overflow_hidden()
                 .child(inner_output)
+                .when_some(block_search_bar, |el, bar| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_1p5()
+                            .right_2()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .occlude()
+                            .child(bar),
+                    )
+                })
                 .into_any_element()
         } else {
             let target_h =
@@ -2456,6 +2528,20 @@ fn render_command_block(
                         .opacity(content_opacity)
                         .child(inner_output),
                 )
+                .when_some(block_search_bar, |el, bar| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_1p5()
+                            .right_2()
+                            .opacity(content_opacity)
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .occlude()
+                            .child(bar),
+                    )
+                })
                 .when(summary_opacity > 0.001, |el| {
                     el.child(
                         div()
@@ -2516,10 +2602,10 @@ fn render_command_block(
                         .gap_2()
                         .cursor_pointer()
                         .with_transition(header_elem_id)
-                        .on_click(move |_e, _w, cx| {
+                        .on_click(move |_e, w, cx| {
                             cx.stop_propagation();
                             on_select_header(block_id, cx);
-                            on_toggle_collapse(block_id, cx);
+                            on_toggle_collapse(block_id, w, cx);
                         })
                         .transition_on_hover(
                             duration_fast(),

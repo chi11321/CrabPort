@@ -2,6 +2,7 @@ pub mod ai;
 pub mod app;
 pub mod app_state;
 pub mod assets;
+pub mod clipboard;
 pub mod color;
 pub mod components;
 pub mod keybinds;

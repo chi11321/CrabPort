@@ -1841,6 +1841,9 @@ impl SettingsWindow {
             .header(t!("window.settings.keybinds.section_shortcuts"))
             .desc(t!("window.settings.keybinds.shortcuts_desc"));
 
+        let mut blocks_shortcuts =
+            Section::new().header(t!("window.settings.blocks.section_shortcuts"));
+
         for rb in &bindings {
             // Skip non-configurable entries (Quit, Hide, Tab, etc.) — they
             // are still registered but not shown in the settings UI.
@@ -1952,54 +1955,15 @@ impl SettingsWindow {
                         ),
                 );
 
-            section = section.bare(row);
+            match rb.entry.category {
+                crate::keybinds::KeybindCategory::General => {
+                    section = section.bare(row);
+                }
+                crate::keybinds::KeybindCategory::Blocks => {
+                    blocks_shortcuts = blocks_shortcuts.bare(row);
+                }
+            }
         }
-
-        let blocks_shortcut_chip = |keys: &'static str| {
-            div()
-                .px_2p5()
-                .py_1()
-                .rounded(crate::motion::RADIUS_SM)
-                .bg(rgb(surface_hover()))
-                .border_1()
-                .border_color(rgb(border()))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(text_primary()))
-                .child(keys)
-        };
-
-        let blocks_shortcuts = Section::new()
-            .header(t!("window.settings.blocks.section_shortcuts"))
-            .desc(t!("window.settings.blocks.shortcuts_desc"))
-            .field(
-                t!("window.settings.blocks.shortcut_complete").to_string(),
-                blocks_shortcut_chip("Tab"),
-            )
-            .field(
-                t!("window.settings.blocks.shortcut_pick_run").to_string(),
-                blocks_shortcut_chip("↑ / ↓ + Enter"),
-            )
-            .field(
-                t!("window.settings.blocks.shortcut_nav_block").to_string(),
-                blocks_shortcut_chip("Alt + ↑ / ↓"),
-            )
-            .field(
-                t!("window.settings.blocks.shortcut_toggle_block").to_string(),
-                blocks_shortcut_chip("Alt + Enter"),
-            )
-            .field(
-                t!("window.settings.blocks.shortcut_rerun_block").to_string(),
-                blocks_shortcut_chip("Alt + R"),
-            )
-            .field(
-                t!("window.settings.blocks.shortcut_copy_block").to_string(),
-                blocks_shortcut_chip("Alt + C"),
-            )
-            .field(
-                t!("window.settings.blocks.shortcut_clear").to_string(),
-                blocks_shortcut_chip("Ctrl + L"),
-            );
 
         let reset_all = Section::new().field_with_desc(
             t!("window.settings.keybinds.reset_all").to_string(),

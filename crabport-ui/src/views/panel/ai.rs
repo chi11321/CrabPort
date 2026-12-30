@@ -658,6 +658,9 @@ pub struct AiPanel {
     /// Latest snapshotted roster of terminals in this tab, injected into the
     /// system prompt whenever 2+ panes are open.
     cached_terminals: Vec<TerminalDescriptor>,
+    /// Reserved hook for turning pasted clipboard images into local file paths
+    /// that the AI agent can inspect.
+    image_paste_resolver: Option<crate::clipboard::ImagePastePathResolver>,
     /// Context windows learned from the endpoints' `/models` responses,
     /// keyed `"{provider_id}|{model}"`. A missing entry falls back to
     /// [`FALLBACK_CONTEXT_WINDOW`].
@@ -729,6 +732,7 @@ impl AiPanel {
             agent: Agent::new(),
             tunnel_managers: HashMap::new(),
             cached_terminals: Vec::new(),
+            image_paste_resolver: None,
             model_windows: HashMap::new(),
             context_used: 0,
             compaction: None,
@@ -796,6 +800,26 @@ impl AiPanel {
         self.combo_search = None;
         self.combo_open = false;
         self.input_empty = true;
+    }
+
+    /// Rebind this parked AI panel to a freshly created `CrabportApp` instance
+    /// after reopening the macOS window from background.
+    pub fn rebind_app(
+        &mut self,
+        app: WeakEntity<crate::app::CrabportApp>,
+        registry_commands: async_channel::Sender<RegistryCommand>,
+    ) {
+        self.session.app = app;
+        self.session.registry_commands = registry_commands;
+    }
+
+    /// Install a resolver that converts pasted clipboard images into local file
+    /// paths so the AI agent can inspect pasted screenshots/images.
+    pub fn set_image_paste_resolver(
+        &mut self,
+        resolver: Option<crate::clipboard::ImagePastePathResolver>,
+    ) {
+        self.image_paste_resolver = resolver;
     }
 
     fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2552,12 +2576,17 @@ impl Render for AiPanel {
         // refinements run after that, so `h_full` (empty state only) makes
         // the editor take the whole input area instead of hugging its rows.
         let input_el: AnyElement = match &self.input {
-            Some(state) => Textarea::new(state)
-                .appearance(false)
-                .bordered(false)
-                .with_size(Size::XSmall)
-                .when(!has_conversation, |el| el.h_full())
-                .into_any_element(),
+            Some(state) => crate::clipboard::attach_textarea_paste(
+                Textarea::new(state)
+                    .appearance(false)
+                    .bordered(false)
+                    .with_size(Size::XSmall)
+                    .when(!has_conversation, |el| el.h_full()),
+                state.clone(),
+                crate::clipboard::PasteContext::AiChat,
+                self.image_paste_resolver.clone(),
+            )
+            .into_any_element(),
             None => div().into_any_element(),
         };
         // The input draws its own placeholder at the text origin (see

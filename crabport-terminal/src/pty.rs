@@ -1959,43 +1959,132 @@ const MAX_LOCAL_HISTORY: usize = 1000;
 /// Read the local user's shell history file and return its commands,
 /// most-recent-first.
 ///
-/// We pick the file based on `$SHELL` (zsh → `~/.zsh_history`, bash →
-/// `~/.bash_history`), falling back to whichever of those exists. This
-/// isn't perfectly accurate (the user might run a different shell inside
-/// the PTY than `$SHELL` claims), but it covers the common case.
+/// On Unix we check `$HISTFILE` first (if set), then pick based on `$SHELL`
+/// (zsh → `~/.zsh_history`, bash → `~/.bash_history`, fish →
+/// `~/.local/share/fish/fish_history`). Raw bytes are read and zsh-unmetafied
+/// before UTF-8 decoding so `~/.zsh_history` files containing CJK or non-ASCII
+/// characters (which zsh encodes with `0x83` meta prefixes) parse reliably
+/// instead of failing `fs::read_to_string`.
 ///
-/// On Windows there is no equivalent shell history file (PowerShell stores
-/// its history in a registry / module-specific location, and `cmd.exe` has
-/// none), so we return an empty list and rely on the session's own
-/// in-memory capture.
+/// On Windows we read PowerShell's PSReadLine `ConsoleHost_history.txt` when
+/// present.
 fn read_local_shell_history() -> Vec<String> {
     #[cfg(windows)]
     {
-        return Vec::new();
+        let Ok(appdata) = std::env::var("APPDATA") else {
+            return Vec::new();
+        };
+        let ps_hist = std::path::PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("PowerShell")
+            .join("PSReadLine")
+            .join("ConsoleHost_history.txt");
+        let Ok(bytes) = std::fs::read(&ps_hist) else {
+            return Vec::new();
+        };
+        let raw = String::from_utf8_lossy(&bytes);
+        let mut cmds: Vec<String> = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                cmds.push(trimmed.to_string());
+            }
+        }
+        cmds.reverse();
+        if cmds.len() > 1000 {
+            cmds.truncate(1000);
+        }
+        return cmds;
     }
     #[cfg(not(windows))]
     {
-        let home = match std::env::var("HOME") {
-            Ok(h) => std::path::PathBuf::from(h),
-            Err(_) => return Vec::new(),
-        };
-        let shell = std::env::var("SHELL").unwrap_or_default();
-        let candidates: Vec<std::path::PathBuf> = if shell.contains("zsh") {
-            vec![home.join(".zsh_history"), home.join(".bash_history")]
-        } else if shell.contains("bash") {
-            vec![home.join(".bash_history"), home.join(".zsh_history")]
-        } else {
-            // Unknown shell — try both, preferring whichever is larger.
-            vec![home.join(".zsh_history"), home.join(".bash_history")]
-        };
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(histfile) = std::env::var("HISTFILE") {
+            let trimmed = histfile.trim();
+            if !trimmed.is_empty() {
+                candidates.push(std::path::PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let home = std::path::PathBuf::from(home);
+            let shell = std::env::var("SHELL").unwrap_or_default();
+            if shell.contains("fish") {
+                candidates.push(home.join(".local/share/fish/fish_history"));
+                candidates.push(home.join(".zsh_history"));
+                candidates.push(home.join(".bash_history"));
+            } else if shell.contains("bash") {
+                candidates.push(home.join(".bash_history"));
+                candidates.push(home.join(".zsh_history"));
+                candidates.push(home.join(".local/share/fish/fish_history"));
+            } else {
+                candidates.push(home.join(".zsh_history"));
+                candidates.push(home.join(".bash_history"));
+                candidates.push(home.join(".local/share/fish/fish_history"));
+            }
+        }
 
         for path in &candidates {
-            if let Ok(contents) = std::fs::read_to_string(path) {
-                return parse_local_shell_history(&contents);
+            if let Ok(bytes) = std::fs::read(path) {
+                let is_fish = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "fish_history");
+                if is_fish {
+                    let raw = String::from_utf8_lossy(&bytes);
+                    return parse_fish_shell_history(&raw);
+                }
+                let decoded = unmetafy_zsh_bytes(&bytes);
+                let raw = String::from_utf8_lossy(&decoded);
+                return parse_local_shell_history(&raw);
             }
         }
         Vec::new()
     }
+}
+
+/// Undo zsh's `metafy()` byte escaping (`0x83` followed by `b` → `b ^ 0x20`).
+///
+/// Zsh writes metafied bytes into `~/.zsh_history` whenever a command contains
+/// UTF-8 sequences with bytes in `0x83..=0x9d` (common in CJK text). Plain
+/// `fs::read_to_string` rejects those bytes as invalid UTF-8 and drops the
+/// entire history file. For non-zsh files (plain UTF-8), `0x83` only occurs as
+/// a UTF-8 continuation byte when preceded by a multi-byte lead byte — so we
+/// only decode `0x83` when the input actually contains invalid UTF-8.
+#[cfg(not(windows))]
+fn unmetafy_zsh_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if std::str::from_utf8(bytes).is_ok() {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x83 && i + 1 < bytes.len() {
+            out.push(bytes[i + 1] ^ 0x20);
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Parse fish shell's YAML-like `fish_history` (`- cmd: <command>`).
+#[cfg(not(windows))]
+fn parse_fish_shell_history(raw: &str) -> Vec<String> {
+    let mut cmds: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("- cmd: ") {
+            let unescaped = rest.replace("\\n", "\n").replace("\\\\", "\\");
+            push_local_cmd(&mut cmds, unescaped);
+        }
+    }
+    cmds.reverse();
+    if cmds.len() > MAX_LOCAL_HISTORY {
+        cmds.truncate(MAX_LOCAL_HISTORY);
+    }
+    cmds
 }
 
 /// Parse the contents of a local shell history file. Same logic as the
