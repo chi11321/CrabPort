@@ -67,6 +67,8 @@ pub struct Tabs {
     id: ElementId,
     style: StyleRefinement,
     ctrl_style: StyleRefinement,
+    ctrl_height: Option<Pixels>,
+    compact: bool,
     panes: Vec<TabPane>,
     active: usize,
     on_change: Option<std::rc::Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
@@ -84,6 +86,8 @@ impl Tabs {
             id: id.into(),
             style: Default::default(),
             ctrl_style: Default::default(),
+            ctrl_height: None,
+            compact: false,
             panes: Vec::new(),
             active: 0,
             on_change: None,
@@ -108,6 +112,24 @@ impl Tabs {
     /// Apply custom styles to the internal SegmentedControl (tab bar).
     pub fn ctrl_style(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
         self.ctrl_style = f(self.ctrl_style);
+        self
+    }
+
+    /// Set a custom width on the internal SegmentedControl bar.
+    pub fn ctrl_width(mut self, width: impl Into<Length>) -> Self {
+        self.ctrl_style.size.width = Some(width.into());
+        self
+    }
+
+    /// Set a custom inner tab height on the internal SegmentedControl bar.
+    pub fn ctrl_height(mut self, height: Pixels) -> Self {
+        self.ctrl_height = Some(height);
+        self
+    }
+
+    /// Enable compact sizing (denser typography & icons) for the tab bar.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
 
@@ -163,6 +185,12 @@ impl RenderOnce for Tabs {
         let mut ctrl = SegmentedControl::new(ElementId::Name(format!("{}-ctrl", self.id).into()))
             .active(active)
             .flex_shrink_0();
+        if self.compact {
+            ctrl = ctrl.compact();
+        }
+        if let Some(h) = self.ctrl_height {
+            ctrl = ctrl.tab_height(h);
+        }
         ctrl.style().refine(&self.ctrl_style);
 
         let track_id = ElementId::Name(format!("{}-slide-track", self.id).into());

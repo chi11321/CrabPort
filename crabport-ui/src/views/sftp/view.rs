@@ -239,7 +239,7 @@ impl SftpTabView {
             panel.local_entries.shrink_to_fit();
             panel.clear_interaction();
             if let Some(term) = panel.host.terminal() {
-                term.update(cx, |v, _| v.prepare_for_background());
+                term.update(cx, |v, cx| v.prepare_for_background(cx));
             }
         }
     }

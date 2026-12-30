@@ -718,27 +718,14 @@ impl CrabportApp {
         Some((tree.active_pane, panes))
     }
 
-    /// The AI panel bound to `tab_id`, created on first use.
-    ///
-    /// Panels are per terminal tab: one conversation spans all split panes
-    /// inside the tab so the AI agent can inspect and drive every connected
-    /// terminal in that window. Returns `None` for non-terminal tabs.
-    pub fn ai_panel_for(
-        &mut self,
+    /// Build a fresh [`AiSession`] bound to `tab_id` with a live
+    /// registry-command drain task on the UI thread. Shared by the right-hand
+    /// AI panel, restored panels, and inline Blocks `/agent` blocks.
+    pub(crate) fn make_ai_session_for_tab(
+        &self,
         tab_id: u64,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<crate::views::panel::ai::AiPanel>> {
-        if let Some(panel) = self.ai_panels.get(&tab_id) {
-            return Some(panel.clone());
-        }
-        if !self.split_trees.contains_key(&tab_id) {
-            return None;
-        }
-        // Registry-tunnel mutations an agent tool asks for are drained here,
-        // on the UI thread: the registry itself is context-free, but starting
-        // / stopping / deleting a config goes through the app's own methods,
-        // which own the store and notify the Tunnels page. The task exits when
-        // the panel drops the sender.
+    ) -> crate::views::panel::ai::AiSession {
         let (registry_commands, command_rx) = async_channel::unbounded();
         let app = cx.entity().downgrade();
         let app_for_session = app.clone();
@@ -755,12 +742,31 @@ impl CrabportApp {
             }
         })
         .detach();
-        let session = crate::views::panel::ai::AiSession {
+        crate::views::panel::ai::AiSession {
             tab_id,
             app: app_for_session,
             tunnels: self.app_ctx.tunnels.clone(),
             registry_commands,
-        };
+        }
+    }
+
+    /// The AI panel bound to `tab_id`, created on first use.
+    ///
+    /// Panels are per terminal tab: one conversation spans all split panes
+    /// inside the tab so the AI agent can inspect and drive every connected
+    /// terminal in that window. Returns `None` for non-terminal tabs.
+    pub fn ai_panel_for(
+        &mut self,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::views::panel::ai::AiPanel>> {
+        if let Some(panel) = self.ai_panels.get(&tab_id) {
+            return Some(panel.clone());
+        }
+        if !self.split_trees.contains_key(&tab_id) {
+            return None;
+        }
+        let session = self.make_ai_session_for_tab(tab_id, cx);
         let panel = cx.new(|_cx| crate::views::panel::ai::AiPanel::new(session));
         self.ai_panels.insert(tab_id, panel.clone());
         Some(panel)
@@ -1805,9 +1811,11 @@ impl CrabportApp {
         let app_handle3 = cx.entity().downgrade();
         let app_handle4 = cx.entity().downgrade();
         let app_handle5 = cx.entity().downgrade();
+        let app_handle7 = cx.entity().downgrade();
         let view_id_for_focus = view.entity_id();
         let view_id_for_ctx = view.entity_id();
         let view_id_for_input = view.entity_id();
+        let view_id_for_agent = view.entity_id();
         view.update(cx, |v, _cx| {
             v.set_on_focused(move |pane_id, cx| {
                 let _ = app_handle.update(cx, |app, cx| {
@@ -1855,6 +1863,16 @@ impl CrabportApp {
                         app.broadcast_blocks_sync(view_id_for_input, &msg, window, cx);
                     });
                 });
+            });
+            v.set_ai_session_factory(move |cx| {
+                app_handle7
+                    .update(cx, |app, cx| {
+                        let pane_id = app.resolve_pane_id(view_id_for_agent)?;
+                        let tab_id = app.tab_id_for_pane(pane_id)?;
+                        Some(app.make_ai_session_for_tab(tab_id, cx))
+                    })
+                    .ok()
+                    .flatten()
             });
             // Right-click inside the terminal pane surfaces a
             // Copy/Paste/Select-All context menu. Resolve the real pane_id
@@ -1905,6 +1923,10 @@ impl CrabportApp {
                 self.wire_sftp_transfer_toasts(&view, cx);
             }
             self.register_pane_focus_callback(&view, cx);
+            if view.read_with(cx, |v, _| v.has_block_agents()) {
+                let session = self.make_ai_session_for_tab(tab_id, cx);
+                view.update(cx, |v, cx| v.rebind_block_agents(session, cx));
+            }
         }
 
         // Rebind every parked `AiPanel` to the new `CrabportApp` handle and
