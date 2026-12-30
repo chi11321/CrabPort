@@ -18,7 +18,6 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::presence::Presence;
 use gpui_component::input::InputState;
-use rust_i18n::t;
 use std::rc::Rc;
 
 use crate::color::*;
@@ -28,7 +27,7 @@ use crate::motion::{
 };
 
 /// Disclosure chevron driven by [`Presence`] so its 90° rotation stays
-/// synchronized with [`crate::components::list_row::collapsible_group_body`],
+/// synchronized with [`crate::components::card_grid::AnimatedGroupList`],
 /// reverses cleanly mid-flight, and never plays a spurious rotation on initial
 /// mount.
 #[derive(IntoElement)]
@@ -64,7 +63,6 @@ impl RenderOnce for AnimatedChevron {
 /// - `group_id` — the numeric id of the group (used in element ids). For
 ///   the virtual Favorites group, pass `0`.
 /// - `name` — display name.
-/// - `member_count` — how many items are in the group.
 /// - `is_collapsed` — whether the group body is currently collapsed.
 /// - `favorite` — whether the group is starred (only meaningful for real
 ///   groups; ignored when `is_favorites_virtual`).
@@ -87,7 +85,6 @@ pub fn group_header(
     id_prefix: &str,
     group_id: i64,
     name: impl Into<SharedString>,
-    member_count: usize,
     is_collapsed: bool,
     favorite: bool,
     is_favorites_virtual: bool,
@@ -194,21 +191,6 @@ pub fn group_header(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(text_primary()))
                     .child(name),
-            )
-        })
-        // Member count pill — hidden while renaming.
-        .when(!is_renaming, |el| {
-            el.child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(rgb(surface_hover()))
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .text_xs()
-                    .text_color(rgb(text_muted()))
-                    .child(t!("groups.member_count", count = member_count).to_string()),
             )
         })
         // Favorite star toggle (far right). Only for real groups — the

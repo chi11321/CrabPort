@@ -29,8 +29,10 @@ use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
 use crate::components::dialog::AlertController;
+use crate::components::card_grid::{
+    AnimatedCardItem, AnimatedGroupList, CardDragCallbacks, CardDragVisual, GroupSectionSpec,
+};
 use crate::components::group_header::group_header;
-use crate::components::list_row::{AnimatedCardItem, AnimatedGroupList, GroupSectionSpec};
 use crate::views::group_rename::GroupRenameView;
 
 /// Visual variant for top-right page header action buttons shared across
@@ -210,6 +212,25 @@ pub trait GroupedListView: GroupRenameView + Render + Sized + 'static {
         cx: &mut Context<Self>,
     ) -> AnyElement;
 
+    /// Visual snapshot used for the floating drag card and live drop preview.
+    fn drag_visual(&self, item: &Self::Item) -> CardDragVisual;
+
+    /// Persist moving `item_id` into `group_id` (`None` = ungrouped).
+    fn set_item_group(
+        app: &mut crate::app::CrabportApp,
+        item_id: i64,
+        group_id: Option<i64>,
+        cx: &mut Context<crate::app::CrabportApp>,
+    );
+
+    /// Persist toggling favorite for `item_id` (invoked when dropping a
+    /// non-favorite card into the virtual Favorites section).
+    fn toggle_item_favorite(
+        app: &mut crate::app::CrabportApp,
+        item_id: i64,
+        cx: &mut Context<crate::app::CrabportApp>,
+    );
+
     /// Optional form overlay rendered on top of the list.
     fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement>;
 }
@@ -237,7 +258,10 @@ fn rows_for<V: GroupedListView>(
             );
             AnimatedCardItem {
                 item_id: id,
+                source_group_id: V::item_group_id(item),
+                is_favorite: V::item_favorite(item),
                 is_favorite_copy,
+                drag_visual: view.drag_visual(item),
                 element,
             }
         })
@@ -371,23 +395,24 @@ pub fn render_grouped_list<V: GroupedListView>(
     // hot render frames (hover glow, smooth scroll) never lock SQLite.
     let groups = AppState::groups(V::GROUP_KIND, cx);
 
+    // Sort all items uniformly by `V::cmp_ungrouped` so toggling the star on
+    // any card never shifts its resting slot inside Ungrouped or its real group.
+    let mut ranked_items = items.clone();
+    ranked_items.sort_by(V::cmp_ungrouped);
+
     // Partition items: ungrouped first, then one bucket per group.
-    // Re-sort ungrouped items without the store's `favorite DESC` prefix so
-    // toggling the star on an ungrouped item never shifts its card position
-    // (starred items already appear in the dedicated Favorites section).
     let mut ungrouped: Vec<V::Item> = Vec::new();
     let mut grouped: HashMap<i64, Vec<V::Item>> = HashMap::new();
-    for item in &items {
+    for item in &ranked_items {
         match V::item_group_id(item) {
             Some(gid) => grouped.entry(gid).or_default().push(item.clone()),
             None => ungrouped.push(item.clone()),
         }
     }
-    ungrouped.sort_by(V::cmp_ungrouped);
 
     // Favorites bucket: every starred item, regardless of group. This is a
     // *virtual* group — the items still appear in their real groups below.
-    let favorites: Vec<V::Item> = items
+    let favorites: Vec<V::Item> = ranked_items
         .iter()
         .filter(|i| V::item_favorite(i))
         .cloned()
@@ -397,13 +422,13 @@ pub fn render_grouped_list<V: GroupedListView>(
     // --- Ungrouped rows ---
     let ungrouped_rows = rows_for(view, cx, &ungrouped, hovered, menu_row, false);
 
-    // --- Virtual Favorites section ---
-    let favorites_section: Option<GroupSectionSpec> = (!favorites.is_empty()).then(|| {
+    // --- Virtual Favorites section (header always built so dragging can reveal
+    // it smoothly even when 0 items are currently starred) ---
+    let favorites_section = {
         let header = group_header(
             V::ID_PREFIX,
             FAVORITES_GROUP_ID,
             t!("groups.favorites").to_string(),
-            favorites.len(),
             favorites_collapsed,
             false,
             true,
@@ -419,24 +444,21 @@ pub fn render_grouped_list<V: GroupedListView>(
             group_id: FAVORITES_GROUP_ID,
             expanded: !favorites_collapsed,
             compact_gap: false,
+            hide_when_empty: false,
             header,
             rows,
         }
-    });
+    };
 
     // --- One section per real group: header + animated body ---
     let mut group_sections: Vec<GroupSectionSpec> = Vec::new();
     for g in groups.iter() {
         let members = grouped.remove(&g.id).unwrap_or_default();
-        if V::SKIP_EMPTY_GROUPS && members.is_empty() {
-            continue;
-        }
         let is_collapsed = collapsed.contains(&g.id);
         let header = group_header(
             V::ID_PREFIX,
             g.id,
             g.name.clone(),
-            members.len(),
             is_collapsed,
             g.favorite,
             false,
@@ -464,10 +486,34 @@ pub fn render_grouped_list<V: GroupedListView>(
             group_id: g.id,
             expanded: !is_collapsed,
             compact_gap: V::WRAP_SECTIONS,
+            hide_when_empty: V::SKIP_EMPTY_GROUPS,
             header,
             rows,
         });
     }
+
+    let drag_callbacks = {
+        let app_group = view.app_entity();
+        let app_fav = view.app_entity();
+        CardDragCallbacks {
+            on_set_group: Rc::new(move |item_id, group_id, cx| {
+                if let Some(ref app) = app_group {
+                    app.update(cx, |app, cx| {
+                        V::set_item_group(app, item_id, group_id, cx);
+                    });
+                }
+            }),
+            on_set_favorite: Rc::new(move |item_id, _favorite, cx| {
+                if let Some(ref app) = app_fav {
+                    app.update(cx, |app, cx| {
+                        V::toggle_item_favorite(app, item_id, cx);
+                    });
+                }
+            }),
+        }
+    };
+    let ungrouped_key = format!("{}.ungrouped", V::MENU_NS);
+    let ungrouped_label: SharedString = t!(&ungrouped_key).to_string().into();
 
     let overlay = view.render_overlay(cx);
 
@@ -555,8 +601,11 @@ pub fn render_grouped_list<V: GroupedListView>(
                             AnimatedGroupList {
                                 id_prefix: V::ID_PREFIX,
                                 favorites_group_id: FAVORITES_GROUP_ID,
+                                ungrouped_label,
                                 card_min_width: V::CARD_MIN_WIDTH,
                                 card_max_width: V::CARD_MAX_WIDTH,
+                                fallback_card_height: V::ROW_HEIGHT,
+                                drag_callbacks,
                                 ungrouped: ungrouped_rows,
                                 favorites: favorites_section,
                                 groups: group_sections,
