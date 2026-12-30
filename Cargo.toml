@@ -113,6 +113,6 @@ gpui_sum_tree = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0"
 # we intentionally do NOT set `[package.metadata.bundle].version` so there
 # is nothing to keep in sync. Bumping a release only touches this one line.
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100"

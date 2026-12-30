@@ -150,6 +150,9 @@ pub struct StyledInput {
     /// Optional override for the input text size (default inherits from
     /// `gpui-component` Input, which is `text_sm` for `Size::Medium`).
     input_size: Option<Size>,
+    /// Reserved hook for converting pasted clipboard images into local file
+    /// paths (e.g. for AI attachment inputs).
+    image_paste_resolver: Option<crate::clipboard::ImagePastePathResolver>,
 }
 
 impl StyledInput {
@@ -169,7 +172,17 @@ impl StyledInput {
             height: px(32.0),
             multi_line,
             input_size: None,
+            image_paste_resolver: None,
         }
+    }
+
+    /// Attach a reserved clipboard image-to-path resolver for this input.
+    pub fn on_image_paste(
+        mut self,
+        resolver: crate::clipboard::ImagePastePathResolver,
+    ) -> Self {
+        self.image_paste_resolver = Some(resolver);
+        self
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -323,6 +336,7 @@ impl RenderOnce for StyledInput {
         // overridden by the hover callback.
         // ------------------------------------------------------------------
         let state = self.state.clone();
+        let image_resolver = self.image_paste_resolver;
 
         let shell = div()
             .id(shell_id.clone())
@@ -362,20 +376,30 @@ impl RenderOnce for StyledInput {
                     .flex()
                     .when_else(multi_line, |el| el.items_start(), |el| el.items_center())
                     .child(match &state {
-                        StyledInputState::Single(state) => Input::new(state)
-                            .appearance(false)
-                            .bordered(false)
-                            .disabled(input_disabled)
-                            .when_some(input_size, |input, size| input.with_size(size))
-                            .when(multi_line, |input| input.h_full())
-                            .into_any_element(),
-                        StyledInputState::Multi(state) => Textarea::new(state)
-                            .appearance(false)
-                            .bordered(false)
-                            .disabled(input_disabled)
-                            .when_some(input_size, |input, size| input.with_size(size))
-                            .h_full()
-                            .into_any_element(),
+                        StyledInputState::Single(state) => crate::clipboard::attach_input_paste(
+                            Input::new(state)
+                                .appearance(false)
+                                .bordered(false)
+                                .disabled(input_disabled)
+                                .when_some(input_size, |input, size| input.with_size(size))
+                                .when(multi_line, |input| input.h_full()),
+                            state.clone(),
+                            crate::clipboard::PasteContext::SingleLineInput,
+                            image_resolver,
+                        )
+                        .into_any_element(),
+                        StyledInputState::Multi(state) => crate::clipboard::attach_textarea_paste(
+                            Textarea::new(state)
+                                .appearance(false)
+                                .bordered(false)
+                                .disabled(input_disabled)
+                                .when_some(input_size, |input, size| input.with_size(size))
+                                .h_full(),
+                            state.clone(),
+                            crate::clipboard::PasteContext::MultiLineInput,
+                            image_resolver,
+                        )
+                        .into_any_element(),
                     }),
             )
             .when_some(suffix_el, |el, s| el.child(s));

@@ -10,7 +10,7 @@ crabport-sftp = { path = "../crabport-sftp" }
 crabport-core = { path = "../crabport-core" }
 crabport-proxy = { path = "../crabport-proxy" }
 crabport-tunnel = { path = "../crabport-tunnel" }
-russh = "0.45"
+russh = "0.65.1"
 secrecy = "0.10"
 zeroize = "1"
 async-broadcast = "0.7"

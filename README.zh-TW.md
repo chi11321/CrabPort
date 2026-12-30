@@ -5,7 +5,7 @@
 
 <p align="center">
   <a href="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml"><img alt="CI" src="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml/badge.svg?branch=dev"></a>
-  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.0-6366f1.svg"></a>
+  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.1-6366f1.svg"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg">
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.100%2B-orange.svg">
@@ -41,7 +41,7 @@
        alt="CrabPort v0.2 功能總覽">
 </p>
 
-- **Blocks 模式與智慧補全**：每個指令與 ANSI 輸出各自成塊，支援折疊、虛擬捲動渲染與全螢幕 TUI（`vim`、`htop`、`tmux`）自動切換；補全整合歷史記錄、**程式碼片段**、TOML 規格與 `tldr-pages`、本機 `PATH` 與本地／遠端目錄，支援 `Tab` / `→` 連續補全、`⌘/Ctrl+點擊`開啟本機檔案或資料夾，以及 `⌘/Ctrl+F` 僅顯示符合行過濾。
+- **Blocks 模式、內聯 `/agent` 與智慧補全**：每個指令與 ANSI 輸出各自成塊，支援塊級＋行級雙層虛擬捲動（完整呈現長輸出不截斷）、底部自動跟隨、自訂 Blocks 快捷鍵、檔案路徑貼上與全螢幕 TUI 自動切換；於命令列輸入 `/agent` 即可在單一區塊內進行多輪對話、工具審批與上下文區塊挑選；補全整合歷史記錄、**程式碼片段**、TOML/`tldr-pages`、本機 `PATH` 與本地／遠端目錄，並支援 `⌘/Ctrl+點擊`開啟檔案與 `⌘/Ctrl+F` 塊內搜尋過濾。
 - **多窗格分割與同步輸入**：可將分頁拖曳至終端上下左右四邊即時分割、跨分頁合併／拆出與 FLIP 緩動重排；啟用 **Sync Input** 可同時將輸入廣播至同一分頁的所有窗格。
 - **審批式多窗格 AI Agent**：每個終端分頁內建 `crabport-agent`，可同時檢視並操作所有分割窗格，每次工具呼叫均需使用者確認（亦可於「設定 → AI」依個別工具調整為詢問／允許／拒絕）。
 - **SFTP 傳輸中心、SSH 通道與受信任主機**：支援按任務暫停／取消、Shift 範圍選取、Local/Remote/Dynamic 通道管理與 Known Hosts 金鑰管理。

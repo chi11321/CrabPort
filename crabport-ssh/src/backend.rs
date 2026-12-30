@@ -20,7 +20,7 @@ use crabport_terminal::terminal::{BackendEvent, RemoteMetrics, RemoteStatus};
 use crate::crabport_tunnel::CrabPortTunnel;
 use crate::handler::SshHandler;
 use crate::jump::{JumpChainGuard, connect_through_jumps};
-use crate::keys::decode_private_key;
+use crate::keys::{decode_private_key, private_key_for_auth};
 use crate::known_hosts::KnownHosts;
 use crate::monitor::monitor_loop;
 use crate::session::SshConnectionInfo;
@@ -287,16 +287,17 @@ impl SshBackend {
                     }
                 };
 
+                let key_with_hash = private_key_for_auth(&sh, key_pair).await;
                 let auth_result = sh
-                    .authenticate_publickey(&info.username, Arc::new(key_pair))
+                    .authenticate_publickey(&info.username, key_with_hash)
                     .await;
 
                 tracing::info!("SSH: publickey auth result = {:?}", auth_result);
                 match auth_result {
-                    Ok(true) => {
+                    Ok(client::AuthResult::Success) => {
                         on_status2("Public key authentication succeeded".into());
                     }
-                    Ok(false) => {
+                    Ok(client::AuthResult::Failure { .. }) => {
                         tracing::error!("SSH: key auth rejected");
                         {
                             let mut m = monitor2.write();
@@ -330,11 +331,11 @@ impl SshBackend {
                     .authenticate_password(&info.username, info.password.expose_secret())
                     .await
                 {
-                    Ok(true) => {
+                    Ok(client::AuthResult::Success) => {
                         tracing::info!("SSH: password auth succeeded");
                         on_status2("Password authentication succeeded".into());
                     }
-                    Ok(false) => {
+                    Ok(client::AuthResult::Failure { .. }) => {
                         tracing::error!("SSH: password auth rejected");
                         {
                             let mut m = monitor2.write();

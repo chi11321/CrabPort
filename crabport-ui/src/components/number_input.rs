@@ -294,14 +294,17 @@ impl RenderOnce for StyledNumberInput {
                     .items_center()
                     .justify_center()
                     .font_family(crate::components::list_row::mono_font())
-                    .child(
+                    .child(crate::clipboard::attach_input_paste(
                         Input::new(&state)
                             .appearance(false)
                             .bordered(false)
                             .disabled(disabled)
                             .text_sm()
                             .text_center(),
-                    ),
+                        state.clone(),
+                        crate::clipboard::PasteContext::SingleLineInput,
+                        None,
+                    )),
             )
             .child(plus_btn);
 

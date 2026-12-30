@@ -1,0 +1,127 @@
+name: Auto-Rerun Failed Jobs
+
+# Automatically retries failed jobs on `dev` and `release` when GitHub's hosted
+# runners suffer transient issues (e.g. macOS runner unavailability, queue
+# timeouts, runner communication loss, or network/setup step hiccups).
+#
+# Safeguards:
+#   - Only re-runs the failed jobs (`rerun-failed-jobs`), never the whole matrix.
+#   - Caps automatic retries at 2 (`run_attempt <= 2`, max 3 total attempts).
+#   - Waits 60s before re-triggering so overloaded runner pools can recover.
+#   - On `dev`, skips retry if a build or test step itself failed cleanly (real
+#     compile/test errors shouldn't burn CI minutes).
+
+on:
+  workflow_run:
+    workflows: ["dev", "release"]
+    types:
+      - completed
+
+permissions:
+  actions: write
+
+concurrency:
+  group: auto-rerun-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun-failed:
+    name: Evaluate and rerun failed jobs
+    runs-on: ubuntu-latest
+    if: >
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'timed_out') &&
+      github.event.workflow_run.run_attempt <= 2
+
+    steps:
+      - name: Check failure cause and rerun failed jobs
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+            const run_id = run.id;
+            const attempt_number = run.run_attempt;
+
+            const jobs = await github.paginate(
+              github.rest.actions.listJobsForWorkflowRunAttempt,
+              { owner, repo, run_id, attempt_number }
+            );
+
+            const failedJobs = jobs.filter(
+              (job) => job.conclusion === 'failure' || job.conclusion === 'timed_out'
+            );
+
+            core.info(
+              `Workflow "${run.name}" run #${run_id} (attempt ${attempt_number}) ` +
+              `ended with "${run.conclusion}". Failed jobs: ${
+                failedJobs.map((j) => `${j.name} (${j.conclusion})`).join(', ') || 'none listed'
+              }`
+            );
+
+            const transientSteps = [
+              'Set up job',
+              'Checkout',
+              'Install Rust toolchain',
+              'Install cargo-bundle',
+              'Install Linux system dependencies',
+              'Cache cargo registry + target',
+              'Upload artifact',
+              'Upload to GitHub Release',
+            ];
+
+            let shouldRetry = false;
+            let reason = '';
+
+            if (run.name === 'release') {
+              // Release tags are cut from tested commits; always retry transient failures.
+              shouldRetry = true;
+              reason = 'release workflow failed';
+            } else if (failedJobs.length === 0) {
+              // Workflow failed/timed out before jobs reported status (queue/startup failure).
+              shouldRetry = true;
+              reason = 'workflow failed without individual job failures (runner/startup issue)';
+            } else {
+              const allTransient = failedJobs.every((job) => {
+                if (job.conclusion === 'timed_out') return true;
+                const hardFailedSteps = (job.steps || []).filter(
+                  (step) => step.conclusion === 'failure'
+                );
+                // Runner lost communication / killed mid-job typically leaves no `failure` step.
+                if (hardFailedSteps.length === 0) return true;
+                return hardFailedSteps.every((step) =>
+                  transientSteps.some((name) => step.name.includes(name))
+                );
+              });
+
+              if (allTransient) {
+                shouldRetry = true;
+                reason = 'all failed jobs look like runner/setup/network issues';
+              } else {
+                const detail = failedJobs
+                  .map((job) => {
+                    const steps = (job.steps || [])
+                      .filter((s) => s.conclusion === 'failure')
+                      .map((s) => s.name)
+                      .join(', ');
+                    return `${job.name}: [${steps || job.conclusion}]`;
+                  })
+                  .join('; ');
+                reason = `non-transient build/test failure (${detail})`;
+              }
+            }
+
+            if (!shouldRetry) {
+              core.info(`Skipping auto-rerun: ${reason}.`);
+              return;
+            }
+
+            core.info(`Will rerun failed jobs (${reason}). Waiting 60s before retry...`);
+            await new Promise((resolve) => setTimeout(resolve, 60_000));
+
+            await github.rest.actions.reRunWorkflowFailedJobs({
+              owner,
+              repo,
+              run_id,
+            });
+            core.info(`Triggered rerun-failed-jobs for run #${run_id}.`);

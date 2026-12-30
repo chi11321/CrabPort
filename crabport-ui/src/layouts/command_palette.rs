@@ -83,7 +83,7 @@ pub struct CommandView {
     search_query: String,
     hosts: Vec<ConnectionHost>,
     on_close: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
-    on_select_host: Option<Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
+    on_select_host: Option<Rc<dyn Fn(i64, &mut Window, &mut App) + 'static>>,
     on_new_connection: Option<Rc<dyn Fn(ConnectionType, &mut Window, &mut App) + 'static>>,
 }
 
@@ -151,7 +151,7 @@ impl CommandView {
         self.on_close = Some(Rc::new(f));
     }
 
-    pub fn set_on_select_host(&mut self, f: impl Fn(usize, &mut Window, &mut App) + 'static) {
+    pub fn set_on_select_host(&mut self, f: impl Fn(i64, &mut Window, &mut App) + 'static) {
         self.on_select_host = Some(Rc::new(f));
     }
 
@@ -218,16 +218,21 @@ fn render_search_bar(search_state: Option<&Entity<InputState>>, is_open: bool) -
     // keeps blinking / receiving keystrokes through the hidden layer.
     if is_open {
         if let Some(state) = search_state {
-            gpui_component::input::Input::new(state)
-                .prefix(
-                    svg()
-                        .path("icons/search.svg")
-                        .size_4()
-                        .text_color(rgb(text_muted())),
-                )
-                .appearance(false)
-                .bordered(false)
-                .into_any_element()
+            crate::clipboard::attach_input_paste(
+                gpui_component::input::Input::new(state)
+                    .prefix(
+                        svg()
+                            .path("icons/search.svg")
+                            .size_4()
+                            .text_color(rgb(text_muted())),
+                    )
+                    .appearance(false)
+                    .bordered(false),
+                state.clone(),
+                crate::clipboard::PasteContext::SingleLineInput,
+                None,
+            )
+            .into_any_element()
         } else {
             placeholder_search_bar()
         }
@@ -298,7 +303,7 @@ fn render_dialog(
     hosts: Vec<ConnectionHost>,
     query: String,
     on_close: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
-    on_select_host: Option<Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
+    on_select_host: Option<Rc<dyn Fn(i64, &mut Window, &mut App) + 'static>>,
     on_new_connection: Option<Rc<dyn Fn(ConnectionType, &mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
     let dialog_id = ElementId::Name("command-dialog".into());
@@ -367,7 +372,7 @@ fn render_hosts_list(
     hosts: Vec<ConnectionHost>,
     query: String,
     is_open: bool,
-    on_select_host: Option<Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
+    on_select_host: Option<Rc<dyn Fn(i64, &mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
     // Live-filter sessions by the current search query. Case-insensitive
     // match on name / host / username. Empty query shows all (capped at 5
@@ -388,11 +393,12 @@ fn render_hosts_list(
 
     div().when(!filtered.is_empty(), |el| {
         el.child(group_label(t!("sidebar.sessions")))
-            .children(filtered.into_iter().enumerate().map(|(i, host)| {
+            .children(filtered.into_iter().map(|host| {
                 let on_select = on_select_host.clone();
+                let host_id = host.id;
                 let is_favorite = host.favorite;
                 command_item(
-                    ElementId::Name(format!("cmd-host-{i}").into()),
+                    ElementId::Name(format!("cmd-host-{host_id}").into()),
                     "icons/server.svg",
                     host.name.clone(),
                     Some(format!("{}@{}:{}", host.username, host.host, host.port)),
@@ -400,7 +406,7 @@ fn render_hosts_list(
                     is_favorite,
                     move |w, cx| {
                         if let Some(ref cb) = on_select {
-                            cb(i, w, cx);
+                            cb(host_id, w, cx);
                         }
                     },
                 )

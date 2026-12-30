@@ -33,8 +33,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use async_broadcast::Receiver;
 use gpui::prelude::FluentBuilder;
@@ -69,7 +71,7 @@ use crate::views::tunnels::TunnelRegistry;
 
 /// The user's decision on one tool call.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ToolDecision {
+pub(crate) enum ToolDecision {
     /// Waiting for the user; the turn does not continue until it is resolved.
     Pending,
     Allowed,
@@ -105,7 +107,7 @@ pub(crate) fn tool_title(name: &str) -> String {
 /// The card's accent color per tool: blue for reads, yellow for anything
 /// that runs a command, hits the network or moves files, magenta for tunnel
 /// lifecycle, muted for the unknown.
-fn tool_accent(name: &str) -> u32 {
+pub(crate) fn tool_accent(name: &str) -> u32 {
     match ToolKind::of(name) {
         ToolKind::TerminalRead | ToolKind::LocalFs => term_blue(),
         ToolKind::ExecCapture | ToolKind::Run | ToolKind::Fetch => term_yellow(),
@@ -123,57 +125,57 @@ fn tool_accent(name: &str) -> u32 {
 /// it, so the conversation list can render the approval card and the wire
 /// history can replay the call and its result.
 #[derive(Clone)]
-struct ToolCallState {
-    call: ToolCall,
+pub(crate) struct ToolCallState {
+    pub(crate) call: ToolCall,
     /// Parsed `call.arguments`; `None` when the model sent invalid JSON (the
     /// card then shows the raw text and approving executes nothing).
-    args: Option<serde_json::Value>,
-    decision: ToolDecision,
+    pub(crate) args: Option<serde_json::Value>,
+    pub(crate) decision: ToolDecision,
     /// Result text: tool output, or why it was refused. `None` while the call
     /// is still running (or still waiting for a decision).
-    result: Option<String>,
+    pub(crate) result: Option<String>,
     /// Native table the card renders instead of the code fence, when the
     /// result is an enumerable list (tunnel list, directory listing). The
     /// same cells went to the model as `text` in JSON.
-    table: Option<ToolTable>,
+    pub(crate) table: Option<ToolTable>,
     /// True between approving an execution and its output settling — the card
     /// shows a running state and the loop waits instead of continuing.
-    running: bool,
+    pub(crate) running: bool,
     /// Exit status of a captured (`terminal_exec`) command, when one was
     /// reported. `None` for reads, visible runs, and commands whose status
     /// never arrived.
-    exit_code: Option<u32>,
+    pub(crate) exit_code: Option<u32>,
     /// True when a captured command outlived its deadline; the card says so
     /// and the model is told the output was cut short.
-    timed_out: bool,
+    pub(crate) timed_out: bool,
     /// Token that stops the running execution — the card's stop button
     /// flips it. A fresh token per call, harmless once the call is done.
-    cancel: ExecCancel,
+    pub(crate) cancel: ExecCancel,
     /// Whether the card shows its body (fields, result) or folds to just the
     /// header line, like the thinking section. Ignored while the card needs
     /// attention (pending approval, running) — those always stay expanded.
-    expanded: bool,
+    pub(crate) expanded: bool,
     /// When execution started; feeds the card's elapsed readout while the
     /// call runs. `None` for a call that never got to run (refused, denied).
-    started_at: Option<Instant>,
+    pub(crate) started_at: Option<Instant>,
     /// How long the run took, once it settled — shown on the card when the
     /// wait was nontrivial. `None` for refusals, denials and instant results.
-    ran_for: Option<Duration>,
+    pub(crate) ran_for: Option<Duration>,
     /// True when the user stopped this call while it was running.
-    cancelled: bool,
+    pub(crate) cancelled: bool,
 }
 
 impl ToolCallState {
     /// Human-readable view of the card's arguments, falling back to the raw
     /// JSON text when the model sent malformed arguments.
-    fn arg_str(&self, key: &str) -> Option<&str> {
+    pub(crate) fn arg_str(&self, key: &str) -> Option<&str> {
         match self.args.as_ref()?.get(key)?.as_str() {
             Some(value) => Some(value),
             None => None,
         }
     }
 
-    fn arg_u64(&self, key: &str) -> Option<u64> {
+    pub(crate) fn arg_u64(&self, key: &str) -> Option<u64> {
         self.args.as_ref()?.get(key)?.as_u64()
     }
 
@@ -181,7 +183,7 @@ impl ToolCallState {
     /// marker is prefixed so even an empty output carries the outcome —
     /// "it ran and printed nothing" and "it never finished" must not look
     /// the same.
-    fn result_for_model(&self) -> String {
+    pub(crate) fn result_for_model(&self) -> String {
         let body = self.result.clone().unwrap_or_default();
         if self.cancelled {
             let note = match ToolKind::of(&self.call.name) {
@@ -205,20 +207,20 @@ impl ToolCallState {
 /// (16px — gpui-component's `Theme::font_size`) so the panel reads as a
 /// compact chat sidebar instead of a document. Markdown headings and code
 /// blocks are scaled from this too.
-const CONVERSATION_TEXT_SIZE: f32 = 13.0;
+pub(crate) const CONVERSATION_TEXT_SIZE: f32 = 13.0;
 
 /// Context window assumed when the endpoint's `/models` response doesn't
 /// advertise one. Most current endpoints are at least this large, and
 /// compacting a little early is much better than overflowing the window.
-const FALLBACK_CONTEXT_WINDOW: usize = 128 * 1024;
+pub(crate) const FALLBACK_CONTEXT_WINDOW: usize = 128 * 1024;
 
 /// Share of the window at which the next request triggers compaction
 /// (automatic, before the request is sent).
-const COMPACT_AT: f32 = 0.75;
+pub(crate) const COMPACT_AT: f32 = 0.75;
 
 /// Share of the window kept verbatim as the recent tail after compaction —
 /// the summary replaces everything older.
-const COMPACT_KEEP: f32 = 0.4;
+pub(crate) const COMPACT_KEEP: f32 = 0.4;
 
 /// Terminal tab an AI panel is bound to.
 ///
@@ -261,16 +263,16 @@ pub enum RegistryCommand {
 
 /// Per-pane cx-free handles + tunnel manager bundled inside [`UiAgentSession`].
 #[derive(Clone)]
-struct PaneSnapshot {
-    handles: AgentTerminalHandles,
-    manager: Option<Arc<TunnelManager>>,
+pub(crate) struct PaneSnapshot {
+    pub(crate) handles: AgentTerminalHandles,
+    pub(crate) manager: Option<Arc<TunnelManager>>,
 }
 
 /// The UI side of the agent's session boundary: the active pane's shared
 /// handles PLUS every peer pane in the same tab, as the agent's tools see
 /// them.
 #[derive(Clone)]
-struct UiAgentSession {
+pub(crate) struct UiAgentSession {
     tab_id: u64,
     active: PaneSnapshot,
     peers: Vec<(TerminalDescriptor, PaneSnapshot)>,
@@ -280,10 +282,14 @@ struct UiAgentSession {
     /// Where registry mutations are sent; the panel's drain task owns the
     /// receiving end.
     commands: async_channel::Sender<RegistryCommand>,
+    /// When `true` (inline Blocks `/agent` blocks), `write_raw` does not queue
+    /// separate sibling shell blocks in the Blocks feed because the command
+    /// and its output already live inside the `/agent` block's own tool card.
+    suppress_external_blocks: bool,
 }
 
 impl UiAgentSession {
-    fn new(
+    pub(crate) fn new(
         tab_id: u64,
         active: PaneSnapshot,
         peers: Vec<(TerminalDescriptor, PaneSnapshot)>,
@@ -296,6 +302,24 @@ impl UiAgentSession {
             peers,
             registry,
             commands,
+            suppress_external_blocks: false,
+        }
+    }
+
+    pub(crate) fn new_inline(
+        tab_id: u64,
+        active: PaneSnapshot,
+        peers: Vec<(TerminalDescriptor, PaneSnapshot)>,
+        registry: Arc<TunnelRegistry>,
+        commands: async_channel::Sender<RegistryCommand>,
+    ) -> Self {
+        Self {
+            tab_id,
+            active,
+            peers,
+            registry,
+            commands,
+            suppress_external_blocks: true,
         }
     }
 }
@@ -344,6 +368,7 @@ impl AgentSession for UiAgentSession {
     fn write_raw(&self, data: &[u8]) {
         let blocks_on = config::with(|cfg| cfg.appearance.terminal.block_mode);
         if blocks_on
+            && !self.suppress_external_blocks
             && !self.active.handles.session.alt_screen_active()
             && (data.ends_with(b"\r") || data.ends_with(b"\n"))
             && let Ok(text) = std::str::from_utf8(data)
@@ -485,6 +510,7 @@ impl AgentSession for UiAgentSession {
                 peers: self.peers.clone(),
                 registry: self.registry.clone(),
                 commands: self.commands.clone(),
+                suppress_external_blocks: self.suppress_external_blocks,
             })));
         }
 
@@ -501,6 +527,7 @@ impl AgentSession for UiAgentSession {
                 peers: self.peers.clone(),
                 registry: self.registry.clone(),
                 commands: self.commands.clone(),
+                suppress_external_blocks: self.suppress_external_blocks,
             })));
         }
 
@@ -518,6 +545,7 @@ impl AgentSession for UiAgentSession {
                 peers: self.peers.clone(),
                 registry: self.registry.clone(),
                 commands: self.commands.clone(),
+                suppress_external_blocks: self.suppress_external_blocks,
             })));
         }
 
@@ -658,6 +686,9 @@ pub struct AiPanel {
     /// Latest snapshotted roster of terminals in this tab, injected into the
     /// system prompt whenever 2+ panes are open.
     cached_terminals: Vec<TerminalDescriptor>,
+    /// Reserved hook for turning pasted clipboard images into local file paths
+    /// that the AI agent can inspect.
+    image_paste_resolver: Option<crate::clipboard::ImagePastePathResolver>,
     /// Context windows learned from the endpoints' `/models` responses,
     /// keyed `"{provider_id}|{model}"`. A missing entry falls back to
     /// [`FALLBACK_CONTEXT_WINDOW`].
@@ -729,6 +760,7 @@ impl AiPanel {
             agent: Agent::new(),
             tunnel_managers: HashMap::new(),
             cached_terminals: Vec::new(),
+            image_paste_resolver: None,
             model_windows: HashMap::new(),
             context_used: 0,
             compaction: None,
@@ -796,6 +828,26 @@ impl AiPanel {
         self.combo_search = None;
         self.combo_open = false;
         self.input_empty = true;
+    }
+
+    /// Rebind this parked AI panel to a freshly created `CrabportApp` instance
+    /// after reopening the macOS window from background.
+    pub fn rebind_app(
+        &mut self,
+        app: WeakEntity<crate::app::CrabportApp>,
+        registry_commands: async_channel::Sender<RegistryCommand>,
+    ) {
+        self.session.app = app;
+        self.session.registry_commands = registry_commands;
+    }
+
+    /// Install a resolver that converts pasted clipboard images into local file
+    /// paths so the AI agent can inspect pasted screenshots/images.
+    pub fn set_image_paste_resolver(
+        &mut self,
+        resolver: Option<crate::clipboard::ImagePastePathResolver>,
+    ) {
+        self.image_paste_resolver = resolver;
     }
 
     fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2342,8 +2394,10 @@ impl AiPanel {
                     Ok(models) => {
                         // Remember each model's advertised context window —
                         // the budget automatic compaction runs against.
+                        let mut fetched_windows: Vec<(String, usize)> = Vec::new();
                         for model in &models {
                             if let Some(window) = model.context_window {
+                                fetched_windows.push((model.id.clone(), window));
                                 panel
                                     .model_windows
                                     .insert(format!("{provider_id}|{}", model.id), window);
@@ -2353,6 +2407,7 @@ impl AiPanel {
                             models.into_iter().map(|model| model.id).collect();
                         ids.sort();
                         ids.dedup();
+                        record_model_catalog(&provider_id, &ids, &fetched_windows);
                         panel.models_by_provider.insert(provider_id, ids);
                         panel.refresh_context_used();
                     }
@@ -2552,12 +2607,17 @@ impl Render for AiPanel {
         // refinements run after that, so `h_full` (empty state only) makes
         // the editor take the whole input area instead of hugging its rows.
         let input_el: AnyElement = match &self.input {
-            Some(state) => Textarea::new(state)
-                .appearance(false)
-                .bordered(false)
-                .with_size(Size::XSmall)
-                .when(!has_conversation, |el| el.h_full())
-                .into_any_element(),
+            Some(state) => crate::clipboard::attach_textarea_paste(
+                Textarea::new(state)
+                    .appearance(false)
+                    .bordered(false)
+                    .with_size(Size::XSmall)
+                    .when(!has_conversation, |el| el.h_full()),
+                state.clone(),
+                crate::clipboard::PasteContext::AiChat,
+                self.image_paste_resolver.clone(),
+            )
+            .into_any_element(),
             None => div().into_any_element(),
         };
         // The input draws its own placeholder at the text origin (see
@@ -2869,10 +2929,106 @@ enum MessageItem {
     },
 }
 
+/// Process-wide cache of `/models` lists and advertised context windows fetched
+/// per provider endpoint, shared between [`AiPanel`] and inline Blocks `/agent`
+/// views so opening an agent block immediately shows available models.
+#[derive(Default)]
+struct SharedModelCatalog {
+    models_by_provider: HashMap<String, Vec<String>>,
+    model_windows: HashMap<String, usize>,
+}
+
+fn shared_model_catalog() -> &'static Mutex<SharedModelCatalog> {
+    static CATALOG: OnceLock<Mutex<SharedModelCatalog>> = OnceLock::new();
+    CATALOG.get_or_init(|| Mutex::new(SharedModelCatalog::default()))
+}
+
+pub(crate) fn cached_model_catalog() -> (HashMap<String, Vec<String>>, HashMap<String, usize>) {
+    let guard = shared_model_catalog().lock();
+    (
+        guard.models_by_provider.clone(),
+        guard.model_windows.clone(),
+    )
+}
+
+pub(crate) fn record_model_catalog(
+    provider_id: &str,
+    ids: &[String],
+    windows: &[(String, usize)],
+) {
+    let mut guard = shared_model_catalog().lock();
+    guard
+        .models_by_provider
+        .insert(provider_id.to_string(), ids.to_vec());
+    for (model_id, win) in windows {
+        guard
+            .model_windows
+            .insert(format!("{provider_id}|{model_id}"), *win);
+    }
+}
+
+/// Snapshot all terminal panes currently belonging to `session.tab_id`.
+/// Must NOT be called while `CrabportApp` is mutably borrowed.
+pub(crate) fn snapshot_tab_terminals(
+    session: &AiSession,
+    cx: &App,
+) -> Vec<(u64, TerminalDescriptor, AgentTerminalHandles)> {
+    let Some(app) = session.app.upgrade() else {
+        return Vec::new();
+    };
+    let Some((active_pane, panes)) = app.read(cx).tab_terminal_views(session.tab_id) else {
+        return Vec::new();
+    };
+    panes
+        .into_iter()
+        .map(|(pane_id, view)| {
+            let (handles, label) = view.read_with(cx, |v, _| {
+                let remote = v.remote_host();
+                let label = if remote.is_empty() {
+                    t!("terminal.local_label").to_string()
+                } else {
+                    remote.to_string()
+                };
+                (v.agent_handles(), label)
+            });
+            let desc = TerminalDescriptor {
+                id: pane_id.to_string(),
+                label,
+                cwd: handles.cwd.clone(),
+                is_active: pane_id == active_pane,
+                allow_exec_capture: handles.session.allow_exec_capture(),
+                allow_sftp: handles.session.allow_sftp(),
+                allow_tunnels: handles.tunnel_source.is_some(),
+            };
+            (pane_id, desc, handles)
+        })
+        .collect()
+}
+
+/// Compact Markdown style shared between the right-hand AI panel and inline
+/// Blocks `/agent` conversation blocks.
+pub(crate) fn conversation_md_style(cx: &App) -> TextViewStyle {
+    TextViewStyle {
+        highlight_theme: cx.theme().highlight_theme.clone(),
+        is_dark: true,
+        paragraph_gap: rems(0.6),
+        heading_base_font_size: px(CONVERSATION_TEXT_SIZE),
+        heading_font_size: Some(Arc::new(|level: u8, base: Pixels| match level {
+            1 => base * 1.3,
+            2 => base * 1.2,
+            3 => base * 1.12,
+            4 => base * 1.06,
+            _ => base,
+        })),
+        code_block: StyleRefinement::default().p_2().text_size(px(12.)),
+        ..Default::default()
+    }
+}
+
 /// Fresh id for a conversation's session header. Only needs to be unique
 /// among a gateway's clients and stable for the conversation's lifetime, so
 /// process id + start time in hex is plenty — no RNG or uuid dependency.
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
@@ -2885,7 +3041,7 @@ fn new_session_id() -> String {
 /// model lists each, so they are labeled by endpoint (`Zen` / `Go`) rather
 /// than by their full provider names; everything else uses its name,
 /// falling back to the endpoint URL.
-fn picker_prefix(entry: &config::AiProviderConfig) -> String {
+pub(crate) fn picker_prefix(entry: &config::AiProviderConfig) -> String {
     match entry.id.as_str() {
         config::OPENCODE_ZEN_PROVIDER_ID => "Zen".to_string(),
         config::OPENCODE_GO_PROVIDER_ID => "Go".to_string(),
@@ -2979,6 +3135,7 @@ fn render_list_item(
             streaming,
         }) => row
             .child(streaming_block(
+                format!("ai-panel-stream-{ix}"),
                 reasoning.clone(),
                 content.clone(),
                 *streaming,
@@ -3487,7 +3644,7 @@ fn tool_card(
 /// user refused it, a loader while a command is still producing output, and
 /// a muted alert when the connection can't run the call at all.
 /// `None` while it is still waiting for a click.
-fn state_icon(decision: &ToolDecision, running: bool) -> Option<(&'static str, u32)> {
+pub(crate) fn state_icon(decision: &ToolDecision, running: bool) -> Option<(&'static str, u32)> {
     if running {
         return Some(("icons/loader-circle.svg", text_muted()));
     }
@@ -3502,7 +3659,7 @@ fn state_icon(decision: &ToolDecision, running: bool) -> Option<(&'static str, u
 /// A rotating loader icon — the shared "this is working" glyph for the
 /// streaming-tail's responding row and a running tool card's corner. gpui's
 /// animation keeps it spinning (one full turn per 0.9s).
-fn loading_spinner(id: impl Into<ElementId>, size: f32, color: u32) -> AnyElement {
+pub(crate) fn loading_spinner(id: impl Into<ElementId>, size: f32, color: u32) -> AnyElement {
     svg()
         .path("icons/loader-circle.svg")
         .size(px(size))
@@ -3520,7 +3677,7 @@ fn loading_spinner(id: impl Into<ElementId>, size: f32, color: u32) -> AnyElemen
 }
 
 /// Elapsed-time label for a running/settled tool card: `3.2s`, `1m 05s`.
-fn format_elapsed(elapsed: Duration) -> String {
+pub(crate) fn format_elapsed(elapsed: Duration) -> String {
     let secs = elapsed.as_secs_f32();
     if secs < 60.0 {
         format!("{secs:.1}s")
@@ -3529,10 +3686,374 @@ fn format_elapsed(elapsed: Duration) -> String {
     }
 }
 
+/// Interactive selectable & copyable plain-text element (drag, double-click
+/// word, triple-click line, `Cmd/Ctrl+C` copy, `Cmd/Ctrl+A` select-all).
+/// Used for all non-Markdown Agent output (live streaming text, tool commands,
+/// tool card fields, table cells, errors, and status notices) so 100% of Agent
+/// output can be selected and copied.
+#[derive(IntoElement)]
+pub(crate) struct SelectableText {
+    id: ElementId,
+    text: SharedString,
+    color: u32,
+    size: Pixels,
+    monospace: bool,
+}
+
+impl SelectableText {
+    pub(crate) fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            color: text_primary(),
+            size: px(CONVERSATION_TEXT_SIZE),
+            monospace: false,
+        }
+    }
+
+    pub(crate) fn color(mut self, color: u32) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub(crate) fn size(mut self, size: Pixels) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub(crate) fn monospace(mut self, monospace: bool) -> Self {
+        self.monospace = monospace;
+        self
+    }
+}
+
+struct SelectableTextState {
+    anchor: usize,
+    head: usize,
+    dragging: bool,
+    focus_handle: FocusHandle,
+}
+
+impl SelectableTextState {
+    fn range(&self, len: usize) -> std::ops::Range<usize> {
+        let a = self.anchor.min(len);
+        let b = self.head.min(len);
+        if a <= b { a..b } else { b..a }
+    }
+
+    fn is_empty(&self, len: usize) -> bool {
+        let r = self.range(len);
+        r.start >= r.end
+    }
+}
+
+fn plain_word_bounds_at(text: &str, idx: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut snapped = idx.min(text.len());
+    while snapped > 0 && !text.is_char_boundary(snapped) {
+        snapped -= 1;
+    }
+    let is_word = |c: char| !c.is_whitespace();
+    let mut start = snapped;
+    for (pos, ch) in text[..snapped].char_indices().rev() {
+        if is_word(ch) {
+            start = pos;
+        } else {
+            break;
+        }
+    }
+    let mut end = snapped;
+    for (rel, ch) in text[snapped..].char_indices() {
+        if is_word(ch) {
+            end = snapped + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+fn plain_line_bounds_at(text: &str, idx: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut snapped = idx.min(text.len());
+    while snapped > 0 && !text.is_char_boundary(snapped) {
+        snapped -= 1;
+    }
+    let start = text[..snapped].rfind('\n').map_or(0, |p| p + 1);
+    let end = text[snapped..]
+        .find('\n')
+        .map_or(text.len(), |rel| snapped + rel);
+    (start, end)
+}
+
+struct SelectableTextEl {
+    text: SharedString,
+    styled: StyledText,
+    state: Entity<SelectableTextState>,
+    dragging: bool,
+    view_id: EntityId,
+}
+
+impl Element for SelectableTextEl {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let (layout_id, _) = self.styled.request_layout(id, inspector_id, window, cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.styled
+            .prepaint(id, inspector_id, bounds, &mut (), window, cx);
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        self.styled
+            .paint(id, inspector_id, bounds, &mut (), &mut (), window, cx);
+
+        let layout = self.styled.layout().clone();
+        let text = self.text.clone();
+        let state_down = self.state.clone();
+        let hitbox_down = hitbox.clone();
+        let layout_down = layout.clone();
+        let view_id = self.view_id;
+
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                return;
+            }
+            if !hitbox_down.is_hovered(window) {
+                return;
+            }
+            let idx = layout_down
+                .index_for_position(event.position)
+                .unwrap_or_else(|i| i)
+                .min(text.len());
+            let (anchor, head, dragging) = match event.click_count {
+                2 => {
+                    let (a, b) = plain_word_bounds_at(text.as_ref(), idx);
+                    (a, b, false)
+                }
+                3.. => {
+                    let (a, b) = plain_line_bounds_at(text.as_ref(), idx);
+                    (a, b, false)
+                }
+                _ => (idx, idx, true),
+            };
+            let fh = state_down.update(cx, |s, _| {
+                s.anchor = anchor;
+                s.head = head;
+                s.dragging = dragging;
+                s.focus_handle.clone()
+            });
+            window.focus(&fh, cx);
+            cx.notify(view_id);
+            cx.stop_propagation();
+        });
+
+        if self.dragging {
+            let text_len = self.text.len();
+            let state_move = self.state.clone();
+            let layout_move = layout;
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || event.pressed_button != Some(MouseButton::Left)
+                {
+                    return;
+                }
+                let idx = layout_move
+                    .index_for_position(event.position)
+                    .unwrap_or_else(|i| i)
+                    .min(text_len);
+                let changed = state_move.update(cx, |s, _| {
+                    if s.dragging && s.head != idx {
+                        s.head = idx;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    cx.notify(view_id);
+                }
+            });
+
+            let state_up = self.state.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                let changed = state_up.update(cx, |s, _| {
+                    if s.dragging {
+                        s.dragging = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    cx.notify(view_id);
+                }
+            });
+        }
+    }
+}
+
+impl RenderOnce for SelectableText {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state_key = ElementId::NamedChild(self.id.clone().into(), "__sel_txt".into());
+        let state = window.use_keyed_state(state_key, cx, |_w, cx| SelectableTextState {
+            anchor: 0,
+            head: 0,
+            dragging: false,
+            focus_handle: cx.focus_handle(),
+        });
+        let view_id = window.current_view();
+        let text_len = self.text.len();
+        let (sel_range, dragging, focus_handle) = {
+            let s = state.read(cx);
+            let r = s.range(text_len);
+            let sel = (r.start < r.end).then_some(r);
+            (sel, s.dragging, s.focus_handle.clone())
+        };
+
+        let mut styled = StyledText::new(self.text.clone());
+        if let Some(range) = sel_range {
+            let sel_bg: Hsla = rgba((input_border_focused() << 8) | 0x55).into();
+            styled = styled.with_highlights(vec![(
+                range,
+                HighlightStyle {
+                    background_color: Some(sel_bg),
+                    ..Default::default()
+                },
+            )]);
+        }
+
+        let inner = SelectableTextEl {
+            text: self.text.clone(),
+            styled,
+            state: state.clone(),
+            dragging,
+            view_id,
+        };
+
+        let text_for_key = self.text;
+        let state_for_key = state.clone();
+        let state_for_out = state;
+
+        let mut wrap = div()
+            .id(self.id)
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .text_size(self.size)
+            .text_color(rgb(self.color))
+            .track_focus(&focus_handle)
+            .on_mouse_down_out(move |_e, _w, cx| {
+                let changed = state_for_out.update(cx, |s, _| {
+                    if s.anchor != 0 || s.head != 0 || s.dragging {
+                        s.anchor = 0;
+                        s.head = 0;
+                        s.dragging = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    cx.notify(view_id);
+                }
+            })
+            .on_key_down(move |event: &KeyDownEvent, _window, cx| {
+                let m = &event.keystroke.modifiers;
+                let primary = if cfg!(target_os = "macos") {
+                    m.platform && !m.control && !m.alt && !m.shift
+                } else {
+                    m.control && !m.platform && !m.alt && !m.shift
+                };
+                if primary && event.keystroke.key.as_str() == "c" {
+                    let range = state_for_key.read(cx).range(text_for_key.len());
+                    if range.start < range.end
+                        && let Some(slice) = text_for_key.as_ref().get(range)
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(slice.to_string()));
+                        cx.stop_propagation();
+                    }
+                } else if primary && event.keystroke.key.as_str() == "a" {
+                    let len = text_for_key.len();
+                    state_for_key.update(cx, |s, _| {
+                        s.anchor = 0;
+                        s.head = len;
+                        s.dragging = false;
+                    });
+                    cx.notify(view_id);
+                    cx.stop_propagation();
+                } else if !m.control
+                    && !m.alt
+                    && !m.platform
+                    && !m.shift
+                    && event.keystroke.key.as_str() == "escape"
+                    && !state_for_key.read(cx).is_empty(text_for_key.len())
+                {
+                    state_for_key.update(cx, |s, _| {
+                        s.anchor = 0;
+                        s.head = 0;
+                        s.dragging = false;
+                    });
+                    cx.notify(view_id);
+                    cx.stop_propagation();
+                }
+            })
+            .child(inner);
+        if self.monospace {
+            wrap = wrap.font_family(TerminalView::mono_font_family());
+        }
+        wrap
+    }
+}
+
 /// The command an approval card asks about, as a mono block with a copy
 /// button — the one thing the user might want verbatim (paste it into the
 /// terminal themselves, or hand it to a snippet).
-fn command_block(base_id: String, command: String) -> AnyElement {
+pub(crate) fn command_block(base_id: String, command: String) -> AnyElement {
     if command.trim().is_empty() {
         return div().into_any_element();
     }
@@ -3563,13 +4084,15 @@ fn command_block(base_id: String, command: String) -> AnyElement {
                 .pr_1()
                 .py_1p5()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(TerminalView::mono_font_family())
-                        .text_size(px(12.0))
-                        .text_color(rgb(text_primary()))
-                        .child(command),
+                    div().flex_1().min_w_0().child(
+                        SelectableText::new(
+                            ElementId::Name(format!("{base_id}-cmd-txt").into()),
+                            command,
+                        )
+                        .size(px(12.0))
+                        .color(text_primary())
+                        .monospace(true),
+                    ),
                 )
                 .child(
                     Button::new(ElementId::Name(format!("{base_id}-copy").into()))
@@ -3594,7 +4117,7 @@ const TOOL_TABLE_MAX_ROWS: usize = 60;
 /// A native table for a list-style tool result. Header row muted; cells in
 /// the mono face (ids, paths and addresses are what these tables carry);
 /// overflowing rows collapse into a muted "…more" note.
-fn tool_result_table(table: &ToolTable, base_id: String) -> AnyElement {
+pub(crate) fn tool_result_table(table: &ToolTable, base_id: String) -> AnyElement {
     let mut body = div().flex().flex_col().gap_1().w_full().child(
         div()
             .flex()
@@ -3620,15 +4143,16 @@ fn tool_result_table(table: &ToolTable, base_id: String) -> AnyElement {
                 .flex_row()
                 .gap_2()
                 .id(ElementId::Name(format!("{base_id}-row-{ix}").into()))
-                .children(row.iter().map(|cell| {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(rgb(text_primary()))
-                        .font_family(TerminalView::mono_font_family())
-                        .child(cell.clone())
+                .children(row.iter().enumerate().map(|(col_ix, cell)| {
+                    div().flex_1().min_w_0().overflow_hidden().child(
+                        SelectableText::new(
+                            ElementId::Name(format!("{base_id}-cell-{ix}-{col_ix}").into()),
+                            cell.clone(),
+                        )
+                        .size(px(12.0))
+                        .color(text_primary())
+                        .monospace(true),
+                    )
                 })),
         );
     }
@@ -3656,7 +4180,7 @@ fn tool_result_table(table: &ToolTable, base_id: String) -> AnyElement {
 /// fence closes only on a run at least as long as it is, so one backtick
 /// longer than the longest run inside the text is always safe. Without this
 /// a command that prints ``` would cut the card's code block short.
-fn code_fence(text: &str) -> String {
+pub(crate) fn code_fence(text: &str) -> String {
     let mut longest = 0usize;
     let mut current = 0usize;
     for ch in text.chars() {
@@ -3670,20 +4194,14 @@ fn code_fence(text: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
-/// One labelled field of a tool card: a muted caption over the value, the
-/// value in the mono face when it is something that will be typed into a
-/// shell.
-fn tool_card_field(label: &str, value: String, monospace: bool) -> AnyElement {
-    let mut value_el = div()
-        .w_full()
-        .whitespace_normal()
-        .text_color(rgb(text_primary()))
-        .child(value);
-    if monospace {
-        // The same family the terminal itself renders with, so a command on a
-        // card looks like the command about to be typed into the shell.
-        value_el = value_el.font_family(TerminalView::mono_font_family());
-    }
+/// One labelled field of a tool card: a muted caption over the selectable
+/// value, rendered in the mono face when it is something typed into a shell.
+pub(crate) fn tool_card_field(label: &str, value: String, monospace: bool) -> AnyElement {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    label.hash(&mut hasher);
+    value.hash(&mut hasher);
+    let field_id = ElementId::Name(format!("ai-field-{:x}", hasher.finish()).into());
     div()
         .flex()
         .flex_col()
@@ -3694,7 +4212,12 @@ fn tool_card_field(label: &str, value: String, monospace: bool) -> AnyElement {
                 .text_color(rgb(text_muted()))
                 .child(label.to_string()),
         )
-        .child(value_el)
+        .child(
+            SelectableText::new(field_id, value)
+                .size(px(CONVERSATION_TEXT_SIZE))
+                .color(text_primary())
+                .monospace(monospace),
+        )
         .into_any_element()
 }
 
@@ -3857,7 +4380,7 @@ fn summary_block(
 /// Zed-style user bubble: a bordered box on the raised surface so user
 /// turns read as distinct from the assistant's unlabeled content. Own
 /// selectable Markdown view.
-fn user_bubble(
+pub(crate) fn user_bubble(
     text: SharedString,
     id: String,
     md_style: &TextViewStyle,
@@ -3888,7 +4411,7 @@ fn user_bubble(
 
 /// Thinking body: the reasoning Markdown view indented behind a left
 /// rail, rendered smaller/muted via ambient style inheritance.
-fn thinking_body(
+pub(crate) fn thinking_body(
     text: SharedString,
     id: String,
     md_style: &TextViewStyle,
@@ -3914,7 +4437,7 @@ fn thinking_body(
 
 /// Icon + label shared by the committed disclosure header and the live
 /// streaming header.
-fn thinking_header_label() -> AnyElement {
+pub(crate) fn thinking_header_label() -> AnyElement {
     div()
         .flex()
         .flex_row()
@@ -3935,18 +4458,27 @@ fn thinking_header_label() -> AnyElement {
         .into_any_element()
 }
 
-/// Live streaming tail: plain elements (instant per-token updates; the
-/// Markdown views coalesce changes behind their 200ms debounce), styled to
-/// match the committed blocks. Carets mark the growing end while the
-/// stream is active.
-fn streaming_block(reasoning: SharedString, content: SharedString, streaming: bool) -> AnyElement {
+/// Live streaming tail: selectable plain elements (instant per-token updates
+/// without Markdown's 200ms debounce, while still allowing drag-select and
+/// copy mid-stream). Carets mark the growing end while the stream is active.
+pub(crate) fn streaming_block(
+    id_prefix: impl Into<String>,
+    reasoning: SharedString,
+    content: SharedString,
+    streaming: bool,
+) -> AnyElement {
+    let prefix = id_prefix.into();
     let mut col = div().flex().flex_col().gap_2().w_full();
     if reasoning.is_empty() && content.is_empty() {
         // Nothing streamed yet — a lone spinning loader, so the turn visibly
         // starts moving from the moment the request goes out (and not only
         // when the first token lands).
         return col
-            .child(loading_spinner("ai-respond-spinner", 12.0, text_muted()))
+            .child(loading_spinner(
+                ElementId::Name(format!("{prefix}-spinner").into()),
+                12.0,
+                text_muted(),
+            ))
             .into_any_element();
     }
     if !reasoning.is_empty() {
@@ -3967,9 +4499,14 @@ fn streaming_block(reasoning: SharedString, content: SharedString, streaming: bo
                         .pl_3()
                         .border_l_1()
                         .border_color(rgb(border()))
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .child(text),
+                        .child(
+                            SelectableText::new(
+                                ElementId::Name(format!("{prefix}-reasoning").into()),
+                                text,
+                            )
+                            .size(px(12.0))
+                            .color(text_muted()),
+                        ),
                 ),
         );
     }
@@ -3980,10 +4517,9 @@ fn streaming_block(reasoning: SharedString, content: SharedString, streaming: bo
             content
         };
         col = col.child(
-            div()
-                .text_size(px(CONVERSATION_TEXT_SIZE))
-                .text_color(rgb(text_primary()))
-                .child(text),
+            SelectableText::new(ElementId::Name(format!("{prefix}-content").into()), text)
+                .size(px(CONVERSATION_TEXT_SIZE))
+                .color(text_primary()),
         );
     }
     col.into_any_element()

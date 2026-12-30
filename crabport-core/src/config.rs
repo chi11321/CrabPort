@@ -311,9 +311,8 @@ impl KeybindConfig {
 }
 
 /// Default UI locale used when `config.toml` doesn't pin one yet
-/// (fresh install, or the field was removed). Resolves to the current OS
-/// locale when it's a Chinese variant, otherwise falls back to `en` —
-/// the two locales CrabPort ships translations for.
+/// (fresh install, or the field was removed). Resolves to the closest shipped
+/// UI locale matching the current OS locale, falling back to `en`.
 ///
 /// This only runs for *missing* `locale` fields thanks to the
 /// `#[serde(default = "default_locale")]` attribute, so an explicit user
@@ -321,11 +320,34 @@ impl KeybindConfig {
 /// existing `config.toml` files that already pin `locale = "en"` are left
 /// untouched.
 fn default_locale() -> String {
-    let sys = sys_locale::get_locale().unwrap_or_default();
-    if sys.to_lowercase().starts_with("zh") {
-        "zh-CN".to_string()
+    let sys = sys_locale::get_locale().unwrap_or_default().to_lowercase();
+    resolve_default_locale(&sys).to_string()
+}
+
+fn resolve_default_locale(sys_lower: &str) -> &'static str {
+    let normalized = sys_lower.replace('_', "-");
+    if normalized.starts_with("zh-tw")
+        || normalized.starts_with("zh-hk")
+        || normalized.starts_with("zh-mo")
+        || normalized.starts_with("zh-hant")
+    {
+        "zh-TW"
+    } else if normalized.starts_with("zh") {
+        "zh-CN"
+    } else if normalized.starts_with("ja") {
+        "ja"
+    } else if normalized.starts_with("ko") {
+        "ko"
+    } else if normalized.starts_with("de") {
+        "de"
+    } else if normalized.starts_with("fr") {
+        "fr"
+    } else if normalized.starts_with("es") {
+        "es"
+    } else if normalized.starts_with("ru") {
+        "ru"
     } else {
-        "en".to_string()
+        "en"
     }
 }
 
@@ -1815,5 +1837,22 @@ bg = "#111111"
         // Stale pointer (entry deleted) → first entry.
         cfg.active = "deleted".into();
         assert_eq!(cfg.active_provider().map(|p| p.id.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn resolve_default_locale_maps_supported_os_locales() {
+        assert_eq!(resolve_default_locale("zh-cn"), "zh-CN");
+        assert_eq!(resolve_default_locale("zh_hans_cn"), "zh-CN");
+        assert_eq!(resolve_default_locale("zh-tw"), "zh-TW");
+        assert_eq!(resolve_default_locale("zh_hk"), "zh-TW");
+        assert_eq!(resolve_default_locale("zh-hant-tw"), "zh-TW");
+        assert_eq!(resolve_default_locale("ja-jp"), "ja");
+        assert_eq!(resolve_default_locale("ko_kr"), "ko");
+        assert_eq!(resolve_default_locale("de-de"), "de");
+        assert_eq!(resolve_default_locale("fr_fr"), "fr");
+        assert_eq!(resolve_default_locale("es-es"), "es");
+        assert_eq!(resolve_default_locale("ru-ru"), "ru");
+        assert_eq!(resolve_default_locale("en-us"), "en");
+        assert_eq!(resolve_default_locale("pt-br"), "en");
     }
 }

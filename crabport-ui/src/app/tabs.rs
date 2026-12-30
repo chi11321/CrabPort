@@ -718,27 +718,14 @@ impl CrabportApp {
         Some((tree.active_pane, panes))
     }
 
-    /// The AI panel bound to `tab_id`, created on first use.
-    ///
-    /// Panels are per terminal tab: one conversation spans all split panes
-    /// inside the tab so the AI agent can inspect and drive every connected
-    /// terminal in that window. Returns `None` for non-terminal tabs.
-    pub fn ai_panel_for(
-        &mut self,
+    /// Build a fresh [`AiSession`] bound to `tab_id` with a live
+    /// registry-command drain task on the UI thread. Shared by the right-hand
+    /// AI panel, restored panels, and inline Blocks `/agent` blocks.
+    pub(crate) fn make_ai_session_for_tab(
+        &self,
         tab_id: u64,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<crate::views::panel::ai::AiPanel>> {
-        if let Some(panel) = self.ai_panels.get(&tab_id) {
-            return Some(panel.clone());
-        }
-        if !self.split_trees.contains_key(&tab_id) {
-            return None;
-        }
-        // Registry-tunnel mutations an agent tool asks for are drained here,
-        // on the UI thread: the registry itself is context-free, but starting
-        // / stopping / deleting a config goes through the app's own methods,
-        // which own the store and notify the Tunnels page. The task exits when
-        // the panel drops the sender.
+    ) -> crate::views::panel::ai::AiSession {
         let (registry_commands, command_rx) = async_channel::unbounded();
         let app = cx.entity().downgrade();
         let app_for_session = app.clone();
@@ -755,12 +742,31 @@ impl CrabportApp {
             }
         })
         .detach();
-        let session = crate::views::panel::ai::AiSession {
+        crate::views::panel::ai::AiSession {
             tab_id,
             app: app_for_session,
             tunnels: self.app_ctx.tunnels.clone(),
             registry_commands,
-        };
+        }
+    }
+
+    /// The AI panel bound to `tab_id`, created on first use.
+    ///
+    /// Panels are per terminal tab: one conversation spans all split panes
+    /// inside the tab so the AI agent can inspect and drive every connected
+    /// terminal in that window. Returns `None` for non-terminal tabs.
+    pub fn ai_panel_for(
+        &mut self,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::views::panel::ai::AiPanel>> {
+        if let Some(panel) = self.ai_panels.get(&tab_id) {
+            return Some(panel.clone());
+        }
+        if !self.split_trees.contains_key(&tab_id) {
+            return None;
+        }
+        let session = self.make_ai_session_for_tab(tab_id, cx);
         let panel = cx.new(|_cx| crate::views::panel::ai::AiPanel::new(session));
         self.ai_panels.insert(tab_id, panel.clone());
         Some(panel)
@@ -1805,9 +1811,11 @@ impl CrabportApp {
         let app_handle3 = cx.entity().downgrade();
         let app_handle4 = cx.entity().downgrade();
         let app_handle5 = cx.entity().downgrade();
+        let app_handle7 = cx.entity().downgrade();
         let view_id_for_focus = view.entity_id();
         let view_id_for_ctx = view.entity_id();
         let view_id_for_input = view.entity_id();
+        let view_id_for_agent = view.entity_id();
         view.update(cx, |v, _cx| {
             v.set_on_focused(move |pane_id, cx| {
                 let _ = app_handle.update(cx, |app, cx| {
@@ -1856,6 +1864,16 @@ impl CrabportApp {
                     });
                 });
             });
+            v.set_ai_session_factory(move |cx| {
+                app_handle7
+                    .update(cx, |app, cx| {
+                        let pane_id = app.resolve_pane_id(view_id_for_agent)?;
+                        let tab_id = app.tab_id_for_pane(pane_id)?;
+                        Some(app.make_ai_session_for_tab(tab_id, cx))
+                    })
+                    .ok()
+                    .flatten()
+            });
             // Right-click inside the terminal pane surfaces a
             // Copy/Paste/Select-All context menu. Resolve the real pane_id
             // (the key in `pane_views`) by entity id so the menu actions
@@ -1871,12 +1889,14 @@ impl CrabportApp {
         });
     }
 
-    /// Re-wire all live terminal pane callbacks onto this freshly created
-    /// `CrabportApp` instance after restoring from macOS background parking,
-    /// and resume their UI repaint pumps.
+    /// Re-wire all live terminal pane callbacks and parked AI panels onto this
+    /// freshly created `CrabportApp` instance after restoring from macOS
+    /// background parking, and resume their UI repaint pumps.
     pub(crate) fn rebind_restored_terminals(&mut self, cx: &mut Context<Self>) {
         let mut entries: Vec<(u64, u64, Entity<TerminalView>, bool)> = Vec::new();
+        let mut active_panes: Vec<(u64, u64)> = Vec::new();
         for (&tab_id, tree) in &self.split_trees {
+            active_panes.push((tab_id, tree.active_pane));
             let ids = tree.pane_ids();
             let is_single = ids.len() == 1;
             for pane_id in ids {
@@ -1884,6 +1904,12 @@ impl CrabportApp {
                     entries.push((tab_id, pane_id, view.clone(), is_single));
                 }
             }
+        }
+
+        // Ensure `terminal_views[tab_id]` is always aligned with each split
+        // tree's active pane after restore (in case a pane exited while parked).
+        for (tab_id, active_pane) in active_panes {
+            self.sync_active_pane_view(tab_id, active_pane);
         }
 
         for (tab_id, pane_id, view, is_single) in entries {
@@ -1897,6 +1923,38 @@ impl CrabportApp {
                 self.wire_sftp_transfer_toasts(&view, cx);
             }
             self.register_pane_focus_callback(&view, cx);
+            if view.read_with(cx, |v, _| v.has_block_agents()) {
+                let session = self.make_ai_session_for_tab(tab_id, cx);
+                view.update(cx, |v, cx| v.rebind_block_agents(session, cx));
+            }
+        }
+
+        // Rebind every parked `AiPanel` to the new `CrabportApp` handle and
+        // spawn a fresh registry-command drain task (the old app entity was
+        // dropped when the macOS window closed to background).
+        let ai_entries: Vec<(u64, Entity<crate::views::panel::ai::AiPanel>)> = self
+            .ai_panels
+            .iter()
+            .map(|(&tab_id, panel)| (tab_id, panel.clone()))
+            .collect();
+        for (_tab_id, panel) in ai_entries {
+            let (registry_commands, command_rx) = async_channel::unbounded();
+            let app = cx.entity().downgrade();
+            let app_for_session = app.clone();
+            cx.spawn(async move |_this, cx| {
+                use crate::views::panel::ai::RegistryCommand;
+                while let Ok(command) = command_rx.recv().await {
+                    let _ = app.update(cx, |app, cx| match command {
+                        RegistryCommand::Open { config_id, tab_id } => {
+                            app.start_tunnel_borrowed(config_id, tab_id, cx)
+                        }
+                        RegistryCommand::Close(config_id) => app.stop_tunnel(config_id, cx),
+                        RegistryCommand::Delete(config_id) => app.remove_tunnel(config_id, cx),
+                    });
+                }
+            })
+            .detach();
+            panel.update(cx, |p, _| p.rebind_app(app_for_session, registry_commands));
         }
     }
 
@@ -2007,15 +2065,11 @@ impl CrabportApp {
     /// to the configured default (`appearance.terminal.expand_panel_on_connect`).
     /// Once toggled, the per-tab value wins so the user's explicit choice
     /// sticks for that tab regardless of the global setting.
-    pub fn toggle_right_panel(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let default_open =
-            crabport_core::config::with(|cfg| cfg.appearance.terminal.expand_panel_on_connect);
-        let current = self
-            .panel_open
-            .get(&tab_id)
-            .copied()
-            .unwrap_or(default_open);
-        self.panel_open.insert(tab_id, !current);
+    pub fn toggle_right_panel(&mut self, tab_id: u64, currently_shown: bool, cx: &mut Context<Self>) {
+        // Drive the new state from what the user actually sees (`currently_shown`)
+        // so a single click on an inactive-looking button always opens the panel
+        // even if an earlier transient gate hid it while `panel_open` was true.
+        self.panel_open.insert(tab_id, !currently_shown);
         cx.notify();
     }
 }

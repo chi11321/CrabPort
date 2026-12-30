@@ -39,12 +39,18 @@ pub use completion::{
     CompletionContext, CompletionEngine, CompletionItem, CompletionKind, CompletionResult,
     RemoteEntryHint, SnippetHint, build_remote_ls_command, parse_ls_1ap_output, resolve_remote_dir,
 };
-pub use engine::{BlockEngine, BlockEnginePrefs, MAX_BLOCKS, MAX_LINES_PER_BLOCK};
+pub use engine::{
+    BlockEngine, BlockEnginePrefs, MAX_BLOCKS, MAX_LINES_PER_BLOCK,
+    extract_unexecuted_prompt_command,
+};
 pub use links::{
     LinkDetectContext, OutputLink, OutputLinkTarget, detect_output_links, expand_local_path_str,
     link_at_offset, parse_file_uri,
 };
-pub use prompt::{extract_cwd_from_prompt, line_matches_echoed_command, row_looks_like_prompt};
+pub use prompt::{
+    extract_command_after_prompt, extract_cwd_from_prompt, line_matches_echoed_command,
+    row_looks_like_prompt,
+};
 pub use slash::{BlockSlashCommand, SLASH_COMMANDS, SlashCommandSpec, parse_slash_command};
 pub use spec::{
     BUILTIN_SPECS_TOML, CatalogStats, CommandSpec, CompletionCatalog, PathCompletionMode,

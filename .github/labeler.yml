@@ -1,0 +1,101 @@
+# Automatic PR labeling rules for `actions/labeler@v7`.
+# Labels are created automatically by GitHub if they do not exist yet.
+
+# --- Change type (by branch prefix) ------------------------------------------
+
+enhancement:
+  - head-branch:
+      - "^feat/.+"
+
+bug:
+  - head-branch:
+      - "^fix/.+"
+
+performance:
+  - head-branch:
+      - "^perf/.+"
+
+refactor:
+  - head-branch:
+      - "^refactor/.+"
+
+testing:
+  - head-branch:
+      - "^test/.+"
+
+# --- Area / Crate (by changed files) -----------------------------------------
+
+"area: ui":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crabport-ui/**"
+          - "src/**"
+          - "assets/**"
+
+"area: blocks":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crabport-blocks/**"
+
+"area: terminal":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crabport-terminal/**"
+
+"area: ai":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crabport-ai/**"
+          - "crabport-agent/**"
+
+"area: ssh":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crabport-ssh/**"
+
+"area: sftp":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crabport-sftp/**"
+
+"area: tunnel":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crabport-tunnel/**"
+          - "crabport-proxy/**"
+
+"area: protocols":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crabport-telnet/**"
+          - "crabport-serial/**"
+
+"area: core":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crabport-core/**"
+
+# --- Docs, CI & Dependencies -------------------------------------------------
+
+documentation:
+  - head-branch:
+      - "^docs/.+"
+  - changed-files:
+      - any-glob-to-any-file:
+          - "README*.md"
+          - "**/*.md"
+          - "LICENSE"
+          - "THIRD-PARTY-LICENSES/**"
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "scripts/**"
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "**/Cargo.toml"

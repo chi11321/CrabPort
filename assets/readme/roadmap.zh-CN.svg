@@ -2,7 +2,7 @@
      width="1200" height="460" viewBox="0 0 1200 460"
      role="img" aria-labelledby="roadmap-title roadmap-desc">
   <title id="roadmap-title">CrabPort 路线图</title>
-  <desc id="roadmap-desc">已完成：Blocks 模式与智能补全、多窗格分屏与同步输入、多窗格审批式 AI Agent、SSH/Telnet/串口/本地终端、SFTP 传输中心、SSH 隧道与代理、RGBA 主题编辑器与 Known Hosts、内置静默更新、历史与片段、可点击链接与搜索过滤、多磁盘监控、AES-256-GCM 加密。规划中：Blocks 内联 /agent 执行、加密跨设备同步、插件系统。</desc>
+  <desc id="roadmap-desc">已完成：Blocks 模式全量虚拟渲染与内联 /agent 执行、多窗格分屏与同步输入、多窗格审批式 AI Agent、SSH/Telnet/串口/本地终端、SFTP 传输中心、SSH 隧道与代理、RGBA 主题编辑器与 Known Hosts、内置静默更新、历史与片段、可点击链接与搜索过滤、多磁盘监控、AES-256-GCM 加密。规划中：AI Agent 图片粘贴与视觉输入、加密跨设备同步、插件系统。</desc>
 
   <rect width="1200" height="460" rx="26" fill="#14161c"/>
   <rect x="1" y="1" width="1198" height="458" rx="25" fill="none" stroke="#23262f" stroke-width="1"/>
@@ -25,7 +25,7 @@
   <text x="48" y="84"
         font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif"
         font-size="26" font-weight="600" fill="#e6e9ef">
-    v0.2 已完成，以及下一步计划
+    v0.2.1 已完成，以及下一步计划
   </text>
 
   <g transform="translate(48 122)">
@@ -56,6 +56,10 @@
       <text x="400" y="162">多磁盘占用浮窗与实时监控</text>
       <use href="#check" x="372" y="190" width="16" height="16"/>
       <text x="400" y="204">AES-256-GCM 本地加密存储</text>
+      <use href="#check" x="372" y="232" width="16" height="16"/>
+      <text x="400" y="246">Blocks 内联 /agent 与块上下文</text>
+      <use href="#check" x="372" y="274" width="16" height="16"/>
+      <text x="400" y="288">命令块全量行级虚拟滚动</text>
     </g>
   </g>
 
@@ -65,14 +69,14 @@
     <text x="0" y="0" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14" letter-spacing="1.5" fill="#818cf8" font-weight="600">后续规划</text>
     <g font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="18" fill="#c1c5d0">
       <use href="#todo" x="0" y="22" width="16" height="16"/>
-      <text x="28" y="36">Blocks 内联 /agent 执行</text>
+      <text x="28" y="36">AI Agent 图片粘贴与视觉输入</text>
       <use href="#todo" x="0" y="66" width="16" height="16"/>
       <text x="28" y="80">跨设备加密会话同步</text>
       <use href="#todo" x="0" y="110" width="16" height="16"/>
       <text x="28" y="124">插件与扩展系统</text>
     </g>
     <g transform="translate(0 182)" font-family="ui-monospace, SFMono-Regular, Menlo, 'PingFang SC', monospace" font-size="13" fill="#6b7080">
-      <text x="0" y="0">❯ v0.2 已预留 /agent 扩展入口</text>
+      <text x="0" y="0">❯ v0.2.1 已上线 Blocks 内联 /agent</text>
       <rect x="0" y="16" width="9" height="16" fill="#c8cce4" opacity="0.55"/>
     </g>
   </g>

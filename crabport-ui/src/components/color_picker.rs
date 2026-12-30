@@ -588,12 +588,15 @@ fn render_picker_input_shell(
                 .flex()
                 .items_center()
                 .font_family(mono_font())
-                .child(
+                .child(crate::clipboard::attach_input_paste(
                     Input::new(state)
                         .appearance(false)
                         .bordered(false)
                         .with_size(ComponentSize::XSmall),
-                ),
+                    state.clone(),
+                    crate::clipboard::PasteContext::SingleLineInput,
+                    None,
+                )),
         )
 }
 

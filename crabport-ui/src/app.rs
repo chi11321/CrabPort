@@ -527,7 +527,7 @@ impl CrabportApp {
     pub(crate) fn park_for_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Release UI caches & window subscriptions on every live terminal pane.
         for view in self.pane_views.values() {
-            view.update(cx, |v, _| v.prepare_for_background());
+            view.update(cx, |v, cx| v.prepare_for_background(cx));
         }
         // Release window-bound InputState/TextareaState on every AI panel.
         for panel in self.ai_panels.values() {
@@ -671,9 +671,8 @@ impl CrabportApp {
             cmd.set_on_select_host({
                 let c = cmd_for_host;
                 let a = app_for_host;
-                move |idx, _w, cx| {
+                move |host_id, _w, cx| {
                     let _ = a.update(cx, |app, cx| {
-                        let host_id = app.hosts.get(idx).map(|h| h.id).unwrap_or(-1);
                         if host_id >= 0 {
                             app.connect_to_host(host_id, cx);
                         }
