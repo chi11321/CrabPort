@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 crabport-terminal = { path = "../crabport-terminal" }
-crabport-sftp = { version = "0.1.0", path = "../crabport-sftp" }
+crabport-sftp = { path = "../crabport-sftp" }
 crabport-core = { path = "../crabport-core" }
 crabport-proxy = { path = "../crabport-proxy" }
 crabport-tunnel = { path = "../crabport-tunnel" }

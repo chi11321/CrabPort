@@ -1,125 +1,149 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-     width="1200" height="788" viewBox="0 0 1200 788"
+     width="1200" height="820" viewBox="0 0 1200 820"
      role="img" aria-labelledby="features-title features-desc">
-  <title id="features-title">CrabPort 功能特性</title>
-  <desc id="features-desc">四行功能网格：置顶通栏是轻量 AI Agent（写明命令与用途的审批卡片，右下角是拒绝与允许按钮），其余九张卡片是多标签终端、SFTP 文件面板、SSH 隧道、代理路由、串口连接、凭据加密、命令历史与片段、可配置主题、设置面板与终端内搜索。</desc>
+  <title id="features-title">CrabPort v0.2 功能特性</title>
+  <desc id="features-desc">顶部两张 v0.2 旗舰特性卡片（Blocks 模式与智能补全、多窗格分屏与同步输入），下方九宫格覆盖审批式 AI Agent、多协议终端、SFTP 传输中心、SSH 隧道、代理与受信任主机、历史与片段、RGBA 主题编辑器、内置静默更新与加密存储。</desc>
 
-  <rect width="1200" height="788" rx="26" fill="#14161c"/>
-  <rect x="1" y="1" width="1198" height="786" rx="25" fill="none" stroke="#23262f" stroke-width="1"/>
+  <rect width="1200" height="820" rx="26" fill="#14161c"/>
+  <rect x="1" y="1" width="1198" height="818" rx="25" fill="none" stroke="#23262f" stroke-width="1"/>
 
   <text x="48" y="50"
         font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
         font-size="16" letter-spacing="3" fill="#6366f1" font-weight="600">
-    功能特性
+    FEATURES · v0.2
   </text>
-  <text x="48" y="82"
-        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif"
+  <text x="48" y="84"
+        font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif"
         font-size="26" font-weight="600" fill="#e6e9ef">
-    它能做什么
+    为现代终端工作流而设计
   </text>
 
-  <!-- Featured: the lightweight AI agent -->
-  <g transform="translate(48 110)">
-    <rect width="720" height="150" rx="10" fill="#6366f1" fill-opacity="0.06" stroke="#6366f1" stroke-opacity="0.35"/>
-    <path d="M40 26 c1.44 7.92 3.96 10.44 12 12 c-7.92 1.44 -10.44 3.96 -12 12 c-1.44 -7.92 -3.96 -10.44 -12 -12 c7.92 -1.44 10.44 -3.96 12 -12 z" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-linejoin="round"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">轻量 AI Agent</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">读终端、跑命令、传文件、开隧道——</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">每次工具调用都先弹卡等你确认。</text>
-
-    <!-- approval card mock -->
-    <g transform="translate(376 15)">
-      <rect width="328" height="120" rx="8" fill="#0f1116" stroke="#6366f1" stroke-opacity="0.45"/>
-      <path d="M18 19 c0.84 4.62 2.31 6.09 7 7 c-4.62 0.84 -6.09 2.31 -7 7 c-0.84 -4.62 -2.31 -6.09 -7 -7 c4.62 -0.84 6.09 -2.31 7 -7 z" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-linejoin="round"/>
-      <text x="30" y="30" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="11" font-weight="600" fill="#818cf8">执行命令</text>
-      <text x="16" y="60" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#e6e9ef">tail -n 50 /var/log/nginx/error.log</text>
-      <text x="16" y="80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="11" fill="#8b90a0">看看刚才的报错</text>
-      <rect x="184" y="92" width="60" height="18" rx="5" fill="none" stroke="#2e333f"/>
-      <text x="214" y="105" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="11" fill="#8b90a0">拒绝</text>
-      <rect x="250" y="92" width="60" height="18" rx="5" fill="#6366f1"/>
-      <text x="280" y="105" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="11" font-weight="600" fill="#0f1116">允许</text>
+  <!-- Row 1: Two Flagship Cards -->
+  <g transform="translate(48 112)">
+    <rect width="544" height="168" rx="12" fill="#6366f1" fill-opacity="0.07" stroke="#6366f1" stroke-opacity="0.4"/>
+    <rect x="20" y="22" width="40" height="32" rx="7" fill="#6366f1" fill-opacity="0.16" stroke="#6366f1" stroke-width="1.6"/>
+    <text x="40" y="43" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700" fill="#818cf8">❯</text>
+    <text x="74" y="40" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">Blocks 模式与智能补全</text>
+    <text x="74" y="65" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">结构化命令块、全屏 TUI 自动回退、虚拟滚动渲染，</text>
+    <text x="74" y="86" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">支持输出路径点击直达与 Cmd/Ctrl+F 仅显示匹配行过滤。</text>
+    <g transform="translate(74 108)" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12">
+      <rect x="0" y="0" width="126" height="24" rx="6" fill="#0f1116" stroke="#23262f"/>
+      <text x="63" y="16" text-anchor="middle" fill="#4ade80">本机 PATH + 片段</text>
+      <rect x="136" y="0" width="126" height="24" rx="6" fill="#0f1116" stroke="#23262f"/>
+      <text x="199" y="16" text-anchor="middle" fill="#22d3ee">⌘+点击打开路径</text>
+      <rect x="272" y="0" width="106" height="24" rx="6" fill="#0f1116" stroke="#23262f"/>
+      <text x="325" y="16" text-anchor="middle" fill="#c084fc">搜索行过滤</text>
     </g>
+    <text x="74" y="153" font-family="ui-monospace, SFMono-Regular, Menlo, 'PingFang SC', monospace" font-size="12" fill="#6b7080">由独立 crabport-blocks 驱动 · 内置 Vim 快捷操作</text>
   </g>
 
-  <!-- 3x3 grid: card 352x150, gap 16 -->
-  <g transform="translate(784 110)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <rect x="20" y="22" width="44" height="32" rx="6" fill="none" stroke="#6366f1" stroke-width="1.8"/>
-    <text x="30" y="43" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" font-weight="700" fill="#4ade80">&gt;_</text>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">多标签终端</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">SSH、Telnet、串口、本地终端，</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">单窗口多会话。</text>
+  <g transform="translate(608 112)">
+    <rect width="544" height="168" rx="12" fill="#facc15" fill-opacity="0.05" stroke="#facc15" stroke-opacity="0.35"/>
+    <rect x="20" y="22" width="40" height="32" rx="7" fill="#facc15" fill-opacity="0.14" stroke="#facc15" stroke-width="1.6"/>
+    <line x1="40" y1="22" x2="40" y2="54" stroke="#facc15" stroke-width="1.5"/>
+    <text x="74" y="40" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">多窗格分屏与同步输入</text>
+    <text x="74" y="65" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">拖拽标签至任意四边分屏合并，FLIP 缓动重排窗格，</text>
+    <text x="74" y="86" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">一键向多个终端广播输入，AI Agent 可跨分屏协同读写。</text>
+    <g transform="translate(74 108)" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12">
+      <rect x="0" y="0" width="96" height="24" rx="6" fill="#0f1116" stroke="#23262f"/>
+      <text x="48" y="16" text-anchor="middle" fill="#facc15">同步输入</text>
+      <rect x="106" y="0" width="112" height="24" rx="6" fill="#0f1116" stroke="#23262f"/>
+      <text x="162" y="16" text-anchor="middle" fill="#818cf8">拖拽四边分屏</text>
+      <rect x="228" y="0" width="122" height="24" rx="6" fill="#0f1116" stroke="#23262f"/>
+      <text x="289" y="16" text-anchor="middle" fill="#c084fc">多窗格 AI 感知</text>
+    </g>
+    <text x="74" y="153" font-family="ui-monospace, SFMono-Regular, Menlo, 'PingFang SC', monospace" font-size="12" fill="#6b7080">持久化分屏比例 · 焦点光晕过渡 · 悬浮操作胶囊</text>
   </g>
-  <g transform="translate(48 276)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <path d="M20 30 h18 l6 8 h20 v20 h-44 z" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-linejoin="round"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">SFTP 文件面板</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">可视化目录浏览，批量</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">上传与下载。</text>
+
+  <!-- Row 2 -->
+  <g transform="translate(48 298)">
+    <rect width="357" height="154" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <path d="M38 24 c1.4 7.5 3.8 10 11.4 11.4 c-7.5 1.4 -10 3.8 -11.4 11.4 c-1.4 -7.5 -3.8 -10 -11.4 -11.4 c7.5 -1.4 10 -3.8 11.4 -11.4 z" fill="none" stroke="#c084fc" stroke-width="1.8" stroke-linejoin="round"/>
+    <text x="76" y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#e6e9ef">审批式 AI Agent</text>
+    <text x="76" y="72" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">读终端、跑命令、操作 SFTP</text>
+    <text x="76" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">与临时隧道，按工具配置确认、</text>
+    <text x="76" y="118" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">自动放行或直接拒绝。</text>
   </g>
-  <g transform="translate(416 276)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <path d="M24 50 h24 M36 38 l12 12 l-12 12" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M48 50 h24 M60 38 l12 12 l-12 12" fill="none" stroke="#818cf8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">SSH 隧道</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">Local、Remote、Dynamic</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">端口转发。</text>
+
+  <g transform="translate(421 298)">
+    <rect width="357" height="154" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <rect x="20" y="24" width="40" height="30" rx="6" fill="none" stroke="#4ade80" stroke-width="1.8"/>
+    <text x="29" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#4ade80">&gt;_</text>
+    <text x="76" y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#e6e9ef">多协议终端</text>
+    <text x="76" y="72" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">SSH（russh）、Telnet、串口</text>
+    <text x="76" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">与本地 PTY 收进同一窗口，</text>
+    <text x="76" y="118" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">底栏实时监控 CPU/内存/多磁盘。</text>
   </g>
-  <g transform="translate(784 276)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <path d="M42 22 l16 16 l-16 16 l-16 -16 z" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-linejoin="round"/>
-    <circle cx="42" cy="38" r="3" fill="#6366f1"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">代理路由</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">直连、SOCKS5、HTTP(S)，</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">按主机独立配置。</text>
+
+  <g transform="translate(794 298)">
+    <rect width="358" height="154" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <path d="M20 30 h16 l5 7 h19 v19 h-40 z" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-linejoin="round"/>
+    <text x="76" y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#e6e9ef">SFTP 传输中心</text>
+    <text x="76" y="72" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">双栏与侧边栏 SFTP 浏览，</text>
+    <text x="76" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">支持 Shift 范围多选、拖拽下载</text>
+    <text x="76" y="118" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">与按任务暂停/取消传输队列。</text>
   </g>
-  <g transform="translate(48 442)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <rect x="26" y="24" width="28" height="14" rx="3" fill="none" stroke="#6366f1" stroke-width="1.8"/>
-    <path d="M34 38 v8 M40 38 v8 M46 38 v8" stroke="#6366f1" stroke-width="1.8" stroke-linecap="round"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">串口连接</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">选端口，配波特率、数据位、</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">校验位、停止位、流控。</text>
+
+  <!-- Row 3 -->
+  <g transform="translate(48 468)">
+    <rect width="357" height="154" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <path d="M22 46 h22 M34 36 l10 10 l-10 10" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M44 46 h20 M54 36 l10 10 l-10 10" fill="none" stroke="#818cf8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="76" y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#e6e9ef">SSH 隧道管理</text>
+    <text x="76" y="72" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">支持 Local、Remote 与</text>
+    <text x="76" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">Dynamic SOCKS5 端口转发，</text>
+    <text x="76" y="118" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">按分组整理并一键启停。</text>
   </g>
-  <g transform="translate(416 442)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <rect x="26" y="34" width="28" height="20" rx="4" fill="none" stroke="#6366f1" stroke-width="1.8"/>
-    <path d="M31 34 v-6 a9 9 0 0 1 18 0 v6" fill="none" stroke="#6366f1" stroke-width="1.8"/>
-    <circle cx="40" cy="44" r="3" fill="#6366f1"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">凭据加密</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">本地强加密存储，</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">密钥不离开本机。</text>
+
+  <g transform="translate(421 468)">
+    <rect width="357" height="154" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <path d="M40 24 l14 14 l-14 14 l-14 -14 z" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-linejoin="round"/>
+    <circle cx="40" cy="38" r="3" fill="#6366f1"/>
+    <text x="76" y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#e6e9ef">代理与受信任主机</text>
+    <text x="76" y="72" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">支持直连、跳板机、SOCKS5</text>
+    <text x="76" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">与 HTTP(S) 代理，并在设置页</text>
+    <text x="76" y="118" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">集中管理 Known Hosts 指纹。</text>
   </g>
-  <g transform="translate(784 442)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <circle cx="40" cy="38" r="15" fill="none" stroke="#6366f1" stroke-width="1.8"/>
-    <path d="M40 30 v8 l6 4" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-linecap="round"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">历史与片段</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">自动捕获、可搜索、</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">一键重跑。</text>
+
+  <g transform="translate(794 468)">
+    <rect width="358" height="154" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <circle cx="40" cy="38" r="14" fill="none" stroke="#facc15" stroke-width="1.8"/>
+    <path d="M40 31 v7 l5 3.5" fill="none" stroke="#facc15" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="76" y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#e6e9ef">命令历史与片段</text>
+    <text x="76" y="72" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">自动记录执行历史、支持多行</text>
+    <text x="76" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">可复用代码片段，并直接联动</text>
+    <text x="76" y="118" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">Blocks 模式命令补全。</text>
   </g>
-  <g transform="translate(48 608)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <rect x="26" y="28" width="16" height="20" rx="3" fill="#6366f1"/>
-    <rect x="44" y="28" width="16" height="20" rx="3" fill="#4ade80"/>
-    <rect x="62" y="28" width="16" height="20" rx="3" fill="#22d3ee"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">可配置主题</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">多套内置预设，</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">由 config.toml 驱动。</text>
+
+  <!-- Row 4 -->
+  <g transform="translate(48 638)">
+    <rect width="357" height="154" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <rect x="22" y="28" width="14" height="18" rx="3" fill="#6366f1"/>
+    <rect x="38" y="28" width="14" height="18" rx="3" fill="#4ade80"/>
+    <rect x="54" y="28" width="14" height="18" rx="3" fill="#22d3ee"/>
+    <text x="76" y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#e6e9ef">RGBA 主题编辑器</text>
+    <text x="76" y="72" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">内置多套深浅色主题预设，</text>
+    <text x="76" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">支持 HEX/RGBA 拾色器自定义</text>
+    <text x="76" y="118" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">配色与全局动效速度调节。</text>
   </g>
-  <g transform="translate(416 608)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <circle cx="40" cy="38" r="10" fill="none" stroke="#6366f1" stroke-width="1.8"/>
-    <path d="M40 22 v6 M40 54 v6 M24 38 h6 M54 38 h6 M29 27 l4 4 M51 49 l-4 -4 M51 27 l-4 4 M29 49 l4 -4" stroke="#6366f1" stroke-width="1.8" stroke-linecap="round"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">设置面板</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">语言、主题、面板、连接、</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">快捷键与 AI，均可调节。</text>
+
+  <g transform="translate(421 638)">
+    <rect width="357" height="154" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <path d="M40 24 v18 M33 35 l7 7 l7 -7 M26 48 h28" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="76" y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#e6e9ef">内置静默更新</text>
+    <text x="76" y="72" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">自动探测最快加速源下载、</text>
+    <text x="76" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">SHA-256 校验完整性，一键</text>
+    <text x="76" y="118" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">无感替换并重启应用。</text>
   </g>
-  <g transform="translate(784 608)">
-    <rect width="352" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <circle cx="38" cy="36" r="14" fill="none" stroke="#6366f1" stroke-width="1.8"/>
-    <path d="M48 46 l12 12" stroke="#6366f1" stroke-width="1.8" stroke-linecap="round"/>
-    <text x="80" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="21" font-weight="600" fill="#e6e9ef">终端内搜索</text>
-    <text x="80" y="74" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">回滚缓冲全文检索，</text>
-    <text x="80" y="94" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif" font-size="15" fill="#8b90a0">高亮与逐条跳转。</text>
+
+  <g transform="translate(794 638)">
+    <rect width="358" height="154" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <rect x="26" y="34" width="26" height="19" rx="4" fill="none" stroke="#6366f1" stroke-width="1.8"/>
+    <path d="M31 34 v-6 a8 8 0 0 1 16 0 v6" fill="none" stroke="#6366f1" stroke-width="1.8"/>
+    <circle cx="39" cy="43" r="2.8" fill="#6366f1"/>
+    <text x="76" y="42" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="20" font-weight="600" fill="#e6e9ef">加密凭据库</text>
+    <text x="76" y="72" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">密码与私钥经 AES-256-GCM</text>
+    <text x="76" y="95" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">本地加密落盘，并支持一键导入</text>
+    <text x="76" y="118" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="14.5" fill="#8b90a0">现有 ~/.ssh/config 配置。</text>
   </g>
 </svg>

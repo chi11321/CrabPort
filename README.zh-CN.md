@@ -1,76 +1,90 @@
 <p align="center">
-  <img src="./assets/readme/hero.zh-CN.svg" width="100%"
-       alt="CrabPort —— 基于 Rust + GPUI 的 SSH / Telnet / 串口 / SFTP / 隧道 / 代理 / 内置轻量 AI Agent 终端">
+  <img src="./assets/readme/hero.zh-CN.gif" width="100%"
+       alt="CrabPort v0.2 —— 基于 Rust + GPUI 0.3 的跨平台终端工作区，集成 Blocks 模式、多窗格分屏同步输入、SFTP、SSH 隧道、代理与审批式轻量 AI Agent">
 </p>
 
 <p align="center">
   <a href="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml"><img alt="CI" src="https://github.com/chi11321/CrabPort/actions/workflows/dev.yml/badge.svg?branch=dev"></a>
+  <a href="https://github.com/chi11321/CrabPort/releases"><img alt="Release" src="https://img.shields.io/badge/release-v0.2.0-6366f1.svg"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg">
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.100%2B-orange.svg">
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a>
 </p>
 
 ---
 
-CrabPort 旨在实现一个把 SSH、Telnet、串口、SFTP、隧道、代理路由和内置轻量 AI Agent 收进同一窗口的跨平台终端 —— 使用 Rust 编写，基于 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)（Zed 编辑器的 GPU 加速 UI 框架）渲染。
+**CrabPort** 是一款基于 Rust 与 [GPUI 0.3](https://github.com/zed-industries/gpui) 构建的 GPU 加速跨平台终端工作区，将 SSH、Telnet、串口、本地终端、SFTP、SSH 隧道、代理路由、**Blocks 模式**、**多窗格同步输入**与**审批式轻量 AI Agent** 收入同一原生窗口。
 
-每条主机配置自带凭据、代理和串口参数；打开终端标签页时，如果后端支持，SFTP、隧道和命令历史会一并挂载，另有一个专属的 AI 助手面板。凭据使用 AES-256-GCM 在本地加密存储。
+每条主机配置独立携带 AES-256-GCM 加密凭据、跳板机/代理链与串口参数；打开终端标签页后，SFTP 传输中心、端口转发、历史与代码片段、实时多磁盘监控以及可感知所有分屏的 AI 助手即刻就绪。
 
-## 截图
+## 界面截图
 
-![主界面](assets/screenshots/PixPin_2026-07-25_19-23-34.png)
+### Blocks 模式、多窗格分屏、同步输入与 AI Agent
+![Blocks 模式分屏、同步输入与多窗格 AI Agent](assets/screenshots/blocks-split-agent.png)
 
-![终端与 SFTP 面板](assets/screenshots/PixPin_2026-07-25_19-24-09.png)
+### 主页工作区 —— 会话与隧道管理
+| 会话分组管理 | SSH 隧道管理 |
+| :---: | :---: |
+| ![主页会话工作区](assets/screenshots/home-sessions.png) | ![主页隧道工作区](assets/screenshots/home-tunnels.png) |
 
-![第三视图](assets/screenshots/PixPin_2026-07-25_19-24-59.png)
+### 多磁盘占用浮窗与 Blocks 命令栏
+![Blocks 模式与多磁盘占用浮窗](assets/screenshots/disk-popover.png)
 
 ## 功能特性
 
 <p align="center">
   <img src="./assets/readme/features.zh-CN.svg" width="100%"
-       alt="功能网格：多标签终端、SFTP 面板、SSH 隧道、代理路由、串口、凭据加密、历史与片段、主题、设置，以及能在终端会话里干活的内置轻量 AI Agent">
+       alt="CrabPort v0.2 功能特性：Blocks 模式与智能补全、多窗格分屏与同步输入、审批式 AI Agent、多协议终端、SFTP 传输中心、SSH 隧道、代理与受信任主机、历史与代码片段、RGBA 主题编辑器、内置静默更新与加密凭据库">
 </p>
+
+### Blocks 模式与智能补全
+- **结构化命令块**：每条命令与 ANSI 彩色输出独立成块、支持折叠与视口虚拟渲染；进入 `vim`、`htop`、`less`、`tmux` 等全屏 TUI 时自动无感回退至经典 PTY。
+- **全链路智能补全**：融合会话/持久化历史、全局**代码片段**（支持按名称或命令文本检索）、内置 TOML 规范 + 社区 `tldr-pages` 索引、本机登录 Shell `PATH` 扫描以及本地/远程 SSH 目录补全，支持 `Tab` / `→` 连续逐级补全与虚拟滚动浏览完整列表。
+- **输出可点击链接**：按住 `⌘+左键`（macOS）/ `Ctrl+左键`（Windows & Linux）可在访达/文件管理器中打开目录、用默认应用打开文件（兼容 `:line:col` 与 OSC 8 超链接），或在浏览器打开网页链接。
+- **块内搜索与行过滤**：`⌘/Ctrl+F` 实时高亮匹配项，开启**过滤按钮**后每个命令块内仅渲染匹配到的行，再次按下搜索快捷键即可关闭。
+
+### 多窗格分屏与同步输入
+- 支持将标签拖拽至终端上下左右四边自动预览分屏、跨标签合并/拆出窗格、FLIP 布局缓动重排，并持久化各窗格分屏比例。
+- 一键开启**同步输入（Sync Input）**，草稿与命令实时广播至同标签页下的全部终端窗格。
 
 ## 内置轻量 AI Agent
 
-每个终端标签页都自带一个轻量 AI Agent，而且它不只是回答问题——它能在那个会话里干活：读取终端输出、在带外执行命令或把命令敲进实时终端、读取本地文件与目录、发起 HTTP 请求、在当前连接上定义临时隧道，以及通过 SFTP 浏览和传输文件。
+每个终端标签页自带独立的轻量 AI Agent（`crabport-agent`），可同时访问该标签页下的**所有分屏终端**：读取屏幕与命令块输出、带外执行或在实时终端输入命令、读取本地文件、通过隧道发起 HTTP 请求、管理临时隧道及 SFTP 文件传输。
 
 <p align="center">
   <img src="./assets/readme/ai-agent.zh-CN.svg" width="100%"
-       alt="一张工具调用审批卡片：写明要执行的命令，右侧是拒绝与允许按钮；旁边是 Agent 的工具清单和按工具的权限设置">
+       alt="AI Agent 工具调用审批卡片：展示目录、确切命令与预期结果，右侧为拒绝与允许按钮，以及按工具粒度的确认/允许/拒绝权限设置">
 </p>
 
-任何操作都先经过你。每次工具调用都会有一张卡片，写明确切的命令或路径、以及它想达成什么，由你决定拒绝还是允许。信得过的工具可以按工具设置为不再询问，不想让它碰的直接拒绝——都在「设置 → AI → Agent 权限」里。长对话会自动压缩历史，工作可以一直继续，不会卡在模型的上下文窗口上。
+所有操作都先经过你的确认。每次工具调用均以审批卡片明确展示待执行的命令或路径；你也可以在「**设置 → AI → Agent 权限**」中按单个工具配置「询问 / 允许 / 拒绝」，长对话会自动压缩上下文以持续推进任务。
 
 ## 架构概览
 
 <p align="center">
   <img src="./assets/readme/architecture.zh-CN.svg" width="100%"
-       alt="示意图：主机配置经由代理层流向 SSH / Telnet / 串口后端，再驱动一个挂载了 SFTP、隧道、历史和轻量 AI Agent 的终端标签页">
+       alt="架构图：crabport-core 加密配置库经由 crabport-proxy 流向共享 tokio 运行时的 SSH/Telnet/串口/本地 PTY 后端，驱动基于 GPUI 0.3 的分屏工作区、crabport-blocks、SFTP 传输中心、隧道与 crabport-agent">
 </p>
 
-每条主机记录把连接类型、凭据、代理和串口参数存入本地 SQLite 数据库。代理层包裹传输（直连 TCP、SOCKS5 或 HTTP(S) CONNECT），再把流交给 SSH（russh）、Telnet（RFC 854）或串口（`serialport`）后端。所有后端共享同一个 tokio 运行时；SSH 后端额外向标签页暴露 SFTP、隧道和命令历史。轻量 AI Agent（`crabport-agent` crate）驱动的也是这条会话：工具在后台线程运行，每次调用都先在面板里等你确认。
+所有核心无头引擎（`crabport-blocks`、`crabport-agent`、`crabport-terminal`、`crabport-sftp`、`crabport-ssh`、`crabport-proxy`、`crabport-tunnel`）均与 GPUI 零耦合、共享统一 `tokio` 运行时，并具备独立单元测试。
 
 ## 下载安装
 
-前往 [Releases 页面](https://github.com/chi11321/CrabPort/releases) 下载对应平台版本：
+前往 [Releases 页面](https://github.com/chi11321/CrabPort/releases) 下载最新 v0.2 版本 —— 安装后即可通过**内置静默更新器**自动择优加速源、校验 SHA-256 并无感下载重启升级。
 
 | 平台 | 下载文件 | 说明 |
 |------|----------|------|
 | macOS (Apple Silicon) | `CrabPort-v*-macos-aarch64.dmg` | 打开 `.dmg`，将 CrabPort 拖入 `/Applications` |
 | macOS (Intel) | `CrabPort-v*-macos-x86_64.dmg` | 打开 `.dmg`，将 CrabPort 拖入 `/Applications` |
-| Linux (x64) | `CrabPort-v*-linux-x86_64.AppImage` | 赋予执行权限后双击运行，内置运行时依赖 |
-| Linux (arm64) | `CrabPort-v*-linux-aarch64.AppImage` | 赋予执行权限后双击运行，内置运行时依赖 |
+| Linux (x64) | `CrabPort-v*-linux-x86_64.AppImage` | `chmod +x` 后直接运行，内置运行时库 |
+| Linux (arm64) | `CrabPort-v*-linux-aarch64.AppImage` | `chmod +x` 后直接运行，内置运行时库 |
 | Windows (x64) | `CrabPort-v*-windows-x86_64.zip` | 解压后运行 `CrabPort.exe` |
-| Windows (arm64) | `CrabPort-v*-windows-aarch64.zip` | 解压后运行 `CrabPort.exe` |
+| Windows (arm64) | `CrabPort-v*-windows-arm64.zip` | 解压后运行 `CrabPort.exe` |
 
-> macOS 版本以 `.dmg` 磁盘镜像分发。Linux 版本以 `.AppImage` 分发，内置 X11 / Wayland / Vulkan / fontconfig 等运行时库，无需手动安装系统依赖。Windows 版本以 `.zip` 分发，因 cargo-bundle v0.11.0 存在 MSI 打包 bug，暂不提供 `.msi` 安装包。
-
-**macOS 首次启动提示**：可能会出现"无法验证开发者"警告。右键点击应用 → 选择"打开"即可绕过，或在终端执行：
+**macOS 首次启动提示**：若系统提示“无法验证开发者”，右键点击应用 → 选择**打开**，或在终端执行：
 
 ```bash
 xattr -cr /Applications/CrabPort.app
@@ -78,20 +92,11 @@ xattr -cr /Applications/CrabPort.app
 
 ## 从源码构建
 
-### 前置要求
-
-- **Rust 1.100+**（推荐使用 [rustup](https://rustup.rs/) 安装）
-- 平台原生构建工具链
-
-### 各平台依赖
-
-**macOS** —— Xcode Command Line Tools：
-
-```bash
-xcode-select --install
-```
-
-**Linux**（Debian/Ubuntu）：
+### 环境要求
+- **Rust 1.100+**（推荐通过 [rustup](https://rustup.rs/) 安装）
+- **macOS**：Xcode Command Line Tools（`xcode-select --install`）
+- **Windows**：Visual Studio Build Tools（MSVC 工具链）
+- **Linux（Debian/Ubuntu）**：
 
 ```bash
 sudo apt-get install -y \
@@ -106,21 +111,17 @@ sudo apt-get install -y \
   libssl-dev pkg-config
 ```
 
-**Windows** —— MSVC 工具链（随 Visual Studio Build Tools 安装）。
-
-### 编译运行
+### 编译、运行与打包
 
 ```bash
 git clone https://github.com/chi11321/CrabPort.git
 cd CrabPort
 
-cargo run                 # Debug 模式
-cargo build --release     # Release 编译
+cargo run                 # Debug 模式运行
+cargo build --release     # Release 构建
 ```
 
-### 打包为各平台安装包
-
-需先安装 [cargo-bundle](https://github.com/burtonageo/cargo-bundle)（打包配置使用 v0.12 的元数据格式，需要 0.12 或更高版本）：
+使用 [cargo-bundle](https://github.com/burtonageo/cargo-bundle)（需 v0.12+）打包各平台安装包：
 
 ```bash
 cargo install cargo-bundle --locked
@@ -130,38 +131,33 @@ cargo install cargo-bundle --locked
 |------|------|------|
 | macOS | `cargo bundle --release --format dmg` | `target/release/bundle/dmg/CrabPort.dmg` |
 | Linux | `cargo bundle --release --format appimage` | `target/release/bundle/appimage/CrabPort_*.AppImage` |
-| Windows | `cargo build --release`，然后手动压缩 `.exe` | `CrabPort.exe`（`.zip`） |
-
-> Windows 暂不使用 cargo-bundle 打包：其 v0.11.0 的 MSI 打包器存在一个将字符串写入二进制列的 bug，因此 CI 与本地均直接压缩 `.exe` 分发。
+| Windows | `cargo build --release` 后手动压缩 `CrabPort.exe` | `CrabPort.exe`（`.zip`） |
 
 ## 数据存储位置
 
-应用数据存储在系统标准目录下：
-
-| 平台 | 路径 |
+| 平台 | 目录 |
 |------|------|
 | macOS | `~/Library/Application Support/crabport/` |
 | Linux | `~/.local/share/crabport/` |
 | Windows | `%APPDATA%\crabport\` |
 
-包含以下文件：
-
-- `crabport.db` —— SQLite 数据库（主机、凭据、片段、隧道、代理）
-- `.key` —— AES-256 加密密钥，随机生成。请勿删除，否则已存凭据无法解密。
-- `config.toml` —— 应用配置（语言、主题、外观），原子写入。
+- `crabport.db` —— SQLite 数据库（主机、加密凭据、片段、隧道、代理、分组、Known Hosts）
+- `.key` —— 随机生成的 AES-256 主密钥（**请妥善备份，切勿删除**，否则已存凭据无法解密）
+- `config.toml` —— 应用配置（语言、主题、动效速度、Blocks 偏好、AI 权限）
+- `themes/` 与 `blocks/` —— 自定义 RGBA 主题文件与用户自定义 TOML 命令补全规范
 
 ## 技术栈
 
 <p align="center">
   <img src="./assets/readme/tech-stack.zh-CN.svg" width="100%"
-       alt="技术栈：Rust 2024、GPUI + gpui-component + gpui-animation、russh / russh-sftp / alacritty_terminal / serialport、rusqlite / aes-gcm / tokio / smol / rust-i18n">
+       alt="技术栈：Rust 2024（MSRV 1.100+）、GPUI 0.3、gpui-component 1.1、gpui-animation 0.3.2、russh、russh-sftp、alacritty_terminal、serialport、crabport-blocks、crabport-agent、rusqlite、aes-gcm、tokio、smol、rust-i18n">
 </p>
 
 ## 路线图
 
 <p align="center">
   <img src="./assets/readme/roadmap.zh-CN.svg" width="100%"
-       alt="路线图：已完成——设置、主题、连接、SFTP、隧道、代理、历史、内置轻量 AI Agent；待办——会话同步、插件">
+       alt="路线图：v0.2 已完成 Blocks 模式、多窗格分屏同步输入、多窗格 AI Agent、SFTP 传输中心、SSH 隧道与代理、RGBA 主题编辑器、Known Hosts、内置静默更新；后续规划 Blocks 内联 /agent 执行、加密跨设备同步与插件系统">
 </p>
 
 ## 许可证
