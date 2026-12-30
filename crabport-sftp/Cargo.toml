@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1"
-russh = "0.45"
+russh = "0.65"
 russh-sftp = "2"
 tokio = { version = "1", features = ["rt", "fs", "io-util", "macros", "sync"] }
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
