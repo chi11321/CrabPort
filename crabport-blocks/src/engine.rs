@@ -164,6 +164,7 @@ impl BlockEngine {
                 finished_at: None,
                 status: BlockStatus::Running,
                 lines: Vec::new(),
+                output_rev: 0,
                 collapsed: false,
                 start_abs_line,
                 start_osc_seq,
@@ -250,6 +251,7 @@ impl BlockEngine {
                 finished_at: None,
                 status: BlockStatus::Running,
                 lines: Vec::new(),
+                output_rev: 0,
                 collapsed: false,
                 start_abs_line: ext.start_abs_line,
                 start_osc_seq: ext.start_osc_seq,
@@ -465,6 +467,7 @@ impl BlockEngine {
 
         if lines_changed {
             block.lines = captured;
+            block.output_rev = block.output_rev.wrapping_add(1);
             self.pending_scroll_bottom = true;
         }
 
@@ -614,6 +617,7 @@ fn snapshot_styled_block_lines(
                 let bold = cell.flags.contains(Flags::BOLD);
                 let italic = cell.flags.contains(Flags::ITALIC);
                 let underline = cell.flags.contains(Flags::UNDERLINE);
+                let hyperlink = cell.hyperlink().map(|h| h.uri().to_string());
 
                 let ch = cell.c;
                 row_plain.push(ch);
@@ -624,6 +628,7 @@ fn snapshot_styled_block_lines(
                         && last.bold == bold
                         && last.italic == italic
                         && last.underline == underline
+                        && last.hyperlink == hyperlink
                 });
                 if can_merge {
                     let last = spans.last_mut().unwrap();
@@ -650,6 +655,7 @@ fn snapshot_styled_block_lines(
                         bold,
                         italic,
                         underline,
+                        hyperlink,
                     });
                 }
             }

@@ -21,6 +21,7 @@ use gpui_component::{Sizable, Size};
 use rust_i18n::t;
 
 use crate::color::*;
+use crate::components::tooltip::TooltipController;
 use crate::motion::{EASE_OUT, RADIUS_MD, duration_slow};
 
 /// Height of the search bar row (px). Matches the split/panel button
@@ -34,6 +35,14 @@ const SEARCH_BAR_HEIGHT: f32 = 28.0;
 pub enum SearchDirection {
     Next,
     Prev,
+}
+
+/// Optional line-filter toggle rendered inside the search bar when Blocks mode
+/// is active ("show only matching lines inside each block").
+pub struct SearchFilterToggle {
+    pub active: bool,
+    pub tooltip: Option<Entity<TooltipController>>,
+    pub on_toggle: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
 /// Render the search bar as an animated-height row.
@@ -55,6 +64,7 @@ pub fn render_search_bar<
     visible: bool,
     active: Option<usize>,
     total: usize,
+    filter: Option<SearchFilterToggle>,
     on_direction: D,
     on_close: C,
 ) -> impl IntoElement + use<D, C> {
@@ -108,6 +118,69 @@ pub fn render_search_bar<
                 .justify_center()
                 .child(counter),
         )
+        // Optional Blocks line-filter toggle button ("仅显示匹配行").
+        .when_some(filter, |el, toggle| {
+            let filter_active = toggle.active;
+            let on_toggle = toggle.on_toggle;
+            let tooltip_hover = toggle.tooltip.clone();
+            let tooltip_click = toggle.tooltip;
+            let tip_label = t!("terminal.search.filter_lines").to_string();
+            let accent = input_border_focused();
+            let rest_bg = if filter_active {
+                rgba((accent << 8) | 0x2E)
+            } else {
+                rgba((surface_hover() << 8) | 0x00)
+            };
+            let hover_bg = if filter_active {
+                rgba((accent << 8) | 0x44)
+            } else {
+                rgb(surface_hover()).into()
+            };
+            let icon_color = if filter_active {
+                rgb(accent)
+            } else {
+                rgb(text_muted())
+            };
+            el.child(
+                div()
+                    .id("search-filter-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded(RADIUS_MD)
+                    .bg(rest_bg)
+                    .when(filter_active, |b| {
+                        b.border_1().border_color(rgba((accent << 8) | 0x88))
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_hover(move |hovered, w, cx| {
+                        if let Some(t) = &tooltip_hover {
+                            if *hovered {
+                                t.update(cx, |ctrl, cx| {
+                                    ctrl.show(tip_label.clone(), w.mouse_position(), cx);
+                                });
+                            } else {
+                                t.update(cx, |ctrl, cx| ctrl.hide(cx));
+                            }
+                        }
+                    })
+                    .on_click(move |_e, w, cx| {
+                        if let Some(t) = &tooltip_click {
+                            t.update(cx, |ctrl, cx| ctrl.dismiss(cx));
+                        }
+                        on_toggle(w, cx);
+                    })
+                    .child(
+                        svg()
+                            .path("icons/list-filter.svg")
+                            .size_3()
+                            .text_color(icon_color),
+                    ),
+            )
+        })
         // Prev button.
         .child(
             div()

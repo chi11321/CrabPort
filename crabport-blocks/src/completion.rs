@@ -23,6 +23,7 @@ use crate::available::AvailableCommands;
 use crate::spec::{CompletionCatalog, PathCompletionMode, global_catalog};
 
 const MAX_COMPLETIONS: usize = 8;
+const MAX_PER_GROUP_WHEN_BOTH_EXCEED: usize = 4;
 const LOCAL_DIR_CACHE_TTL: Duration = Duration::from_secs(2);
 const REMOTE_DIR_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -394,6 +395,7 @@ impl CompletionEngine {
                 catalog.resolve_context(&tokens, ends_with_space);
 
             // 2. Subcommand / flag completions from TOML spec
+            let mut matched_subcmds = 0usize;
             if editing_subcmd {
                 for sub in subs {
                     if !active_tok.is_empty() && sub.name == active_tok {
@@ -405,6 +407,7 @@ impl CompletionEngine {
                         score_match(active_tok, &sub.name)
                     };
                     if let Some(s) = matched {
+                        matched_subcmds += 1;
                         let insert = format!("{prefix_line}{}", sub.name);
                         if seen.insert(insert.clone()) {
                             let desc = if sub.description.is_empty() {
@@ -425,18 +428,32 @@ impl CompletionEngine {
             }
 
             // 3. Smart path completion:
-            //    - Triggered whenever the TOML spec declares `complete_path != None`, OR
+            //    - Triggered whenever the TOML spec declares `complete_path != None`,
             //    - Triggered automatically whenever the user explicitly types a
-            //      path-like token (`/`, `\`, `./`, `../`, `~/`) for ANY command!
+            //      path-like token (`/`, `\`, `./`, `../`, `~/`), OR
+            //    - Default shell behavior: for any argument position after a
+            //      command (e.g. `open `, `open Cargo`, `bat README`, `python3 app`)
+            //      where subcommands aren't being listed (or didn't match the
+            //      typed prefix), complete files & directories in the current
+            //      working directory without requiring `./`!
             let explicit_path_token = active_tok.contains('/')
                 || active_tok.contains('\\')
                 || active_tok == "~"
                 || active_tok == "."
                 || active_tok == "..";
 
+            let root_cmd = tokens[0];
+            let no_path_cmd = matches!(
+                root_cmd,
+                "pwd" | "clear" | "cls" | "clear-host" | "exit" | "logout" | "whoami" | "uptime"
+                    | "history"
+            );
+            let fallback_cwd_paths = !no_path_cmd
+                && (!editing_subcmd || (!active_tok.is_empty() && matched_subcmds == 0));
+
             let effective_path_mode = if spec_path_mode != PathCompletionMode::None {
                 spec_path_mode
-            } else if explicit_path_token {
+            } else if explicit_path_token || fallback_cwd_paths {
                 PathCompletionMode::All
             } else {
                 PathCompletionMode::None
@@ -457,14 +474,48 @@ impl CompletionEngine {
             }
         }
 
-        // Sort highest score first, then shorter label, then alphabetical.
-        candidates.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.label.len().cmp(&b.label.len()))
-                .then_with(|| a.label.cmp(&b.label))
-        });
-        candidates.truncate(MAX_COMPLETIONS);
+        // Balance history vs command/subcommand/path completions: when both
+        // groups exceed 4 items, cap each group at 4 so neither starves the
+        // other; otherwise let the larger group use the remaining slots up to
+        // `MAX_COMPLETIONS`.
+        let (mut history_items, mut command_items): (Vec<CompletionItem>, Vec<CompletionItem>) =
+            candidates
+                .into_iter()
+                .partition(|item| item.kind == CompletionKind::History);
+
+        let sort_items = |items: &mut Vec<CompletionItem>| {
+            items.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| a.label.len().cmp(&b.label.len()))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+        };
+        sort_items(&mut history_items);
+        sort_items(&mut command_items);
+
+        let (hist_cap, comp_cap) = if history_items.len() > MAX_PER_GROUP_WHEN_BOTH_EXCEED
+            && command_items.len() > MAX_PER_GROUP_WHEN_BOTH_EXCEED
+        {
+            (
+                MAX_PER_GROUP_WHEN_BOTH_EXCEED,
+                MAX_PER_GROUP_WHEN_BOTH_EXCEED,
+            )
+        } else if history_items.len() <= MAX_PER_GROUP_WHEN_BOTH_EXCEED {
+            let h = history_items.len();
+            (h, MAX_COMPLETIONS.saturating_sub(h))
+        } else {
+            let c = command_items.len();
+            (MAX_COMPLETIONS.saturating_sub(c), c)
+        };
+
+        history_items.truncate(hist_cap);
+        command_items.truncate(comp_cap);
+
+        let mut candidates = Vec::with_capacity(history_items.len() + command_items.len());
+        candidates.extend(history_items);
+        candidates.extend(command_items);
+        sort_items(&mut candidates);
 
         // Inline ghost text: strict case-sensitive prefix match on the top item.
         let inline_ghost = candidates
@@ -1015,5 +1066,119 @@ mod tests {
         // `mydeploy` came from user custom TOML → kept even though not in PATH.
         let custom = engine.query_with_catalog("myde", &ctx, &catalog);
         assert!(custom.items.iter().any(|i| i.insert_text == "mydeploy"));
+    }
+
+    #[test]
+    fn caps_history_and_command_completions_at_four_each_when_both_exceed_four() {
+        let mut engine = CompletionEngine::new();
+        let history: Vec<String> = (1..=7).map(|i| format!("git custom-hist-{i}")).collect();
+        let ctx = CompletionContext {
+            session_commands: &[],
+            history: &history,
+            cwd: None,
+            local_home: None,
+            is_remote: false,
+            remote_path_completion: false,
+            remote_dir: None,
+            available_commands: None,
+            host_cmd_description: None,
+        };
+
+        // `git ` has many built-in subcommands (> 4) AND 7 matching history items (> 4).
+        let res = engine.query("git ", &ctx);
+        let hist_count = res
+            .items
+            .iter()
+            .filter(|i| i.kind == CompletionKind::History)
+            .count();
+        let comp_count = res
+            .items
+            .iter()
+            .filter(|i| i.kind != CompletionKind::History)
+            .count();
+        assert_eq!(hist_count, 4);
+        assert_eq!(comp_count, 4);
+        assert_eq!(res.items.len(), 8);
+    }
+
+    #[test]
+    fn lets_larger_group_fill_remaining_slots_when_other_has_fewer_than_four() {
+        let mut engine = CompletionEngine::new();
+        let history = vec![
+            "git custom-hist-1".to_string(),
+            "git custom-hist-2".to_string(),
+        ];
+        let ctx = CompletionContext {
+            session_commands: &[],
+            history: &history,
+            cwd: None,
+            local_home: None,
+            is_remote: false,
+            remote_path_completion: false,
+            remote_dir: None,
+            available_commands: None,
+            host_cmd_description: None,
+        };
+
+        // 2 history items + many git subcommands -> 2 history + 6 completions = 8.
+        let res = engine.query("git ", &ctx);
+        let hist_count = res
+            .items
+            .iter()
+            .filter(|i| i.kind == CompletionKind::History)
+            .count();
+        let comp_count = res
+            .items
+            .iter()
+            .filter(|i| i.kind != CompletionKind::History)
+            .count();
+        assert_eq!(hist_count, 2);
+        assert_eq!(comp_count, 6);
+        assert_eq!(res.items.len(), 8);
+    }
+
+    #[test]
+    fn completes_cwd_files_after_space_for_open_and_unlisted_commands_without_dot_slash() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabport-blocks-cwd-comp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(dir.join("README.md"), "# hi\n").unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+
+        let mut engine = CompletionEngine::new();
+        let ctx = CompletionContext {
+            session_commands: &[],
+            history: &[],
+            cwd: Some(&dir_str),
+            local_home: None,
+            is_remote: false,
+            remote_path_completion: false,
+            remote_dir: None,
+            available_commands: None,
+            host_cmd_description: None,
+        };
+
+        // `open ` completes current-directory files & folders without `./`.
+        let open_space = engine.query("open ", &ctx);
+        assert!(open_space.items.iter().any(|i| i.insert_text == "open README.md"));
+        assert!(open_space.items.iter().any(|i| i.label == "notes/"));
+
+        // `open REA` narrows down to `README.md`.
+        let open_prefix = engine.query("open REA", &ctx);
+        assert!(open_prefix.items.iter().any(|i| i.insert_text == "open README.md"));
+
+        // Even a command not listed in `builtin.toml` completes cwd entries after space.
+        let custom_cmd = engine.query("mycustomviewer ", &ctx);
+        assert!(
+            custom_cmd
+                .items
+                .iter()
+                .any(|i| i.insert_text == "mycustomviewer README.md")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

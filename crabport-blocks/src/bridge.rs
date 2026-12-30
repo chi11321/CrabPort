@@ -187,6 +187,7 @@ mod tests {
                 bold: false,
                 italic: false,
                 underline: false,
+                hyperlink: None,
             }],
         }];
         bridge.sync_snapshot(&engine.blocks, engine.selected_block);

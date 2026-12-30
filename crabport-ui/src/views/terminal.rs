@@ -275,6 +275,16 @@ pub struct TerminalView {
     /// Index into `search_matches` of the currently-active (highlighted)
     /// match, or `None` if none is active.
     search_active: Option<usize>,
+    /// When `true` in Blocks mode, each block renders only lines matching
+    /// `search_query` and non-matching blocks are hidden.
+    blocks_search_filter: bool,
+    /// Cached Blocks-mode search hits for `search_query`.
+    blocks_search_matches: Vec<blocks::BlockSearchHit>,
+    /// Active index into `blocks_search_matches`.
+    blocks_search_active: Option<usize>,
+    /// Last `(block_count, last_output_rev)` synced into `blocks_search_matches`
+    /// so live streaming output refreshes Blocks search hits automatically.
+    blocks_search_sig: (usize, u64),
     /// Generation counter for the debounced search recompute. Each keystroke
     /// bumps it; the timer task that fires afterwards only runs the search if
     /// the counter still matches, so a burst of typing produces one scan
@@ -719,6 +729,10 @@ impl TerminalView {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_active: None,
+            blocks_search_filter: false,
+            blocks_search_matches: Vec::new(),
+            blocks_search_active: None,
+            blocks_search_sig: (0, 0),
             search_debounce: 0,
             blocks: blocks::BlocksState::new(),
             blocks_ui_was_active: false,
@@ -2044,11 +2058,9 @@ impl TerminalView {
         self.pane_active = active;
         self.pane_sync_input = sync_input;
         if multi_changed {
-            let blocks_ui_active =
-                crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
-                    && !self.session.alt_screen_active();
+            let blocks_ui_active = self.is_blocks_ui_active();
             self.blocks
-                .set_multi_pane_clearance(multi_pane, blocks_ui_active);
+                .set_top_clearance(multi_pane, self.search_visible, blocks_ui_active);
         }
     }
 
@@ -2525,6 +2537,34 @@ impl TerminalView {
     // Search
     // -----------------------------------------------------------------
 
+    /// True when Blocks UI is currently displayed (Blocks mode enabled in
+    /// config and no full-screen TUI holds `ALT_SCREEN`).
+    pub fn is_blocks_ui_active(&self) -> bool {
+        crabport_core::config::with(|cfg| cfg.appearance.terminal.block_mode)
+            && !self.session.alt_screen_active()
+    }
+
+    pub fn blocks_search_filter(&self) -> bool {
+        self.blocks_search_filter
+    }
+
+    pub fn toggle_blocks_search_filter(&mut self, cx: &mut Context<Self>) {
+        self.blocks_search_filter = !self.blocks_search_filter;
+        if self.is_blocks_ui_active() {
+            self.recompute_matches();
+            self.blocks_search_active = if self.blocks_search_matches.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            if let Some(idx) = self.blocks_search_active {
+                self.activate_match(idx, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
     /// Toggle the search overlay open/closed. When opening, lazily creates
     /// the `InputState` entity (bound to the current window) and focuses
     /// it so the user can start typing immediately.
@@ -2566,11 +2606,21 @@ impl TerminalView {
             self.search_state = Some(state);
         }
         self.search_visible = true;
+        let blocks_active = self.is_blocks_ui_active();
+        self.blocks
+            .set_top_clearance(self.multi_pane, true, blocks_active);
         // Clear any selection so the search highlights are the only overlay.
         *self.selection.lock() = None;
+        self.blocks.clear_output_selection();
         if let Some(state) = &self.search_state {
             // Focus the search input so typing goes straight into the query.
             state.focus_handle(cx).focus(window, cx);
+            let existing = state.read(cx).value().to_string();
+            if !existing.is_empty() && existing != self.search_query {
+                self.search_query = existing;
+                self.select_initial_match(cx);
+                return;
+            }
         }
         cx.notify();
     }
@@ -2580,10 +2630,20 @@ impl TerminalView {
         // Clear matches so highlights disappear.
         self.search_matches.clear();
         self.search_active = None;
+        self.blocks_search_matches.clear();
+        self.blocks_search_active = None;
+        self.blocks_search_filter = false;
         self.search_query.clear();
-        // Return keyboard focus to the terminal pane so the user can
-        // resume typing immediately after closing the search.
-        self.focus_handle.focus(window, cx);
+        let blocks_active = self.is_blocks_ui_active();
+        self.blocks
+            .set_top_clearance(self.multi_pane, false, blocks_active);
+        // Return keyboard focus to the active terminal input (Blocks composer
+        // when in Blocks mode, classic PTY focus handle otherwise).
+        if blocks_active {
+            blocks::focus_blocks_input(&mut self.blocks, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -2598,6 +2658,14 @@ impl TerminalView {
     fn on_search_query_changed(&mut self, query: &str, cx: &mut Context<Self>) {
         const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
         self.search_query = query.to_string();
+        if self.is_blocks_ui_active() {
+            // Blocks search runs in memory on captured block lines — update
+            // immediately without waiting for PTY lock debounce so filtering
+            // feels crisp and instantaneous.
+            self.search_debounce = self.search_debounce.wrapping_add(1);
+            self.select_initial_match(cx);
+            return;
+        }
         self.search_debounce = self.search_debounce.wrapping_add(1);
         let generation = self.search_debounce;
         let entity = cx.entity().downgrade();
@@ -2620,6 +2688,19 @@ impl TerminalView {
     /// closest to the cursor.
     fn select_initial_match(&mut self, cx: &mut Context<Self>) {
         self.recompute_matches();
+        if self.is_blocks_ui_active() {
+            self.blocks_search_active = if self.blocks_search_matches.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            if let Some(idx) = self.blocks_search_active {
+                self.activate_match(idx, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
         self.search_active = self.compute_initial_active();
         if let Some(idx) = self.search_active {
             self.activate_match(idx, cx);
@@ -2638,10 +2719,37 @@ impl TerminalView {
         self.select_initial_match(cx);
     }
 
-    /// Re-run the search against the current terminal grid. Called when
-    /// the query changes or when the grid is invalidated (resize, new
-    /// output). Safe to call even when the search overlay is closed.
+    fn current_blocks_sig(&self) -> (usize, u64) {
+        let len = self.blocks.blocks().len();
+        let last_rev = self.blocks.blocks().last().map_or(0, |b| b.output_rev);
+        (len, last_rev)
+    }
+
+    /// Re-run the search against the current terminal grid (or Blocks output).
     fn recompute_matches(&mut self) {
+        if self.is_blocks_ui_active() {
+            self.blocks_search_sig = self.current_blocks_sig();
+            if self.search_query.is_empty() {
+                self.blocks_search_matches.clear();
+                self.blocks_search_active = None;
+                return;
+            }
+            self.blocks_search_matches = blocks::compute_block_search_hits(
+                self.blocks.blocks(),
+                &self.search_query,
+                self.blocks_search_filter,
+            );
+            if let Some(idx) = self.blocks_search_active
+                && idx >= self.blocks_search_matches.len()
+            {
+                self.blocks_search_active = if self.blocks_search_matches.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                };
+            }
+            return;
+        }
         if self.search_query.is_empty() {
             self.search_matches.clear();
             self.search_active = None;
@@ -2682,6 +2790,23 @@ impl TerminalView {
 
     /// Advance the active match in the given direction, wrapping around.
     pub fn advance_match(&mut self, dir: search::SearchDirection, cx: &mut Context<Self>) {
+        if self.is_blocks_ui_active() {
+            if self.blocks_search_matches.is_empty() {
+                self.flush_pending_search(cx);
+                return;
+            }
+            let len = self.blocks_search_matches.len();
+            let new_idx = match (self.blocks_search_active, dir) {
+                (Some(i), search::SearchDirection::Next) => Some((i + 1) % len),
+                (Some(i), search::SearchDirection::Prev) => Some((i + len - 1) % len),
+                (None, _) => Some(0),
+            };
+            if let Some(idx) = new_idx {
+                self.blocks_search_active = Some(idx);
+                self.activate_match(idx, cx);
+            }
+            return;
+        }
         if self.search_matches.is_empty() {
             // Enter right after typing: the debounced scan has not run yet,
             // so run it now rather than ignoring the key.
@@ -2700,8 +2825,25 @@ impl TerminalView {
         }
     }
 
-    /// Scroll the terminal to the match at `index` and request a repaint.
+    /// Scroll the terminal (or Blocks feed) to the match at `index` and repaint.
     fn activate_match(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.is_blocks_ui_active() {
+            if let Some(hit) = self.blocks_search_matches.get(index).cloned() {
+                self.blocks.set_selected_block(Some(hit.block_id));
+                if let Some(b) = self
+                    .blocks
+                    .engine
+                    .blocks
+                    .iter_mut()
+                    .find(|b| b.id == hit.block_id)
+                {
+                    b.collapsed = false;
+                }
+                self.blocks.scroll_to_block(hit.block_id);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(m) = self.search_matches.get(index) {
             self.session.scroll_to_match(m);
             self.needs_repaint
@@ -2724,11 +2866,19 @@ impl TerminalView {
     }
 
     pub fn search_active(&self) -> Option<usize> {
-        self.search_active
+        if self.is_blocks_ui_active() {
+            self.blocks_search_active
+        } else {
+            self.search_active
+        }
     }
 
     pub fn search_match_count(&self) -> usize {
-        self.search_matches.len()
+        if self.is_blocks_ui_active() {
+            self.blocks_search_matches.len()
+        } else {
+            self.search_matches.len()
+        }
     }
 }
 // ---- GPUI Render ----
@@ -2939,10 +3089,10 @@ impl Render for TerminalView {
         let blocks_presence = gpui_animation::presence::Presence::new(
             ElementId::Name(format!("blocks-mode-presence-{}", self.count).into()),
             blocks_ui_active,
-            crate::motion::duration_base(),
-            crate::motion::EASE_FLUID,
+            crate::motion::duration_drawer(),
+            gpui_animation::transition::general::EaseOutExpo,
         )
-        .exit(crate::motion::duration_fast(), crate::motion::EASE_STANDARD)
+        .exit(crate::motion::duration_popover(), crate::motion::EASE_FLUID)
         .sample(_window, cx);
 
         let mut blocks_transition_overlay: Option<AnyElement> = None;
@@ -3024,6 +3174,58 @@ impl Render for TerminalView {
                                     window.focus(&this.focus_handle, cx);
                                 }
                                 cx.notify();
+                            });
+                        }
+                    }),
+                    on_hover_link: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |source_block_id, next_link, pos, mod_held, cx| {
+                            ent.update(cx, |this, cx| {
+                                // Ignore clear events from a previously hovered
+                                // block after another block has already claimed
+                                // hover during the same MouseMove dispatch pass.
+                                if next_link.is_none()
+                                    && this
+                                        .blocks
+                                        .hovered_link
+                                        .as_ref()
+                                        .is_some_and(|h| h.block_id != source_block_id)
+                                {
+                                    return;
+                                }
+                                let changed_link = this.blocks.set_hovered_link(next_link.clone());
+                                let changed_mod = this.blocks.set_link_modifier_held(mod_held);
+                                if let Some(t) = &this.tooltip {
+                                    if let Some(link) = &next_link {
+                                        let hint = blocks::format_link_tooltip(&link.target);
+                                        t.update(cx, |ctrl, cx| ctrl.show(hint, pos, cx));
+                                    } else if changed_link {
+                                        t.update(cx, |ctrl, cx| ctrl.hide(cx));
+                                    }
+                                }
+                                if changed_link || changed_mod {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_open_link: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |target, cx| {
+                            let tooltip = ent.read(cx).tooltip.clone();
+                            if let Some(t) = tooltip {
+                                t.update(cx, |ctrl, cx| ctrl.dismiss(cx));
+                            }
+                            blocks::open_output_link(&target, cx);
+                        }
+                    }),
+                    on_link_modifier_changed: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |held, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.blocks.set_link_modifier_held(held) {
+                                    cx.notify();
+                                }
                             });
                         }
                     }),
@@ -3155,7 +3357,7 @@ impl Render for TerminalView {
                         }
                     }),
                     on_copy_selected_block: Rc::new({
-                        let ent = entity_for_blocks;
+                        let ent = entity_for_blocks.clone();
                         move |cx| {
                             let text = ent.read(cx).blocks.selected_block().and_then(|id| {
                                 ent.read(cx)
@@ -3170,6 +3372,35 @@ impl Render for TerminalView {
                             }
                         }
                     }),
+                    on_open_search: Rc::new({
+                        let ent = entity_for_blocks;
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.open_search(window, cx);
+                            });
+                        }
+                    }),
+                };
+
+                if self.search_visible
+                    && !self.search_query.is_empty()
+                    && self.current_blocks_sig() != self.blocks_search_sig
+                {
+                    self.recompute_matches();
+                }
+
+                let active_hit = self
+                    .blocks_search_active
+                    .and_then(|idx| self.blocks_search_matches.get(idx))
+                    .map(|h| (h.block_id, h.occ_in_block));
+                let blocks_search = if self.search_visible && !self.search_query.is_empty() {
+                    blocks::BlocksSearchState {
+                        query: &self.search_query,
+                        filter_only: self.blocks_search_filter,
+                        active_hit,
+                    }
+                } else {
+                    blocks::BlocksSearchState::default()
                 };
 
                 let blocks_focused = input_state.read(cx).focus_handle(cx).is_focused(_window);
@@ -3183,7 +3414,9 @@ impl Render for TerminalView {
                     self.multi_pane,
                     pane_active,
                     self.multi_pane && self.pane_sync_input,
+                    self.remote_host.is_empty(),
                     blocks_comp_enabled,
+                    blocks_search,
                     blocks_presence.progress,
                     top_pad,
                     &cwd_label,

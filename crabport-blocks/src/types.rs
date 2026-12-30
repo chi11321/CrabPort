@@ -31,6 +31,8 @@ pub struct BlockSpan {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Optional OSC 8 terminal hyperlink URI captured from the cell.
+    pub hyperlink: Option<String>,
 }
 
 /// One ANSI-styled output line captured from the terminal grid.
@@ -63,6 +65,9 @@ pub struct CommandBlock {
     pub finished_at: Option<Instant>,
     pub status: BlockStatus,
     pub lines: Vec<BlockLine>,
+    /// Monotonically incremented whenever `lines` is updated (lets UI caches
+    /// like output link detection skip work on steady-state repaint frames).
+    pub output_rev: u64,
     pub collapsed: bool,
     pub(crate) start_abs_line: i64,
     pub(crate) start_osc_seq: u64,

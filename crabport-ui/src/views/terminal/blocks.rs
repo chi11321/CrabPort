@@ -5,6 +5,7 @@
 //! [`BlockEngine`] + [`CompletionEngine`] with GPUI input, scroll, selectable
 //! ANSI output, tooltips, and declarative animations.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -13,11 +14,12 @@ use std::time::Instant;
 
 use crabport_terminal::terminal::TerminalSession;
 pub use crabport_blocks::{
-    AvailableCommands, CompletionContext, CompletionEngine, CompletionItem, CompletionKind,
-    PendingExternalBlock, RemoteEntryHint, BlockAiBridge, CommandBlock, BlockAiSummary,
-    BlockStatus, BlockEngine, BlockEnginePrefs, BlockLine, BlockSpan, BlockSyncMsg,
-    build_remote_commands_probe, build_remote_ls_command, local_available_commands,
-    parse_ls_1ap_output, parse_remote_commands_output, preserve_indent_spaces,
+    AvailableCommands, BlockAiBridge, BlockAiSummary, BlockEngine, BlockEnginePrefs, BlockLine,
+    BlockSpan, BlockStatus, BlockSyncMsg, CommandBlock, CompletionContext, CompletionEngine,
+    CompletionItem, CompletionKind, LinkDetectContext, OutputLink, OutputLinkTarget,
+    PendingExternalBlock, RemoteEntryHint, build_remote_commands_probe, build_remote_ls_command,
+    detect_output_links, link_at_offset, local_available_commands, parse_ls_1ap_output,
+    parse_remote_commands_output, preserve_indent_spaces,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -26,7 +28,8 @@ use gpui_animation::presence::Presence;
 use gpui_animation::preset::reveal::Reveal;
 use gpui_animation::track::{MotionScalar, lerp_hsla};
 use gpui_component::input::{
-    Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState,
+    Enter, Escape, IndentInline, InputEvent, MoveDown, MoveRight, MoveUp, Search, Textarea,
+    TextareaState,
 };
 use gpui_component::{Sizable, Size};
 use rust_i18n::t;
@@ -45,6 +48,155 @@ use crate::views::terminal::fonts::{font_family, palette};
 const MAX_RENDERED_LINES_PER_BLOCK: usize = 300;
 const BLOCKS_TOP_PAD_SINGLE: f32 = 12.0;
 const BLOCKS_TOP_PAD_MULTI: f32 = 34.0;
+const BLOCKS_TOP_PAD_SEARCH: f32 = 42.0;
+/// Overscan margin (px) above and below the scroll viewport for virtualized
+/// block rendering so fast wheel/trackpad scrolling never shows blank flashes.
+const VIRTUAL_OVERSCAN_PX: f32 = 420.0;
+const COLLAPSED_SUMMARY_H: f32 = 28.0;
+
+/// One search match inside a Blocks command block's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockSearchHit {
+    pub block_id: u64,
+    pub line_idx: usize,
+    /// 0-based occurrence index inside the rendered output text of `block_id`.
+    pub occ_in_block: usize,
+}
+
+/// Active Blocks search & filter parameters passed into [`render_blocks_view`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlocksSearchState<'a> {
+    pub query: &'a str,
+    pub filter_only: bool,
+    /// `(block_id, occ_in_block)` of the currently active match.
+    pub active_hit: Option<(u64, usize)>,
+}
+
+/// Cached measured height of one rendered block card for viewport virtualization.
+#[derive(Clone, Copy, Debug)]
+struct MeasuredBlockHeight {
+    output_rev: u64,
+    collapsed: bool,
+    filter_active: bool,
+    height: f32,
+}
+
+/// Find all case-insensitive occurrences of `query` inside `text`, treating
+/// `\u{00A0}` (non-breaking indentation spaces from `preserve_indent_spaces`)
+/// as equal to ASCII `' '`. Returns sorted, non-overlapping UTF-8 byte ranges.
+pub fn find_case_insensitive_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    if text.is_empty() || query.is_empty() {
+        return Vec::new();
+    }
+    let norm_char = |c: char| -> char {
+        if c == '\u{00A0}' { ' ' } else { c }
+    };
+    let needle: Vec<char> = query
+        .chars()
+        .flat_map(|c| norm_char(c).to_lowercase())
+        .collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+
+    // Flatten `text` into lowercase chars while recording each char's exact
+    // originating UTF-8 byte span `(start, end)` in `text`.
+    let mut hay_chars: Vec<char> = Vec::with_capacity(text.len());
+    let mut hay_spans: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (byte_idx, ch) in text.char_indices() {
+        let byte_end = byte_idx + ch.len_utf8();
+        for lc in norm_char(ch).to_lowercase() {
+            hay_chars.push(lc);
+            hay_spans.push((byte_idx, byte_end));
+        }
+    }
+
+    let n_len = needle.len();
+    if hay_chars.len() < n_len {
+        return Vec::new();
+    }
+
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i + n_len <= hay_chars.len() {
+        if hay_chars[i..i + n_len] == needle[..] {
+            let start = hay_spans[i].0;
+            let end = hay_spans[i + n_len - 1].1;
+            if start < end {
+                ranges.push(start..end);
+            }
+            i += n_len;
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+/// True when `line` contains at least one case-insensitive match for `query`.
+fn line_matches_query(line: &BlockLine, query: &str) -> bool {
+    let plain = line.plain_text();
+    !find_case_insensitive_ranges(&plain, query).is_empty()
+}
+
+/// Compute all search hits across `blocks` for `query`.
+///
+/// - When `filter_only` is `true`, scans **all** `block.lines` (keeping up to
+///   `MAX_RENDERED_LINES_PER_BLOCK` matching lines per block, matching what the
+///   filtered UI renders).
+/// - When `filter_only` is `false`, scans each block's rendered `visible_lines`
+///   window (`MAX_RENDERED_LINES_PER_BLOCK` trailing lines).
+pub fn compute_block_search_hits(
+    blocks: &[CommandBlock],
+    query: &str,
+    filter_only: bool,
+) -> Vec<BlockSearchHit> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for block in blocks {
+        let mut occ_in_block = 0usize;
+        if filter_only {
+            let mut matched_lines = 0usize;
+            for (line_idx, line) in block.lines.iter().enumerate() {
+                let plain = line.plain_text();
+                let ranges = find_case_insensitive_ranges(&plain, query);
+                if ranges.is_empty() {
+                    continue;
+                }
+                if matched_lines >= MAX_RENDERED_LINES_PER_BLOCK {
+                    break;
+                }
+                matched_lines += 1;
+                for _ in ranges {
+                    hits.push(BlockSearchHit {
+                        block_id: block.id,
+                        line_idx,
+                        occ_in_block,
+                    });
+                    occ_in_block += 1;
+                }
+            }
+        } else {
+            let total = block.lines.len();
+            let start = total.saturating_sub(MAX_RENDERED_LINES_PER_BLOCK);
+            for (rel_idx, line) in block.lines[start..].iter().enumerate() {
+                let plain = line.plain_text();
+                let ranges = find_case_insensitive_ranges(&plain, query);
+                for _ in ranges {
+                    hits.push(BlockSearchHit {
+                        block_id: block.id,
+                        line_idx: start + rel_idx,
+                        occ_in_block,
+                    });
+                    occ_in_block += 1;
+                }
+            }
+        }
+    }
+    hits
+}
 
 /// Active mouse text selection inside a single Blocks command block's output.
 #[derive(Clone, Debug)]
@@ -100,6 +252,100 @@ pub enum BlockOutputSelEvent {
     },
 }
 
+/// Currently hovered clickable link inside one Blocks command block's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoveredOutputLink {
+    pub block_id: u64,
+    pub range: Range<usize>,
+    pub target: OutputLinkTarget,
+}
+
+/// Cached link detection snapshot for one command block so steady-state frames
+/// never re-scan output text or hit the local filesystem.
+struct CachedBlockLinks {
+    output_rev: u64,
+    truncated_count: usize,
+    is_local: bool,
+    base_cwd: String,
+    filter_key: String,
+    links: Arc<Vec<OutputLink>>,
+}
+
+/// True when the platform's link-click modifier (`⌘` on macOS, `Ctrl` on
+/// Windows/Linux) is held without conflicting modifiers.
+pub fn is_link_modifier(m: &Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.platform && !m.control && !m.alt
+    } else {
+        m.control && !m.platform && !m.alt
+    }
+}
+
+/// Format a concise tooltip hint for a hovered block output link.
+pub fn format_link_tooltip(target: &OutputLinkTarget) -> String {
+    match target {
+        OutputLinkTarget::LocalPath { path, is_dir } => {
+            let display = path.to_string_lossy();
+            if *is_dir {
+                if cfg!(target_os = "macos") {
+                    t!("terminal.blocks_link_open_dir_mac", target = display).to_string()
+                } else {
+                    t!("terminal.blocks_link_open_dir_other", target = display).to_string()
+                }
+            } else if cfg!(target_os = "macos") {
+                t!("terminal.blocks_link_open_file_mac", target = display).to_string()
+            } else {
+                t!("terminal.blocks_link_open_file_other", target = display).to_string()
+            }
+        }
+        OutputLinkTarget::Url(url) => {
+            if cfg!(target_os = "macos") {
+                t!("terminal.blocks_link_open_url_mac", target = url).to_string()
+            } else {
+                t!("terminal.blocks_link_open_url_other", target = url).to_string()
+            }
+        }
+    }
+}
+
+/// Open a clicked block output link using the OS file manager (for directories),
+/// system default application (for files), or browser (for HTTP(S) URLs).
+pub fn open_output_link(target: &OutputLinkTarget, cx: &mut App) {
+    match target {
+        OutputLinkTarget::Url(url) => {
+            cx.open_url(url);
+        }
+        OutputLinkTarget::LocalPath { path, .. } => {
+            let Ok(_meta) = std::fs::metadata(path) else {
+                tracing::warn!(path = %path.display(), "block output link target no longer exists");
+                return;
+            };
+            #[cfg(target_os = "macos")]
+            let spawn_res = std::process::Command::new("open").arg(path).spawn();
+
+            #[cfg(target_os = "windows")]
+            let spawn_res = {
+                // `explorer.exe` opens directories in File Explorer and launches
+                // files via their registered default application without spawning
+                // a console window; normalize slashes so Explorer handles them reliably.
+                let normalized = path.to_string_lossy().replace('/', "\\");
+                std::process::Command::new("explorer").arg(normalized).spawn()
+            };
+
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let spawn_res = std::process::Command::new("xdg-open").arg(path).spawn();
+
+            if let Err(err) = spawn_res {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to open block output link"
+                );
+            }
+        }
+    }
+}
+
 /// Per-pane Blocks Mode controller state stored inside [`super::TerminalView`].
 pub struct BlocksState {
     pub engine: BlockEngine,
@@ -108,6 +354,17 @@ pub struct BlocksState {
     pub scroll_handle: ScrollHandle,
     /// Active mouse text selection within a single Blocks block's output area.
     pub output_selection: Option<BlockOutputSelection>,
+    /// Currently hovered clickable link inside a block's output, if any.
+    pub hovered_link: Option<HoveredOutputLink>,
+    /// Whether the link-click modifier (`⌘` on macOS, `Ctrl` on Win/Linux) is held.
+    pub link_modifier_held: bool,
+    /// Per-block cached link scan results keyed by `block.id`.
+    output_links_cache: HashMap<u64, CachedBlockLinks>,
+    /// Measured heights of rendered block cards for viewport virtualization.
+    block_heights: Rc<RefCell<HashMap<u64, MeasuredBlockHeight>>>,
+    /// Last rendered Y offset (px from scroll top) per displayed block id,
+    /// enabling instant jump-to-block for Ctrl+F search even when off-screen.
+    last_block_offsets: HashMap<u64, f32>,
     /// When set, the very next `InputEvent::Change` refreshes inline ghost text
     /// without re-opening the completion popup (used right after accepting a
     /// completed command or restoring a history entry).
@@ -154,6 +411,11 @@ impl BlocksState {
             input_state: None,
             scroll_handle: ScrollHandle::new(),
             output_selection: None,
+            hovered_link: None,
+            link_modifier_held: false,
+            output_links_cache: HashMap::new(),
+            block_heights: Rc::new(RefCell::new(HashMap::new())),
+            last_block_offsets: HashMap::new(),
             suppress_auto_open_once: false,
             remote_available_commands: None,
             remote_commands_probe_started: false,
@@ -203,6 +465,24 @@ impl BlocksState {
         self.output_selection = None;
     }
 
+    pub fn set_hovered_link(&mut self, next: Option<HoveredOutputLink>) -> bool {
+        if self.hovered_link != next {
+            self.hovered_link = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_link_modifier_held(&mut self, held: bool) -> bool {
+        if self.link_modifier_held != held {
+            self.link_modifier_held = held;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Apply a mouse selection update from [`BlockSelectableOutput`].
     /// Returns `true` if a plain click ended with an empty selection (so the
     /// caller can return keyboard focus to the composer input).
@@ -249,10 +529,12 @@ impl BlocksState {
         }
     }
 
-    /// Update the target top clearance when switching between single-tab and
-    /// multi-pane split layouts.
-    pub fn set_multi_pane_clearance(&mut self, multi_pane: bool, animate: bool) {
-        let target = if multi_pane {
+    /// Update the target top clearance when switching between single-tab,
+    /// multi-pane split layouts, or active search overlay.
+    pub fn set_top_clearance(&mut self, multi_pane: bool, search_visible: bool, animate: bool) {
+        let target = if search_visible {
+            BLOCKS_TOP_PAD_SEARCH
+        } else if multi_pane {
             BLOCKS_TOP_PAD_MULTI
         } else {
             BLOCKS_TOP_PAD_SINGLE
@@ -266,6 +548,19 @@ impl BlocksState {
         } else {
             self.top_pad
                 .retarget([target], dur, EASE_FLUID, Instant::now(), true);
+        }
+    }
+
+    pub fn set_multi_pane_clearance(&mut self, multi_pane: bool, animate: bool) {
+        self.set_top_clearance(multi_pane, false, animate);
+    }
+
+    /// Scroll the Blocks feed so `block_id` is brought cleanly into view
+    /// (works even when the block is currently virtualized off-screen).
+    pub fn scroll_to_block(&self, block_id: u64) {
+        if let Some(&y) = self.last_block_offsets.get(&block_id) {
+            let target = (y - 16.0).max(0.0);
+            self.scroll_handle.set_offset(point(px(0.0), px(-target)));
         }
     }
 
@@ -390,13 +685,21 @@ impl BlocksState {
             let live_ids: std::collections::HashSet<u64> =
                 self.engine.blocks.iter().map(|b| b.id).collect();
             self.block_select_anims.retain(|id, _| live_ids.contains(id));
+            self.output_links_cache.retain(|id, _| live_ids.contains(id));
+            self.block_heights
+                .borrow_mut()
+                .retain(|id, _| live_ids.contains(id));
         }
         out
     }
 
     pub fn clear_blocks(&mut self) {
         self.output_selection = None;
+        self.hovered_link = None;
         self.block_select_anims.clear();
+        self.output_links_cache.clear();
+        self.block_heights.borrow_mut().clear();
+        self.last_block_offsets.clear();
         self.engine.clear_blocks();
     }
 
@@ -411,6 +714,13 @@ impl BlocksState {
             .is_some_and(|s| s.block_id == block_id)
         {
             self.output_selection = None;
+        }
+        if self
+            .hovered_link
+            .as_ref()
+            .is_some_and(|h| h.block_id == block_id)
+        {
+            self.hovered_link = None;
         }
         self.engine.toggle_collapse(block_id);
     }
@@ -486,6 +796,9 @@ pub struct BlocksRenderCallbacks {
     pub on_toggle_collapse: Rc<dyn Fn(u64, &mut App)>,
     pub on_select_block: Rc<dyn Fn(u64, &mut App)>,
     pub on_output_selection: Rc<dyn Fn(BlockOutputSelEvent, &mut Window, &mut App)>,
+    pub on_hover_link: Rc<dyn Fn(u64, Option<HoveredOutputLink>, Point<Pixels>, bool, &mut App)>,
+    pub on_open_link: Rc<dyn Fn(OutputLinkTarget, &mut App)>,
+    pub on_link_modifier_changed: Rc<dyn Fn(bool, &mut App)>,
     pub on_copy_selection: Rc<dyn Fn(&mut App) -> bool>,
     pub on_interrupt: Rc<dyn Fn(&mut App)>,
     pub on_clear: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -500,6 +813,7 @@ pub struct BlocksRenderCallbacks {
     pub on_toggle_selected_block: Rc<dyn Fn(&mut App)>,
     pub on_rerun_selected_block: Rc<dyn Fn(&mut App)>,
     pub on_copy_selected_block: Rc<dyn Fn(&mut App)>,
+    pub on_open_search: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
 /// Focus the Blocks composer's `InputState` via its own `.focus(window, cx)`
@@ -576,7 +890,9 @@ pub fn render_blocks_view(
     multi_pane: bool,
     pane_active: bool,
     sync_input: bool,
+    is_local: bool,
     completion_enabled: bool,
+    search: BlocksSearchState<'_>,
     transition_p: f32,
     top_pad: Pixels,
     cwd_label: &str,
@@ -590,15 +906,36 @@ pub fn render_blocks_view(
     let mono_family = font_family();
     let has_running = blocks.has_running_block();
     let block_count = blocks.engine.blocks.len();
-    // Inactive split panes now receive a clean translucent dimming veil from
-    // `PaneFocusGlow`, so every Blocks pane uses the unified `term_bg()` canvas.
-    let canvas_bg = rgb(term_bg());
+    let link_mod_held = is_link_modifier(&window.modifiers());
+    blocks.link_modifier_held = link_mod_held;
+    let canvas_bg_rgb = rgb(term_bg());
     let list_px = if multi_pane { px(8.0) } else { px(12.0) };
-    let list_gap = if multi_pane { px(8.0) } else { px(10.0) };
+    let list_gap_px: f32 = if multi_pane { 8.0 } else { 10.0 };
+    let list_gap = px(list_gap_px);
+    let filter_active = search.filter_only && !search.query.is_empty();
 
     let animate_borders = transition_p >= 0.999;
 
+    // Collect indices of blocks to display (when filter mode is active, keep
+    // only blocks with at least one matching output line or matching command).
+    let displayed_indices: Vec<usize> = if filter_active {
+        blocks
+            .engine
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| {
+                let has_out = b.lines.iter().any(|l| line_matches_query(l, search.query));
+                let has_cmd = !find_case_insensitive_ranges(&b.command, search.query).is_empty();
+                (has_out || has_cmd).then_some(idx)
+            })
+            .collect()
+    } else {
+        (0..blocks.engine.blocks.len()).collect()
+    };
+
     let blocks_body: AnyElement = if blocks.engine.blocks.is_empty() {
+        blocks.last_block_offsets.clear();
         div()
             .flex_1()
             .min_w_0()
@@ -620,51 +957,212 @@ pub fn render_blocks_view(
                     .child(t!("terminal.blocks_empty_hint").to_string()),
             )
             .into_any_element()
+    } else if displayed_indices.is_empty() {
+        blocks.last_block_offsets.clear();
+        div()
+            .flex_1()
+            .min_w_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .px(list_px)
+            .pt(top_pad)
+            .child(
+                div()
+                    .font_family(mono_family.clone())
+                    .text_size(px(12.0))
+                    .text_color(rgb(text_muted()))
+                    .child(t!("terminal.blocks_search_no_results").to_string()),
+            )
+            .into_any_element()
     } else {
-        // Reserve top clearance (12px single-tab ↔ 34px multi-pane, smoothly
-        // eased) so the first Blocks block's action bar never sits underneath
-        // `PaneFloatingPill` (`top: 8px, height: 26px`).
+        // Compute per-block heights (using measured heights where available)
+        // and cumulative Y offsets so we only construct, shape, and paint
+        // blocks overlapping the visible viewport + overscan margin.
+        let header_h: f32 = if multi_pane { 30.0 } else { 32.0 };
+        let line_h: f32 = f32::from(font_size) * 1.38;
+        let measured_map = blocks.block_heights.borrow();
+        let mut slot_ranges: Vec<(f32, f32)> = Vec::with_capacity(displayed_indices.len());
+        let mut cursor_y: f32 = f32::from(top_pad);
+        blocks.last_block_offsets.clear();
+
+        for (pos, &b_idx) in displayed_indices.iter().enumerate() {
+            let b = &blocks.engine.blocks[b_idx];
+            let effective_collapsed = b.collapsed && !filter_active;
+            let card_h = measured_map
+                .get(&b.id)
+                .filter(|m| {
+                    m.output_rev == b.output_rev
+                        && m.collapsed == effective_collapsed
+                        && m.filter_active == filter_active
+                })
+                .map(|m| m.height)
+                .unwrap_or_else(|| {
+                    if effective_collapsed {
+                        header_h + COLLAPSED_SUMMARY_H
+                    } else if filter_active {
+                        let matched = b
+                            .lines
+                            .iter()
+                            .filter(|l| line_matches_query(l, search.query))
+                            .count()
+                            .min(MAX_RENDERED_LINES_PER_BLOCK);
+                        header_h + (matched.max(1) as f32 * line_h + 36.0)
+                    } else {
+                        let vis_lines = b.lines.len().min(MAX_RENDERED_LINES_PER_BLOCK);
+                        if vis_lines == 0 {
+                            header_h + COLLAPSED_SUMMARY_H
+                        } else {
+                            header_h + (vis_lines as f32 * line_h + 18.0)
+                        }
+                    }
+                });
+            let is_last = pos + 1 == displayed_indices.len();
+            let slot_h = card_h + if is_last { 0.0 } else { list_gap_px };
+            blocks.last_block_offsets.insert(b.id, cursor_y);
+            slot_ranges.push((cursor_y, cursor_y + slot_h));
+            cursor_y += slot_h;
+        }
+        drop(measured_map);
+
+        let viewport_h = f32::from(blocks.scroll_handle.bounds().size.height);
+        let scroll_top = (-f32::from(blocks.scroll_handle.offset().y)).max(0.0);
+        let total_disp = displayed_indices.len();
+
+        let (first_vis, last_vis) = if viewport_h > 1.0 && total_disp > 8 {
+            let win_top = (scroll_top - VIRTUAL_OVERSCAN_PX).max(0.0);
+            let win_bottom = scroll_top + viewport_h + VIRTUAL_OVERSCAN_PX;
+            let first = slot_ranges
+                .iter()
+                .position(|&(_, end)| end >= win_top)
+                .unwrap_or(total_disp.saturating_sub(1));
+            let last = slot_ranges
+                .iter()
+                .rposition(|&(start, _)| start <= win_bottom)
+                .unwrap_or(first)
+                .max(first);
+            (first, last)
+        } else {
+            (0, total_disp - 1)
+        };
+
+        let top_spacer_h = if first_vis > 0 {
+            (slot_ranges[first_vis].0 - f32::from(top_pad)).max(0.0)
+        } else {
+            0.0
+        };
+        let bottom_spacer_h = if last_vis + 1 < total_disp {
+            (cursor_y - slot_ranges[last_vis].1).max(0.0)
+        } else {
+            0.0
+        };
+
+        // Reserve top clearance (12px single-tab ↔ 34px multi-pane ↔ 42px search)
+        // so the first block's header never sits underneath floating chrome.
         let mut list = div()
             .w_full()
             .min_w_0()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(list_gap)
             .px(list_px)
             .pb_2p5()
             .pt(top_pad);
 
+        if top_spacer_h > 0.5 {
+            list = list.child(div().w_full().h(px(top_spacer_h)).flex_shrink_0());
+        }
+
         let selected_id = blocks.engine.selected_block;
-        let block_select_ps: Vec<f32> = blocks
-            .engine
-            .blocks
+        let visible_slice = &displayed_indices[first_vis..=last_vis];
+        let block_select_ps: Vec<f32> = visible_slice
             .iter()
-            .map(|b| (b.id, pane_active && selected_id == Some(b.id)))
+            .map(|&b_idx| {
+                let id = blocks.engine.blocks[b_idx].id;
+                (id, pane_active && selected_id == Some(id))
+            })
             .collect::<Vec<_>>()
             .into_iter()
             .map(|(id, sel)| blocks.sample_block_select(id, sel, animate_borders, window))
             .collect();
 
-        for (block, select_p) in blocks.engine.blocks.iter().zip(block_select_ps) {
-            let block_sel = blocks
-                .output_selection
-                .as_ref()
-                .filter(|s| s.block_id == block.id);
-            list = list.child(render_command_block(
+        let local_home = is_local.then(dirs::home_dir).flatten();
+        let output_sel_ref = blocks.output_selection.as_ref();
+        let hovered_link_ref = blocks.hovered_link.as_ref();
+        let links_cache = &mut blocks.output_links_cache;
+        let block_heights_rc = blocks.block_heights.clone();
+
+        for ((offset_pos, &b_idx), select_p) in
+            visible_slice.iter().enumerate().zip(block_select_ps)
+        {
+            let block = &blocks.engine.blocks[b_idx];
+            let block_id = block.id;
+            let block_rev = block.output_rev;
+            let effective_collapsed = block.collapsed && !filter_active;
+            let is_last = first_vis + offset_pos + 1 == total_disp;
+            let block_sel = output_sel_ref.filter(|s| s.block_id == block_id);
+            let block_hovered_link = hovered_link_ref.filter(|h| h.block_id == block_id);
+            let heights_for_canvas = block_heights_rc.clone();
+
+            let card = render_command_block(
                 pane_id,
                 block,
                 select_p,
                 multi_pane,
                 pane_active,
+                is_local,
+                cwd_label,
+                local_home.as_deref(),
                 block_sel,
+                block_hovered_link,
+                link_mod_held,
+                search,
+                links_cache,
                 &mono_family,
                 font_size,
                 tooltip.clone(),
                 &callbacks,
                 window,
                 cx,
-            ));
+            );
+
+            // Measure exact rendered card height in prepaint (zero paint cost)
+            // so virtualization spacers match true layout heights without drift.
+            let measure_probe = canvas(
+                move |bounds, _window, _cx| {
+                    let h = f32::from(bounds.size.height);
+                    if h > 1.0 {
+                        heights_for_canvas.borrow_mut().insert(
+                            block_id,
+                            MeasuredBlockHeight {
+                                output_rev: block_rev,
+                                collapsed: effective_collapsed,
+                                filter_active,
+                                height: h,
+                            },
+                        );
+                    }
+                },
+                |_bounds, _state, _window, _cx| {},
+            )
+            .absolute()
+            .inset_0();
+
+            list = list.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .when(!is_last, |el| el.mb(list_gap))
+                    .child(card)
+                    .child(measure_probe),
+            );
+        }
+
+        if bottom_spacer_h > 0.5 {
+            list = list.child(div().w_full().h(px(bottom_spacer_h)).flex_shrink_0());
         }
 
         ScrollView::new(ElementId::Name(format!("blocks-scroll-{pane_id}").into()))
@@ -877,6 +1375,7 @@ pub fn render_blocks_view(
     let on_history_nav = callbacks.on_history_nav.clone();
     let on_history_nav_down = callbacks.on_history_nav.clone();
     let on_accept_completion = callbacks.on_accept_completion.clone();
+    let on_accept_completion_right = callbacks.on_accept_completion.clone();
     let on_accept_completion_key = callbacks.on_accept_completion.clone();
     let on_confirm_and_run = callbacks.on_confirm_and_run_completion.clone();
     let on_move_completion_up = callbacks.on_move_completion.clone();
@@ -889,6 +1388,9 @@ pub fn render_blocks_view(
     let on_copy_selection_key = callbacks.on_copy_selection.clone();
     let on_interrupt_key = callbacks.on_interrupt.clone();
     let on_clear_key = callbacks.on_clear.clone();
+    let on_open_search_action = callbacks.on_open_search.clone();
+    let on_open_search_key = callbacks.on_open_search.clone();
+    let input_for_right = input_state.clone();
     let input_for_keys = input_state.clone();
     let comp_open_for_keys =
         completion_enabled && blocks.completion.open && !blocks.completion.items.is_empty();
@@ -945,7 +1447,7 @@ pub fn render_blocks_view(
         .px(composer_pad_x)
         .pb(composer_pad_b)
         .pt_1()
-        .bg(canvas_bg)
+        .bg(canvas_bg_rgb)
         // Stop left mouse-down bubbling to `SplitPaneFrame` (Bubble phase runs
         // AFTER the inner `Input` has already focused itself & placed the caret).
         .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
@@ -1181,6 +1683,22 @@ pub fn render_blocks_view(
                             }
                             cx.stop_propagation();
                         })
+                        .capture_action(move |_: &MoveRight, window, cx| {
+                            if completion_enabled && has_comp_candidates {
+                                let state_ref = input_for_right.read(cx);
+                                let sel = state_ref.selected_range();
+                                let at_end =
+                                    sel.is_empty() && sel.end >= state_ref.value().len();
+                                if comp_user_navigated || at_end {
+                                    on_accept_completion_right(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }
+                        })
+                        .capture_action(move |_: &Search, window, cx| {
+                            on_open_search_action(window, cx);
+                            cx.stop_propagation();
+                        })
                         .capture_action(move |_: &MoveUp, window, cx| {
                             if comp_open_for_keys {
                                 on_move_completion_up(-1, cx);
@@ -1211,10 +1729,22 @@ pub fn render_blocks_view(
                                 cx.stop_propagation();
                             }
                         })
-                        // Key-down fallback for Tab (when unbound), Ctrl+C /
-                        // Ctrl+L, and Blocks block shortcuts (Alt+↑/↓/Enter/R/C).
+                        // Key-down fallback for Tab / Right (when unbound),
+                        // Cmd/Ctrl+F search, Ctrl+C / Ctrl+L, and Blocks block
+                        // shortcuts (Alt+↑/↓/Enter/R/C).
                         .capture_key_down(move |event: &KeyDownEvent, window, cx| {
                             let m = &event.keystroke.modifiers;
+                            let is_primary_mod = if cfg!(target_os = "macos") {
+                                m.platform && !m.control && !m.alt && !m.shift
+                            } else {
+                                m.control && !m.platform && !m.alt && !m.shift
+                            };
+                            if is_primary_mod && event.keystroke.key.as_str() == "f" {
+                                on_open_search_key(window, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                return;
+                            }
                             if !m.control && !m.alt && !m.platform && !m.shift
                                 && event.keystroke.key.as_str() == "tab"
                             {
@@ -1226,6 +1756,25 @@ pub fn render_blocks_view(
                                 window.prevent_default();
                                 cx.stop_propagation();
                                 return;
+                            }
+                            if !m.control
+                                && !m.alt
+                                && !m.platform
+                                && !m.shift
+                                && event.keystroke.key.as_str() == "right"
+                                && completion_enabled
+                                && has_comp_candidates
+                            {
+                                let state_ref = input_for_keys.read(cx);
+                                let sel = state_ref.selected_range();
+                                let at_end =
+                                    sel.is_empty() && sel.end >= state_ref.value().len();
+                                if comp_user_navigated || at_end {
+                                    on_accept_completion_key(window, cx);
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    return;
+                                }
                             }
                             if m.alt && !m.control && !m.platform && !m.shift {
                                 match event.keystroke.key.as_str() {
@@ -1368,28 +1917,60 @@ pub fn render_blocks_view(
                 ),
         );
 
+    // Choreographed 3-layer Blocks mode enter/exit transition:
+    // 1. Backdrop veil ramps smoothly first (`0..0.55`) so the classic PTY
+    //    cleanly yields with zero muddy double-exposure text overlap.
+    // 2. Block feed glides softly in right behind the veil (`0.12..1.0`)
+    //    inside a permanent wrapper (never swapped at `p >= 0.999`).
+    // 3. Bottom command dock rises smoothly up from the bottom edge (`28px`).
     let p = transition_p.clamp(0.0, 1.0);
-    let blocks_wrap = if p < 0.999 {
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .relative()
-            .top(px((1.0 - p) * 8.0))
-            .child(blocks_body)
-            .into_any_element()
+    let settled = p >= 0.999;
+    let backdrop_alpha = if settled {
+        1.0
     } else {
-        blocks_body
+        (p / 0.55).clamp(0.0, 1.0)
     };
+    let feed_p = if settled {
+        1.0
+    } else {
+        ((p - 0.12) / 0.88).clamp(0.0, 1.0)
+    };
+    let composer_p = if settled {
+        1.0
+    } else {
+        ((p - 0.04) / 0.96).clamp(0.0, 1.0)
+    };
+    let canvas_bg_hsla: Hsla = canvas_bg_rgb.into();
+    let root_bg = Hsla {
+        a: canvas_bg_hsla.a * backdrop_alpha,
+        ..canvas_bg_hsla
+    };
+
+    let blocks_wrap = div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .relative()
+        .when(!settled, |el| {
+            el.top(px((1.0 - feed_p) * 12.0)).opacity(feed_p)
+        })
+        .child(blocks_body)
+        .into_any_element();
     let composer_wrap = div()
         .relative()
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .when(p < 0.999, |el| el.top(px((1.0 - p) * 14.0)))
+        .when(!settled, |el| {
+            el.top(px((1.0 - composer_p) * 28.0))
+                .opacity((composer_p * 1.25).clamp(0.0, 1.0))
+        })
         .when_some(comp_popup, |el, popup| el.child(popup))
         .child(composer)
         .into_any_element();
+
+    let on_mod_changed_root = callbacks.on_link_modifier_changed.clone();
+    let has_hovered_link = blocks.hovered_link.is_some();
 
     div()
         .size_full()
@@ -1397,9 +1978,16 @@ pub fn render_blocks_view(
         .min_h_0()
         .flex()
         .flex_col()
-        .bg(canvas_bg)
+        .bg(root_bg)
         .overflow_hidden()
-        .when(p < 0.999, |el| el.opacity(p))
+        .when(has_hovered_link, |el| {
+            el.on_modifiers_changed(move |event: &ModifiersChangedEvent, _window, cx| {
+                let held = is_link_modifier(&event.modifiers);
+                if held != link_mod_held {
+                    on_mod_changed_root(held, cx);
+                }
+            })
+        })
         .child(blocks_wrap)
         .child(composer_wrap)
         .into_any_element()
@@ -1412,7 +2000,14 @@ fn render_command_block(
     select_p: f32,
     multi_pane: bool,
     pane_active: bool,
+    is_local: bool,
+    fallback_cwd: &str,
+    local_home: Option<&std::path::Path>,
     block_sel: Option<&BlockOutputSelection>,
+    block_hovered_link: Option<&HoveredOutputLink>,
+    link_mod_held: bool,
+    search: BlocksSearchState<'_>,
+    links_cache: &mut HashMap<u64, CachedBlockLinks>,
     mono_family: &str,
     font_size: Pixels,
     tooltip: Option<Entity<TooltipController>>,
@@ -1449,11 +2044,14 @@ fn render_command_block(
     let header_hover_bg = rgba((surface_hover() << 8) | 0x66);
     let card_px = if multi_pane { px(10.0) } else { px(12.0) };
 
+    let filter_active = search.filter_only && !search.query.is_empty();
+
     // Smooth expand/collapse presence (drives both output morph and subtle
-    // leading chevron rotation 0° → 90°).
+    // leading chevron rotation 0° → 90°). While line-filtering is active,
+    // keep matching blocks expanded so filtered lines are immediately visible.
     let expand_sample = Presence::new(
         ElementId::Name(format!("blocks-expand-{pane_id}-{block_id}").into()),
-        !block.collapsed,
+        !block.collapsed || filter_active,
         duration_moderate(),
         EASE_FLUID,
     )
@@ -1507,22 +2105,43 @@ fn render_command_block(
     let on_select = callbacks.on_select_block.clone();
     let on_select_header = callbacks.on_select_block.clone();
     let on_output_selection = callbacks.on_output_selection.clone();
+    let on_hover_link = callbacks.on_hover_link.clone();
+    let on_open_link = callbacks.on_open_link.clone();
 
     let total_lines = block.lines.len();
-    let truncated_count = total_lines.saturating_sub(MAX_RENDERED_LINES_PER_BLOCK);
-    let visible_lines = if truncated_count > 0 {
-        &block.lines[truncated_count..]
-    } else {
-        &block.lines[..]
-    };
+    let (filtered_refs, total_matched_lines, truncated_count): (Vec<&BlockLine>, usize, usize) =
+        if filter_active {
+            let mut matched: Vec<&BlockLine> = Vec::new();
+            let mut total_matched = 0usize;
+            for line in &block.lines {
+                if line_matches_query(line, search.query) {
+                    total_matched += 1;
+                    if matched.len() < MAX_RENDERED_LINES_PER_BLOCK {
+                        matched.push(line);
+                    }
+                }
+            }
+            (matched, total_matched, 0)
+        } else {
+            let trunc = total_lines.saturating_sub(MAX_RENDERED_LINES_PER_BLOCK);
+            let slice = if trunc > 0 {
+                &block.lines[trunc..]
+            } else {
+                &block.lines[..]
+            };
+            (slice.iter().collect(), 0, trunc)
+        };
 
-    const COLLAPSED_SUMMARY_H: f32 = 28.0;
     let line_h = f32::from(font_size) * 1.38;
-    let estimated_content_h = if visible_lines.is_empty() {
+    let estimated_content_h = if filtered_refs.is_empty() {
         COLLAPSED_SUMMARY_H
     } else {
-        let extra = if truncated_count > 0 { 20.0 } else { 0.0 };
-        (visible_lines.len() as f32 * line_h + 16.0 + extra)
+        let extra = if truncated_count > 0 || filter_active {
+            20.0
+        } else {
+            0.0
+        };
+        (filtered_refs.len() as f32 * line_h + 16.0 + extra)
             .clamp(COLLAPSED_SUMMARY_H, 1200.0)
     };
 
@@ -1544,8 +2163,15 @@ fn render_command_block(
     let output_area: AnyElement = if !expand_sample.is_mounted() {
         collapsed_summary(1.0).into_any_element()
     } else {
-        let inner_output: AnyElement = if block.lines.is_empty() {
-            let label = if block.status == BlockStatus::Running {
+        let inner_output: AnyElement = if filtered_refs.is_empty() {
+            let label = if filter_active {
+                t!(
+                    "terminal.blocks_search_matched_lines",
+                    matched = 0usize,
+                    total = total_lines
+                )
+                .to_string()
+            } else if block.status == BlockStatus::Running {
                 "…".to_string()
             } else {
                 t!("terminal.blocks_no_output").to_string()
@@ -1568,8 +2194,93 @@ fn render_command_block(
                 .map(BlockOutputSelection::range);
             let is_dragging = block_sel.is_some_and(|s| s.dragging);
 
-            let (full_text, highlights) =
-                build_selectable_ansi_text(visible_lines, sel_range, selection_bg);
+            let (full_text, raw_runs, osc8_links) = build_output_text_and_runs(&filtered_refs);
+            let base_cwd = if !block.cwd.is_empty() {
+                block.cwd.as_str()
+            } else {
+                fallback_cwd
+            };
+            let filter_key = if filter_active { search.query } else { "" };
+            let links = cached_block_links(
+                links_cache,
+                block.id,
+                block.output_rev,
+                truncated_count,
+                is_local,
+                base_cwd,
+                filter_key,
+                local_home,
+                full_text.as_ref(),
+                &osc8_links,
+            );
+
+            let hovered_range = block_hovered_link
+                .map(|h| h.range.clone())
+                .filter(|r| r.end <= full_text.len());
+            let link_accent: Hsla = rgb(input_border_focused()).into();
+            let link_subtle_underline: Hsla = rgba((text_muted() << 8) | 0x99).into();
+
+            let mut highlights = raw_runs;
+            if let Some(link_range) = hovered_range {
+                highlights = apply_highlight_overlay(
+                    highlights,
+                    full_text.len(),
+                    link_range,
+                    |style| {
+                        if link_mod_held {
+                            style.color = Some(link_accent);
+                            style.underline = Some(UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(link_accent),
+                                wavy: false,
+                            });
+                        } else {
+                            style.underline = Some(UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(link_subtle_underline),
+                                wavy: false,
+                            });
+                        }
+                    },
+                );
+            }
+            if !search.query.is_empty() {
+                let match_ranges = find_case_insensitive_ranges(full_text.as_ref(), search.query);
+                let match_bg: Hsla = rgba((term_yellow() << 8) | 0x44).into();
+                let active_bg: Hsla = rgba((term_yellow() << 8) | 0xCC).into();
+                let active_fg: Hsla = rgb(0x111111).into();
+                let active_occ = search
+                    .active_hit
+                    .filter(|(bid, _)| *bid == block_id)
+                    .map(|(_, occ)| occ);
+                for (occ_idx, mr) in match_ranges.into_iter().enumerate() {
+                    let is_active = active_occ == Some(occ_idx);
+                    highlights = apply_highlight_overlay(
+                        highlights,
+                        full_text.len(),
+                        mr,
+                        |style| {
+                            if is_active {
+                                style.background_color = Some(active_bg);
+                                style.color = Some(active_fg);
+                            } else {
+                                style.background_color = Some(match_bg);
+                            }
+                        },
+                    );
+                }
+            }
+            if let Some(sel) = sel_range {
+                highlights = apply_highlight_overlay(
+                    highlights,
+                    full_text.len(),
+                    sel,
+                    |style| {
+                        style.background_color = Some(selection_bg);
+                    },
+                );
+            }
+
             let styled = StyledText::new(full_text.clone()).with_highlights(highlights);
 
             let selectable = BlockSelectableOutput {
@@ -1577,7 +2288,12 @@ fn render_command_block(
                 text: full_text,
                 styled,
                 dragging: is_dragging,
+                links,
+                hovered_link: block_hovered_link.cloned(),
+                link_mod_held,
                 on_selection: on_output_selection,
+                on_hover_link,
+                on_open_link,
             };
 
             let mut box_el = div()
@@ -1593,7 +2309,25 @@ fn render_command_block(
                 .line_height(font_size * 1.38)
                 .text_color(rgb(term_fg()));
 
-            if truncated_count > 0 {
+            if filter_active {
+                box_el = box_el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pb_1()
+                        .text_size(px(10.5))
+                        .text_color(rgb(input_border_focused()))
+                        .truncate()
+                        .child(
+                            t!(
+                                "terminal.blocks_search_matched_lines",
+                                matched = total_matched_lines,
+                                total = total_lines
+                            )
+                            .to_string(),
+                        ),
+                );
+            } else if truncated_count > 0 {
                 box_el = box_el.child(
                     div()
                         .w_full()
@@ -1822,15 +2556,60 @@ fn render_command_block(
 // Selectable ANSI output element
 // ---------------------------------------------------------------------------
 
-/// Build one multi-line `SharedString` + sorted non-overlapping `HighlightStyle`
-/// runs from ANSI `BlockLine`s, overlaying `selection_bg` onto `sel_range`.
-fn build_selectable_ansi_text(
-    lines: &[BlockLine],
-    sel_range: Option<Range<usize>>,
-    selection_bg: Hsla,
-) -> (SharedString, Vec<(Range<usize>, HighlightStyle)>) {
+#[allow(clippy::too_many_arguments)]
+fn cached_block_links(
+    cache: &mut HashMap<u64, CachedBlockLinks>,
+    block_id: u64,
+    output_rev: u64,
+    truncated_count: usize,
+    is_local: bool,
+    base_cwd: &str,
+    filter_key: &str,
+    local_home: Option<&std::path::Path>,
+    full_text: &str,
+    osc8_links: &[(Range<usize>, String)],
+) -> Arc<Vec<OutputLink>> {
+    if let Some(entry) = cache.get(&block_id)
+        && entry.output_rev == output_rev
+        && entry.truncated_count == truncated_count
+        && entry.is_local == is_local
+        && entry.base_cwd == base_cwd
+        && entry.filter_key == filter_key
+    {
+        return entry.links.clone();
+    }
+    let ctx = LinkDetectContext {
+        is_local,
+        base_cwd: (!base_cwd.is_empty()).then_some(base_cwd),
+        local_home,
+    };
+    let links = Arc::new(detect_output_links(full_text, osc8_links, &ctx));
+    cache.insert(
+        block_id,
+        CachedBlockLinks {
+            output_rev,
+            truncated_count,
+            is_local,
+            base_cwd: base_cwd.to_string(),
+            filter_key: filter_key.to_string(),
+            links: links.clone(),
+        },
+    );
+    links
+}
+
+/// Build one multi-line `SharedString`, sorted non-overlapping ANSI
+/// `HighlightStyle` runs, and merged OSC 8 hyperlink ranges from `BlockLine`s.
+fn build_output_text_and_runs(
+    lines: &[&BlockLine],
+) -> (
+    SharedString,
+    Vec<(Range<usize>, HighlightStyle)>,
+    Vec<(Range<usize>, String)>,
+) {
     let mut text = String::new();
     let mut raw_runs: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut osc8_links: Vec<(Range<usize>, String)> = Vec::new();
 
     for (line_idx, line) in lines.iter().enumerate() {
         if line_idx > 0 {
@@ -1850,6 +2629,16 @@ fn build_selectable_ansi_text(
             let start = text.len();
             text.push_str(&chunk);
             let end = text.len();
+            if let Some(uri) = &span.hyperlink {
+                if let Some((prev_range, prev_uri)) = osc8_links.last_mut()
+                    && prev_range.end == start
+                    && prev_uri == uri
+                {
+                    prev_range.end = end;
+                } else {
+                    osc8_links.push((start..end, uri.clone()));
+                }
+            }
             raw_runs.push((
                 start..end,
                 HighlightStyle {
@@ -1868,62 +2657,70 @@ fn build_selectable_ansi_text(
         }
     }
 
-    let Some(sel) = sel_range.filter(|r| r.start < r.end) else {
-        return (SharedString::from(text), raw_runs);
-    };
+    (SharedString::from(text), raw_runs, osc8_links)
+}
 
-    // Split runs cleanly around `sel` so every character in `sel` gets
-    // `selection_bg` while keeping its ANSI foreground / bold / italic styling.
-    let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(raw_runs.len() + 4);
+/// Overlay a style mutation across `overlay` onto sorted, non-overlapping
+/// `runs` spanning `0..text_len`, preserving existing ANSI attributes.
+fn apply_highlight_overlay(
+    runs: Vec<(Range<usize>, HighlightStyle)>,
+    text_len: usize,
+    overlay: Range<usize>,
+    mut apply: impl FnMut(&mut HighlightStyle),
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let ov_start = overlay.start.min(text_len);
+    let ov_end = overlay.end.min(text_len);
+    if ov_start >= ov_end {
+        return runs;
+    }
+
+    let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(runs.len() + 4);
     let mut cursor = 0usize;
 
     let push_gap = |merged: &mut Vec<(Range<usize>, HighlightStyle)>,
+                    apply: &mut dyn FnMut(&mut HighlightStyle),
                     gap_start: usize,
                     gap_end: usize| {
         if gap_start >= gap_end {
             return;
         }
-        let ov_start = gap_start.max(sel.start);
-        let ov_end = gap_end.min(sel.end);
-        if ov_start < ov_end {
-            merged.push((
-                ov_start..ov_end,
-                HighlightStyle {
-                    background_color: Some(selection_bg),
-                    ..Default::default()
-                },
-            ));
+        let s = gap_start.max(ov_start);
+        let e = gap_end.min(ov_end);
+        if s < e {
+            let mut style = HighlightStyle::default();
+            apply(&mut style);
+            merged.push((s..e, style));
         }
     };
 
-    for (range, style) in raw_runs {
+    for (range, style) in runs {
         if range.start > cursor {
-            push_gap(&mut merged, cursor, range.start);
+            push_gap(&mut merged, &mut apply, cursor, range.start);
         }
-        if range.end <= sel.start || range.start >= sel.end {
+        if range.end <= ov_start || range.start >= ov_end {
             merged.push((range.clone(), style));
         } else {
-            if range.start < sel.start {
-                merged.push((range.start..sel.start, style));
+            if range.start < ov_start {
+                merged.push((range.start..ov_start, style));
             }
-            let ov_start = range.start.max(sel.start);
-            let ov_end = range.end.min(sel.end);
-            if ov_start < ov_end {
-                let mut selected_style = style;
-                selected_style.background_color = Some(selection_bg);
-                merged.push((ov_start..ov_end, selected_style));
+            let s = range.start.max(ov_start);
+            let e = range.end.min(ov_end);
+            if s < e {
+                let mut overlaid = style;
+                apply(&mut overlaid);
+                merged.push((s..e, overlaid));
             }
-            if sel.end < range.end {
-                merged.push((sel.end..range.end, style));
+            if ov_end < range.end {
+                merged.push((ov_end..range.end, style));
             }
         }
         cursor = range.end;
     }
-    if cursor < text.len() {
-        push_gap(&mut merged, cursor, text.len());
+    if cursor < text_len {
+        push_gap(&mut merged, &mut apply, cursor, text_len);
     }
 
-    (SharedString::from(text), merged)
+    merged
 }
 
 fn word_bounds_at(text: &str, idx: usize) -> (usize, usize) {
@@ -1972,13 +2769,19 @@ fn line_bounds_at(text: &str, idx: usize) -> (usize, usize) {
 }
 
 /// Custom GPUI element wrapping [`StyledText`] with native mouse drag,
-/// double-click word, and triple-click line selection + I-beam cursor.
+/// double-click word, triple-click line selection, clickable link hover
+/// tracking, and Cmd/Ctrl+click opening.
 struct BlockSelectableOutput {
     block_id: u64,
     text: SharedString,
     styled: StyledText,
     dragging: bool,
+    links: Arc<Vec<OutputLink>>,
+    hovered_link: Option<HoveredOutputLink>,
+    link_mod_held: bool,
     on_selection: Rc<dyn Fn(BlockOutputSelEvent, &mut Window, &mut App)>,
+    on_hover_link: Rc<dyn Fn(u64, Option<HoveredOutputLink>, Point<Pixels>, bool, &mut App)>,
+    on_open_link: Rc<dyn Fn(OutputLinkTarget, &mut App)>,
 }
 
 impl Element for BlockSelectableOutput {
@@ -2028,7 +2831,12 @@ impl Element for BlockSelectableOutput {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        let cursor = if self.hovered_link.is_some() && self.link_mod_held {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        };
+        window.set_cursor_style(cursor, hitbox);
         self.styled
             .paint(id, inspector_id, bounds, &mut (), &mut (), window, cx);
 
@@ -2037,16 +2845,28 @@ impl Element for BlockSelectableOutput {
         let block_id = self.block_id;
         let dragging = self.dragging;
 
-        // Left mouse-down inside this output block starts drag / word / line selection.
+        // Left mouse-down: Cmd/Ctrl+click on a detected link opens it;
+        // otherwise start drag / double-click word / triple-click line selection.
         let hitbox_down = hitbox.clone();
         let layout_down = layout.clone();
         let text_down = text.clone();
+        let links_down = self.links.clone();
         let cb_down = self.on_selection.clone();
+        let cb_open = self.on_open_link.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
             }
             if !hitbox_down.is_hovered(window) {
+                return;
+            }
+            if is_link_modifier(&event.modifiers)
+                && !links_down.is_empty()
+                && let Ok(idx) = layout_down.index_for_position(event.position)
+                && let Some(link) = link_at_offset(&links_down, idx)
+            {
+                cx.stop_propagation();
+                cb_open(link.target.clone(), cx);
                 return;
             }
             let idx = layout_down
@@ -2077,6 +2897,38 @@ impl Element for BlockSelectableOutput {
                 cx,
             );
         });
+
+        // Track link hover while not dragging a text selection.
+        if !dragging && (!self.links.is_empty() || self.hovered_link.is_some()) {
+            let hitbox_hover = hitbox.clone();
+            let layout_hover = layout.clone();
+            let links_hover = self.links.clone();
+            let prev_hovered = self.hovered_link.clone();
+            let prev_mod = self.link_mod_held;
+            let cb_hover = self.on_hover_link.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let mod_held = is_link_modifier(&event.modifiers);
+                if hitbox_hover.is_hovered(window) {
+                    let next = layout_hover
+                        .index_for_position(event.position)
+                        .ok()
+                        .and_then(|idx| link_at_offset(&links_hover, idx))
+                        .map(|link| HoveredOutputLink {
+                            block_id,
+                            range: link.range.clone(),
+                            target: link.target.clone(),
+                        });
+                    if next != prev_hovered || (next.is_some() && mod_held != prev_mod) {
+                        cb_hover(block_id, next, event.position, mod_held, cx);
+                    }
+                } else if prev_hovered.is_some() {
+                    cb_hover(block_id, None, event.position, mod_held, cx);
+                }
+            });
+        }
 
         if dragging {
             let layout_move = layout;
@@ -2195,5 +3047,28 @@ fn block_action_icon(
         tooltip_text,
         tooltip,
         on_click: Rc::new(on_click),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_case_insensitive_ranges;
+
+    #[test]
+    fn find_case_insensitive_ranges_handles_nbsp_and_utf8() {
+        let text = "\u{00A0}\u{00A0}Hello\u{00A0}World\n错误: hello world";
+        let ranges = find_case_insensitive_ranges(text, "hello world");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "Hello\u{00A0}World");
+        assert_eq!(&text[ranges[1].clone()], "hello world");
+    }
+
+    #[test]
+    fn find_case_insensitive_ranges_matches_cjk_substrings() {
+        let text = "连接成功: 主机 A\n连接失败: 主机 B";
+        let ranges = find_case_insensitive_ranges(text, "主机");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "主机");
+        assert_eq!(&text[ranges[1].clone()], "主机");
     }
 }

@@ -289,10 +289,19 @@ blocks_comp_dir = "目录"
 blocks_comp_file = "文件"
 blocks_comp_local = "本机"
 blocks_comp_tab = "Tab 补全"
+blocks_link_open_dir_mac = "⌘+点击在访达中打开: %{target}"
+blocks_link_open_dir_other = "Ctrl+点击在文件管理器中打开: %{target}"
+blocks_link_open_file_mac = "⌘+点击打开文件: %{target}"
+blocks_link_open_file_other = "Ctrl+点击打开文件: %{target}"
+blocks_link_open_url_mac = "⌘+点击打开链接: %{target}"
+blocks_link_open_url_other = "Ctrl+点击打开链接: %{target}"
+blocks_search_matched_lines = "过滤显示 %{matched} / %{total} 行"
+blocks_search_no_results = "未找到匹配的内容"
 
 [terminal.search]
 placeholder = "搜索"
 no_matches = "0 个结果"
+filter_lines = "仅显示匹配行"
 
 [toolbar]
 gear_header = "工具栏组件"

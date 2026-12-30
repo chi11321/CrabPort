@@ -109,6 +109,23 @@ description = "open in VS Code"
 complete_path = "all"
 
 [[command]]
+name = "open"
+description = "open file, directory, or application"
+complete_path = "all"
+[[command.subcommands]]
+name = "-a"
+description = "specify application to open with"
+complete_path = "all"
+[[command.subcommands]]
+name = "-R"
+description = "reveal file in Finder"
+complete_path = "all"
+[[command.subcommands]]
+name = "-e"
+description = "open with TextEdit"
+complete_path = "files"
+
+[[command]]
 name = "mkdir"
 description = "create directories"
 complete_path = "dirs"

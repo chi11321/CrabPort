@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 use std::fs;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
@@ -138,24 +140,22 @@ impl AvailableCommands {
             for &b in POSIX_SHELL_BUILTINS {
                 names.insert(b.to_string());
             }
-            if let Some(path_os) = std::env::var_os("PATH") {
-                for dir in std::env::split_paths(&path_os) {
-                    let Ok(rd) = fs::read_dir(&dir) else {
+            for dir in collect_unix_path_dirs() {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = fs::metadata(&path) else {
                         continue;
                     };
-                    for entry in rd.flatten() {
-                        let path = entry.path();
-                        let Ok(meta) = fs::metadata(&path) else {
-                            continue;
-                        };
-                        if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
-                            continue;
-                        }
-                        if let Some(fname) = entry.file_name().to_str()
-                            && !fname.is_empty()
-                        {
-                            names.insert(fname.to_string());
-                        }
+                    if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+                        continue;
+                    }
+                    if let Some(fname) = entry.file_name().to_str()
+                        && !fname.is_empty()
+                    {
+                        names.insert(fname.to_string());
                     }
                 }
             }
@@ -166,6 +166,180 @@ impl AvailableCommands {
             case_insensitive,
         }
     }
+}
+
+/// Collect executable search directories on Unix (macOS / Linux).
+///
+/// GUI apps launched from Finder/Dock/Spotlight inherit only a minimal system
+/// `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), missing Homebrew, Cargo, nvm,
+/// pyenv, mise, Go, and custom `~/.zshrc` exports. We layer:
+/// 1. Current process `PATH`.
+/// 2. `/etc/paths` + `/etc/paths.d/*` (macOS standard path helper entries).
+/// 3. Well-known package manager & user toolchain bin directories.
+/// 4. A bounded login-shell `$PATH` probe (`$SHELL -lic` / fish equivalent)
+///    so version managers and user shell rc exports are always discovered.
+#[cfg(unix)]
+fn collect_unix_path_dirs() -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
+
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            push_dir(dir);
+        }
+    }
+
+    // macOS `/etc/paths` and `/etc/paths.d/*`
+    if let Ok(raw) = fs::read_to_string("/etc/paths") {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                push_dir(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir("/etc/paths.d") {
+        for entry in rd.flatten() {
+            if let Ok(raw) = fs::read_to_string(entry.path()) {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        push_dir(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+    }
+
+    // Common system & package-manager bin directories
+    for sys_dir in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/opt/local/bin",
+        "/nix/var/nix/profiles/default/bin",
+        "/snap/bin",
+    ] {
+        push_dir(PathBuf::from(sys_dir));
+    }
+
+    // Common user toolchain & shim directories
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [
+            ".cargo/bin",
+            ".local/bin",
+            "bin",
+            "go/bin",
+            ".bun/bin",
+            ".deno/bin",
+            ".volta/bin",
+            ".npm-global/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".pyenv/shims",
+            ".rbenv/shims",
+            ".nodenv/shims",
+            ".fnm/current/bin",
+            ".nix-profile/bin",
+            ".opencode/bin",
+        ] {
+            push_dir(home.join(rel));
+        }
+    }
+
+    // Login interactive shell `$PATH` probe (bounded timeout so slow shell
+    // init scripts can never hang startup).
+    if let Some(shell_path) = probe_unix_login_shell_path() {
+        for dir in std::env::split_paths(&shell_path) {
+            push_dir(dir);
+        }
+    }
+
+    dirs
+}
+
+#[cfg(unix)]
+fn probe_unix_login_shell_path() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const SENTINEL: &str = "__CP_BLOCKS_PATH__";
+    const TIMEOUT: Duration = Duration::from_millis(1200);
+
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".to_string()
+            } else {
+                "/bin/sh".to_string()
+            }
+        });
+    let is_fish = shell.ends_with("/fish") || shell == "fish";
+    let script = if is_fish {
+        format!("printf '{SENTINEL}%s{SENTINEL}' (string join : $PATH)")
+    } else {
+        format!("printf '{SENTINEL}%s{SENTINEL}' \"$PATH\"")
+    };
+
+    let mut child = Command::new(&shell)
+        .args(["-lic", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .or_else(|_| {
+            Command::new(&shell)
+                .args(["-lc", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        })
+        .ok()?;
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+
+    let mut buf = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut buf);
+    }
+    extract_between_sentinels(&buf, SENTINEL)
+}
+
+#[cfg(unix)]
+fn extract_between_sentinels(raw: &str, sentinel: &str) -> Option<String> {
+    let start = raw.find(sentinel)? + sentinel.len();
+    let rest = &raw[start..];
+    let end = rest.find(sentinel)?;
+    let value = rest[..end].trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 static LOCAL_COMMANDS: OnceLock<RwLock<Option<Arc<AvailableCommands>>>> = OnceLock::new();
@@ -286,5 +460,15 @@ mod tests {
         assert!(!local.is_empty());
         assert!(local.contains("cd"));
         assert!(local.contains("echo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_between_sentinels_ignores_shell_banner_noise() {
+        let raw = "Welcome to zsh!\n__CP_BLOCKS_PATH__/opt/homebrew/bin:/usr/bin__CP_BLOCKS_PATH__\nbye";
+        assert_eq!(
+            extract_between_sentinels(raw, "__CP_BLOCKS_PATH__").as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
     }
 }

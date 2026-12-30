@@ -24,6 +24,7 @@ pub mod available;
 pub mod bridge;
 pub mod completion;
 pub mod engine;
+pub mod links;
 pub mod prompt;
 pub mod spec;
 pub mod types;
@@ -38,6 +39,10 @@ pub use completion::{
     RemoteEntryHint, build_remote_ls_command, parse_ls_1ap_output, resolve_remote_dir,
 };
 pub use engine::{BlockEngine, BlockEnginePrefs, MAX_BLOCKS, MAX_LINES_PER_BLOCK};
+pub use links::{
+    LinkDetectContext, OutputLink, OutputLinkTarget, detect_output_links, expand_local_path_str,
+    link_at_offset, parse_file_uri,
+};
 pub use prompt::{extract_cwd_from_prompt, line_matches_echoed_command, row_looks_like_prompt};
 pub use spec::{
     BUILTIN_SPECS_TOML, CatalogStats, CommandSpec, CompletionCatalog, PathCompletionMode,

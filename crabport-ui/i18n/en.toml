@@ -290,10 +290,19 @@ blocks_comp_dir = "DIR"
 blocks_comp_file = "FILE"
 blocks_comp_local = "Local"
 blocks_comp_tab = "Tab"
+blocks_link_open_dir_mac = "⌘+Click to reveal in Finder: %{target}"
+blocks_link_open_dir_other = "Ctrl+Click to open folder: %{target}"
+blocks_link_open_file_mac = "⌘+Click to open file: %{target}"
+blocks_link_open_file_other = "Ctrl+Click to open file: %{target}"
+blocks_link_open_url_mac = "⌘+Click to open link: %{target}"
+blocks_link_open_url_other = "Ctrl+Click to open link: %{target}"
+blocks_search_matched_lines = "Showing %{matched} of %{total} lines"
+blocks_search_no_results = "No matching lines"
 
 [terminal.search]
 placeholder = "Search"
 no_matches = "0 results"
+filter_lines = "Filter matching lines"
 
 [toolbar]
 gear_header = "Toolbar slots"

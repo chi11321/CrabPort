@@ -257,20 +257,33 @@ pub fn render_content(
             if let Some(tab) = active_tab {
                 let tab_id = tab.id;
                 // Clone the terminal entity so the on_drop handler can
-                // Read the active terminal view's search state first so both
-                // the floating search bar and the multi-pane hover pill know
-                // whether search is open at the top-right corner.
-                let term_view = terminal_views.get(&tab_id).cloned();
-                let (search_visible, search_state, search_active, search_total) = match &term_view {
+                // Read the focused pane's (or single tab's) search state so
+                // the floating search bar works in both single and split panes
+                // and exposes the Blocks line-filter toggle when in Blocks mode.
+                let search_view = split_trees
+                    .get(&tab_id)
+                    .and_then(|tree| pane_views.get(&tree.active_pane))
+                    .cloned()
+                    .or_else(|| terminal_views.get(&tab_id).cloned());
+                let (
+                    search_visible,
+                    search_state,
+                    search_active,
+                    search_total,
+                    search_blocks_mode,
+                    search_filter_active,
+                ) = match &search_view {
                     Some(entity) => entity.read_with(cx, |view, _cx| {
                         (
                             view.search_visible(),
                             view.search_state().cloned(),
                             view.search_active(),
                             view.search_match_count(),
+                            view.is_blocks_ui_active(),
+                            view.blocks_search_filter(),
                         )
                     }),
-                    None => (false, None, None, 0),
+                    None => (false, None, None, 0, false, false),
                 };
                 // trigger a download when the user drags an SFTP file row
                 // onto the terminal area.
@@ -369,7 +382,21 @@ pub fn render_content(
                         })
                     })
                     .when_some(search_state, |el, state| {
-                        let handle = handle.clone();
+                        let search_target = search_view.clone();
+                        let filter_toggle = search_blocks_mode.then(|| {
+                            let target = search_target.clone();
+                            crate::views::terminal::search::SearchFilterToggle {
+                                active: search_filter_active,
+                                tooltip: Some(ctx.tooltip.clone()),
+                                on_toggle: Rc::new(move |_w, cx| {
+                                    if let Some(view) = &target {
+                                        view.update(cx, |v, cx| {
+                                            v.toggle_blocks_search_filter(cx);
+                                        });
+                                    }
+                                }),
+                            }
+                        });
                         el.child(
                             div()
                                 .absolute()
@@ -384,30 +411,25 @@ pub fn render_content(
                                     search_visible,
                                     search_active,
                                     search_total,
+                                    filter_toggle,
                                     {
-                                        let handle = handle.clone();
+                                        let target = search_target.clone();
                                         move |dir, _w, cx| {
-                                            handle.update(cx, |app, cx| {
-                                                if let Some(view) = app.terminal_views.get(&tab_id)
-                                                {
-                                                    view.update(cx, |v, cx| {
-                                                        v.advance_match(*dir, cx);
-                                                    });
-                                                }
-                                            });
+                                            if let Some(view) = &target {
+                                                view.update(cx, |v, cx| {
+                                                    v.advance_match(*dir, cx);
+                                                });
+                                            }
                                         }
                                     },
                                     {
-                                        let handle = handle.clone();
-                                        move |_w, cx| {
-                                            handle.update(cx, |app, cx| {
-                                                if let Some(view) = app.terminal_views.get(&tab_id)
-                                                {
-                                                    view.update(cx, |v, cx| {
-                                                        v.close_search(_w, cx);
-                                                    });
-                                                }
-                                            });
+                                        let target = search_target;
+                                        move |w, cx| {
+                                            if let Some(view) = &target {
+                                                view.update(cx, |v, cx| {
+                                                    v.close_search(w, cx);
+                                                });
+                                            }
                                         }
                                     },
                                 )),
