@@ -25,6 +25,12 @@ on:
     branches: [dev]
   workflow_dispatch:
 
+# Cancel superseded runs on the same PR or branch so rapid pushes don't pile up
+# macOS runners and hit GitHub's concurrency quota.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1

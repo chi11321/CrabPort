@@ -1,0 +1,51 @@
+version: 2
+updates:
+  # Rust workspace dependencies — root `/` covers Cargo.toml, Cargo.lock, and all member crates.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "rust"
+    commit-message:
+      prefix: "chore(deps)"
+    # `gpui` / `gpui_platform` are pinned via `[patch.crates-io]` to a specific git tag,
+    # and `gpui-component` tracks that GPUI release. Upgrade them deliberately instead.
+    ignore:
+      - dependency-name: "gpui"
+      - dependency-name: "gpui_platform"
+      - dependency-name: "gpui-component"
+        update-types: ["version-update:semver-major"]
+    groups:
+      rust-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # GitHub Actions versions in `.github/workflows/`.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 3
+    labels:
+      - "dependencies"
+      - "ci"
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
