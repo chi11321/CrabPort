@@ -9,6 +9,7 @@ use crabport_core::credential::GroupKind;
 
 use crate::app::CrabportApp;
 use crate::color::*;
+use crate::components::card_grid::CardDragVisual;
 use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
@@ -210,7 +211,7 @@ impl GroupedListView for SessionsView {
     const ROW_HEIGHT: f32 = 62.0;
     const CARD_MIN_WIDTH: f32 = 240.0;
     const CARD_MAX_WIDTH: f32 = 360.0;
-    const SKIP_EMPTY_GROUPS: bool = false;
+    const SKIP_EMPTY_GROUPS: bool = true;
     const WRAP_SECTIONS: bool = false;
     const TITLE_KEY: &'static str = "sidebar.sessions";
     const NEW_BUTTON_ID: &'static str = "hosts-new-btn";
@@ -321,6 +322,41 @@ impl GroupedListView for SessionsView {
             },
         )
         .into_any_element()
+    }
+
+    fn drag_visual(&self, host: &ConnectionHost) -> CardDragVisual {
+        let (icon, subtitle, accent_color) = match host.kind {
+            ConnectionKind::SSH => ("icons/square-terminal.svg", "SSH", kind_ssh_color()),
+            ConnectionKind::Telnet => ("icons/server.svg", "Telnet", kind_telnet_color()),
+            ConnectionKind::Serial => ("icons/cpu.svg", "Serial", kind_serial_color()),
+        };
+        let address = match host.kind {
+            ConnectionKind::Serial => host.host.clone(),
+            _ if host.username.is_empty() => format!("{}:{}", host.host, host.port),
+            _ => format!("{}@{}:{}", host.username, host.host, host.port),
+        };
+        CardDragVisual {
+            title: host.name.clone().into(),
+            subtitle: Some(subtitle.into()),
+            mono_line: address.into(),
+            footer_line: None,
+            icon,
+            accent_color,
+            status_badge: None,
+        }
+    }
+
+    fn set_item_group(
+        app: &mut CrabportApp,
+        item_id: i64,
+        group_id: Option<i64>,
+        cx: &mut Context<CrabportApp>,
+    ) {
+        app.set_host_group(item_id, group_id, cx);
+    }
+
+    fn toggle_item_favorite(app: &mut CrabportApp, item_id: i64, cx: &mut Context<CrabportApp>) {
+        app.toggle_host_favorite(item_id, cx);
     }
 
     fn render_overlay(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
