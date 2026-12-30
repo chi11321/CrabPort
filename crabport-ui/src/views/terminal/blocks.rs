@@ -2004,27 +2004,27 @@ pub fn render_blocks_view(
         );
 
     // Choreographed 3-layer Blocks mode enter/exit transition:
-    // 1. Backdrop veil ramps smoothly first (`0..0.55`) so the classic PTY
-    //    cleanly yields with zero muddy double-exposure text overlap.
-    // 2. Block feed glides softly in right behind the veil (`0.12..1.0`)
+    // 1. Backdrop veil ramps smoothly (`0..0.72`) so the classic PTY cleanly
+    //    yields without abrupt snap or muddy double-exposure text overlap.
+    // 2. Block feed glides softly in right behind the veil (`0.15..1.0`, 18px)
     //    inside a permanent wrapper (never swapped at `p >= 0.999`).
-    // 3. Bottom command dock rises smoothly up from the bottom edge (`28px`).
+    // 3. Bottom command dock rises smoothly up from the bottom edge (`36px`).
     let p = transition_p.clamp(0.0, 1.0);
     let settled = p >= 0.999;
     let backdrop_alpha = if settled {
         1.0
     } else {
-        (p / 0.55).clamp(0.0, 1.0)
+        (p / 0.72).clamp(0.0, 1.0)
     };
     let feed_p = if settled {
         1.0
     } else {
-        ((p - 0.12) / 0.88).clamp(0.0, 1.0)
+        ((p - 0.15) / 0.85).clamp(0.0, 1.0)
     };
     let composer_p = if settled {
         1.0
     } else {
-        ((p - 0.04) / 0.96).clamp(0.0, 1.0)
+        ((p - 0.05) / 0.95).clamp(0.0, 1.0)
     };
     let canvas_bg_hsla: Hsla = canvas_bg_rgb.into();
     let root_bg = Hsla {
@@ -2038,7 +2038,7 @@ pub fn render_blocks_view(
         .min_h_0()
         .relative()
         .when(!settled, |el| {
-            el.top(px((1.0 - feed_p) * 12.0)).opacity(feed_p)
+            el.top(px((1.0 - feed_p) * 18.0)).opacity(feed_p)
         })
         .child(blocks_body)
         .into_any_element();
@@ -2048,8 +2048,7 @@ pub fn render_blocks_view(
         .min_w_0()
         .flex_shrink_0()
         .when(!settled, |el| {
-            el.top(px((1.0 - composer_p) * 28.0))
-                .opacity((composer_p * 1.25).clamp(0.0, 1.0))
+            el.top(px((1.0 - composer_p) * 36.0)).opacity(composer_p)
         })
         .when_some(comp_popup, |el, popup| el.child(popup))
         .child(composer)

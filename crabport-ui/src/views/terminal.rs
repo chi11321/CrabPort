@@ -3171,10 +3171,13 @@ impl Render for TerminalView {
         let blocks_presence = gpui_animation::presence::Presence::new(
             ElementId::Name(format!("blocks-mode-presence-{}", self.count).into()),
             blocks_ui_active,
-            crate::motion::duration_drawer(),
-            gpui_animation::transition::general::EaseOutExpo,
+            std::time::Duration::from_millis(380),
+            crate::motion::EASE_STANDARD,
         )
-        .exit(crate::motion::duration_popover(), crate::motion::EASE_FLUID)
+        .exit(
+            std::time::Duration::from_millis(300),
+            crate::motion::EASE_STANDARD,
+        )
         .sample(_window, cx);
 
         let mut blocks_transition_overlay: Option<AnyElement> = None;
