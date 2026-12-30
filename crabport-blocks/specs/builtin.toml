@@ -1,0 +1,860 @@
+# Built-in declarative Warp command completion specifications.
+#
+# Users can add or override commands by dropping custom `*.toml` files into:
+#   {data_dir}/crabport/warp/completions/
+#
+# Schema:
+#   [[command]]
+#   name = "cd"
+#   description = "change working directory"
+#   complete_path = "dirs"   # "none" | "all" | "dirs" | "files"
+#   [[command.subcommands]]
+#   name = "status"
+#   description = "show working tree status"
+#   complete_path = "all"
+
+[[command]]
+name = "cd"
+description = "change working directory"
+complete_path = "dirs"
+
+[[command]]
+name = "pushd"
+description = "push directory onto stack"
+complete_path = "dirs"
+
+[[command]]
+name = "rmdir"
+description = "remove empty directories"
+complete_path = "dirs"
+
+[[command]]
+name = "ls"
+description = "list directory contents"
+complete_path = "all"
+[[command.subcommands]]
+name = "-la"
+description = "long format including hidden files"
+complete_path = "all"
+[[command.subcommands]]
+name = "-lh"
+description = "human-readable file sizes"
+complete_path = "all"
+[[command.subcommands]]
+name = "-lt"
+description = "sort by modification time"
+complete_path = "all"
+
+[[command]]
+name = "ll"
+description = "long directory listing"
+complete_path = "all"
+
+[[command]]
+name = "la"
+description = "list all files including hidden"
+complete_path = "all"
+
+[[command]]
+name = "pwd"
+description = "print working directory"
+complete_path = "none"
+
+[[command]]
+name = "cat"
+description = "print file contents"
+complete_path = "files"
+
+[[command]]
+name = "less"
+description = "page through file"
+complete_path = "files"
+
+[[command]]
+name = "head"
+description = "output first lines of files"
+complete_path = "files"
+
+[[command]]
+name = "tail"
+description = "output last lines of files"
+complete_path = "files"
+[[command.subcommands]]
+name = "-f"
+description = "follow file as it grows"
+complete_path = "files"
+[[command.subcommands]]
+name = "-n 100"
+description = "show last 100 lines"
+complete_path = "files"
+
+[[command]]
+name = "vim"
+description = "Vi IMproved editor"
+complete_path = "all"
+
+[[command]]
+name = "nvim"
+description = "Neovim editor"
+complete_path = "all"
+
+[[command]]
+name = "nano"
+description = "terminal text editor"
+complete_path = "files"
+
+[[command]]
+name = "code"
+description = "open in VS Code"
+complete_path = "all"
+
+[[command]]
+name = "open"
+description = "open file, directory, or application"
+complete_path = "all"
+[[command.subcommands]]
+name = "-a"
+description = "specify application to open with"
+complete_path = "all"
+[[command.subcommands]]
+name = "-R"
+description = "reveal file in Finder"
+complete_path = "all"
+[[command.subcommands]]
+name = "-e"
+description = "open with TextEdit"
+complete_path = "files"
+
+[[command]]
+name = "mkdir"
+description = "create directories"
+complete_path = "dirs"
+[[command.subcommands]]
+name = "-p"
+description = "create parent directories as needed"
+complete_path = "dirs"
+
+[[command]]
+name = "touch"
+description = "create or update file timestamp"
+complete_path = "all"
+
+[[command]]
+name = "rm"
+description = "remove files or directories"
+complete_path = "all"
+[[command.subcommands]]
+name = "-rf"
+description = "force remove recursively"
+complete_path = "all"
+
+[[command]]
+name = "cp"
+description = "copy files or directories"
+complete_path = "all"
+[[command.subcommands]]
+name = "-r"
+description = "copy directories recursively"
+complete_path = "all"
+
+[[command]]
+name = "mv"
+description = "move or rename files"
+complete_path = "all"
+
+[[command]]
+name = "chmod"
+description = "change file permissions"
+complete_path = "all"
+[[command.subcommands]]
+name = "+x"
+description = "make file executable"
+complete_path = "files"
+
+[[command]]
+name = "chown"
+description = "change file ownership"
+complete_path = "all"
+
+[[command]]
+name = "stat"
+description = "display file or filesystem status"
+complete_path = "all"
+
+[[command]]
+name = "file"
+description = "determine file type"
+complete_path = "files"
+
+[[command]]
+name = "find"
+description = "search files in directory hierarchy"
+complete_path = "dirs"
+
+[[command]]
+name = "grep"
+description = "search text patterns"
+complete_path = "all"
+[[command.subcommands]]
+name = "-rn"
+description = "recursive search with line numbers"
+complete_path = "all"
+
+[[command]]
+name = "rg"
+description = "ripgrep fast text search"
+complete_path = "all"
+
+[[command]]
+name = "tar"
+description = "archive utility"
+complete_path = "all"
+[[command.subcommands]]
+name = "-czvf"
+description = "create gzip archive"
+complete_path = "all"
+[[command.subcommands]]
+name = "-xzvf"
+description = "extract gzip archive"
+complete_path = "files"
+[[command.subcommands]]
+name = "-tf"
+description = "list archive contents"
+complete_path = "files"
+
+[[command]]
+name = "rsync"
+description = "remote file sync"
+complete_path = "all"
+[[command.subcommands]]
+name = "-avz --progress"
+description = "archive, compress, show progress"
+complete_path = "all"
+[[command.subcommands]]
+name = "-avz --delete"
+description = "mirror and delete extras"
+complete_path = "all"
+
+[[command]]
+name = "scp"
+description = "secure file copy"
+complete_path = "all"
+
+[[command]]
+name = "ssh"
+description = "OpenSSH client"
+complete_path = "none"
+
+[[command]]
+name = "git"
+description = "version control"
+complete_path = "all"
+[[command.subcommands]]
+name = "status"
+description = "show working tree status"
+[[command.subcommands]]
+name = "diff"
+description = "show unstaged changes"
+complete_path = "all"
+[[command.subcommands]]
+name = "log --oneline -n 20"
+description = "recent commit history"
+[[command.subcommands]]
+name = "add"
+description = "stage files for commit"
+complete_path = "all"
+[[command.subcommands]]
+name = "add ."
+description = "stage all changes"
+[[command.subcommands]]
+name = "commit -m"
+description = "record staged changes"
+[[command.subcommands]]
+name = "checkout"
+description = "switch branches or restore files"
+complete_path = "all"
+[[command.subcommands]]
+name = "switch"
+description = "switch branches"
+[[command.subcommands]]
+name = "branch"
+description = "list or manage branches"
+[[command.subcommands]]
+name = "pull"
+description = "fetch and integrate remote"
+[[command.subcommands]]
+name = "push"
+description = "update remote refs"
+[[command.subcommands]]
+name = "fetch"
+description = "download objects from remote"
+[[command.subcommands]]
+name = "rebase"
+description = "reapply commits on top of another base"
+[[command.subcommands]]
+name = "reset"
+description = "reset current HEAD"
+[[command.subcommands]]
+name = "cherry-pick"
+description = "apply changes from existing commits"
+[[command.subcommands]]
+name = "tag"
+description = "create or list tags"
+[[command.subcommands]]
+name = "remote"
+description = "manage tracked repositories"
+[[command.subcommands.subcommands]]
+name = "-v"
+description = "list remotes with URLs"
+[[command.subcommands.subcommands]]
+name = "add"
+description = "add a new remote"
+[[command.subcommands.subcommands]]
+name = "remove"
+description = "remove a remote"
+[[command.subcommands.subcommands]]
+name = "set-url"
+description = "change remote URL"
+[[command.subcommands]]
+name = "stash"
+description = "stash working directory changes"
+[[command.subcommands.subcommands]]
+name = "push"
+description = "save local modifications"
+[[command.subcommands.subcommands]]
+name = "pop"
+description = "apply and drop latest stash"
+[[command.subcommands.subcommands]]
+name = "list"
+description = "list stash entries"
+[[command.subcommands.subcommands]]
+name = "drop"
+description = "delete a stash entry"
+
+[[command]]
+name = "docker"
+description = "container runtime"
+complete_path = "none"
+[[command.subcommands]]
+name = "ps"
+description = "list running containers"
+[[command.subcommands]]
+name = "ps -a"
+description = "list all containers"
+[[command.subcommands]]
+name = "images"
+description = "list local images"
+[[command.subcommands]]
+name = "logs -f"
+description = "follow container logs"
+[[command.subcommands]]
+name = "exec -it"
+description = "run interactive shell in container"
+[[command.subcommands]]
+name = "run"
+description = "create and run a container"
+[[command.subcommands]]
+name = "build"
+description = "build an image from Dockerfile"
+complete_path = "dirs"
+[[command.subcommands]]
+name = "start"
+description = "start stopped containers"
+[[command.subcommands]]
+name = "stop"
+description = "stop running containers"
+[[command.subcommands]]
+name = "restart"
+description = "restart containers"
+[[command.subcommands]]
+name = "rm"
+description = "remove containers"
+[[command.subcommands]]
+name = "rmi"
+description = "remove images"
+[[command.subcommands]]
+name = "inspect"
+description = "low-level JSON info"
+[[command.subcommands]]
+name = "stats"
+description = "live resource usage"
+[[command.subcommands]]
+name = "network"
+description = "manage networks"
+[[command.subcommands]]
+name = "volume"
+description = "manage volumes"
+[[command.subcommands]]
+name = "compose"
+description = "Docker Compose commands"
+[[command.subcommands.subcommands]]
+name = "up -d"
+description = "start services in background"
+[[command.subcommands.subcommands]]
+name = "down"
+description = "stop and remove containers"
+[[command.subcommands.subcommands]]
+name = "logs -f"
+description = "follow service logs"
+[[command.subcommands.subcommands]]
+name = "ps"
+description = "list compose containers"
+[[command.subcommands.subcommands]]
+name = "restart"
+description = "restart services"
+[[command.subcommands.subcommands]]
+name = "build"
+description = "build or rebuild services"
+[[command.subcommands.subcommands]]
+name = "pull"
+description = "pull service images"
+
+[[command]]
+name = "kubectl"
+description = "Kubernetes CLI"
+complete_path = "none"
+[[command.subcommands]]
+name = "get pods"
+description = "list pods"
+[[command.subcommands]]
+name = "get nodes"
+description = "list cluster nodes"
+[[command.subcommands]]
+name = "get svc"
+description = "list services"
+[[command.subcommands]]
+name = "describe"
+description = "show details of a resource"
+[[command.subcommands]]
+name = "logs -f"
+description = "stream pod logs"
+[[command.subcommands]]
+name = "exec -it"
+description = "execute command in container"
+[[command.subcommands]]
+name = "apply -f"
+description = "apply configuration file"
+complete_path = "files"
+[[command.subcommands]]
+name = "delete"
+description = "delete resources"
+[[command.subcommands]]
+name = "port-forward"
+description = "forward local port to pod"
+[[command.subcommands]]
+name = "top pods"
+description = "pod CPU/memory usage"
+[[command.subcommands]]
+name = "rollout restart"
+description = "restart a deployment"
+[[command.subcommands]]
+name = "config get-contexts"
+description = "list kubeconfig contexts"
+
+[[command]]
+name = "systemctl"
+description = "systemd service manager"
+complete_path = "none"
+[[command.subcommands]]
+name = "status"
+description = "show service status"
+[[command.subcommands]]
+name = "start"
+description = "start a unit"
+[[command.subcommands]]
+name = "stop"
+description = "stop a unit"
+[[command.subcommands]]
+name = "restart"
+description = "restart a unit"
+[[command.subcommands]]
+name = "reload"
+description = "reload unit configuration"
+[[command.subcommands]]
+name = "enable"
+description = "enable unit at boot"
+[[command.subcommands]]
+name = "disable"
+description = "disable unit at boot"
+[[command.subcommands]]
+name = "daemon-reload"
+description = "reload systemd manager config"
+[[command.subcommands]]
+name = "list-units --type=service"
+description = "list active services"
+
+[[command]]
+name = "journalctl"
+description = "systemd journal logs"
+complete_path = "none"
+[[command.subcommands]]
+name = "-u"
+description = "filter by systemd unit"
+[[command.subcommands]]
+name = "-f"
+description = "follow live journal entries"
+[[command.subcommands]]
+name = "-n 100"
+description = "show last 100 lines"
+[[command.subcommands]]
+name = "-xe"
+description = "jump to end with explanations"
+[[command.subcommands]]
+name = "--since \"1 hour ago\""
+description = "entries from the last hour"
+
+[[command]]
+name = "cargo"
+description = "Rust package manager"
+complete_path = "none"
+[[command.subcommands]]
+name = "check"
+description = "check package for errors"
+[[command.subcommands]]
+name = "check --workspace"
+description = "check all workspace crates"
+[[command.subcommands]]
+name = "build"
+description = "compile debug build"
+[[command.subcommands]]
+name = "build --release"
+description = "compile optimized release build"
+[[command.subcommands]]
+name = "test"
+description = "run unit and integration tests"
+[[command.subcommands]]
+name = "run"
+description = "build and execute binary"
+[[command.subcommands]]
+name = "clippy"
+description = "run Clippy lints"
+[[command.subcommands]]
+name = "fmt"
+description = "format Rust code"
+[[command.subcommands]]
+name = "update"
+description = "update Cargo.lock dependencies"
+[[command.subcommands]]
+name = "clean"
+description = "remove target artifacts"
+[[command.subcommands]]
+name = "tree"
+description = "display dependency tree"
+
+[[command]]
+name = "npm"
+description = "Node package manager"
+[[command.subcommands]]
+name = "install"
+description = "install project dependencies"
+[[command.subcommands]]
+name = "run"
+description = "run a package.json script"
+[[command.subcommands]]
+name = "dev"
+description = "start development server"
+[[command.subcommands]]
+name = "build"
+description = "build production bundle"
+[[command.subcommands]]
+name = "test"
+description = "run test suite"
+[[command.subcommands]]
+name = "update"
+description = "update dependencies"
+
+[[command]]
+name = "pnpm"
+description = "fast Node package manager"
+[[command.subcommands]]
+name = "install"
+description = "install project dependencies"
+[[command.subcommands]]
+name = "run"
+description = "run a package.json script"
+[[command.subcommands]]
+name = "dev"
+description = "start development server"
+[[command.subcommands]]
+name = "build"
+description = "build production bundle"
+[[command.subcommands]]
+name = "test"
+description = "run test suite"
+[[command.subcommands]]
+name = "add"
+description = "add a dependency"
+[[command.subcommands]]
+name = "remove"
+description = "remove a dependency"
+
+[[command]]
+name = "yarn"
+description = "Yarn package manager"
+[[command.subcommands]]
+name = "install"
+description = "install project dependencies"
+[[command.subcommands]]
+name = "dev"
+description = "start development server"
+[[command.subcommands]]
+name = "build"
+description = "build production bundle"
+[[command.subcommands]]
+name = "test"
+description = "run test suite"
+[[command.subcommands]]
+name = "add"
+description = "add a dependency"
+[[command.subcommands]]
+name = "remove"
+description = "remove a dependency"
+
+[[command]]
+name = "tmux"
+description = "terminal multiplexer"
+[[command.subcommands]]
+name = "ls"
+description = "list active sessions"
+[[command.subcommands]]
+name = "attach"
+description = "attach to last session"
+[[command.subcommands]]
+name = "new -s"
+description = "create named session"
+[[command.subcommands]]
+name = "kill-session -t"
+description = "kill target session"
+
+[[command]]
+name = "nginx"
+description = "HTTP / reverse proxy server"
+[[command.subcommands]]
+name = "-t"
+description = "test configuration syntax"
+[[command.subcommands]]
+name = "-s reload"
+description = "gracefully reload config"
+[[command.subcommands]]
+name = "-s reopen"
+description = "reopen log files"
+[[command.subcommands]]
+name = "-V"
+description = "show version and configure flags"
+
+[[command]]
+name = "ss"
+description = "socket statistics"
+[[command.subcommands]]
+name = "-tulnp"
+description = "listening TCP/UDP ports with processes"
+[[command.subcommands]]
+name = "-tanp"
+description = "all TCP sockets"
+
+[[command]]
+name = "netstat"
+description = "network connections"
+
+[[command]]
+name = "curl"
+description = "transfer data from URL"
+[[command.subcommands]]
+name = "-I"
+description = "fetch HTTP headers only"
+[[command.subcommands]]
+name = "-sL"
+description = "silent and follow redirects"
+[[command.subcommands]]
+name = "-X POST"
+description = "send HTTP POST request"
+
+[[command]]
+name = "wget"
+description = "download files over HTTP"
+
+[[command]]
+name = "ping"
+description = "ICMP reachability test"
+
+[[command]]
+name = "dig"
+description = "DNS lookup utility"
+
+[[command]]
+name = "df"
+description = "disk space usage"
+complete_path = "dirs"
+[[command.subcommands]]
+name = "-h"
+description = "human-readable sizes"
+
+[[command]]
+name = "du"
+description = "directory space usage"
+complete_path = "all"
+[[command.subcommands]]
+name = "-sh *"
+description = "summary size of entries"
+
+[[command]]
+name = "free"
+description = "memory usage"
+[[command.subcommands]]
+name = "-h"
+description = "human-readable memory"
+
+[[command]]
+name = "ps"
+description = "running processes"
+[[command.subcommands]]
+name = "aux"
+description = "all running processes"
+
+[[command]]
+name = "top"
+description = "live process monitor"
+
+[[command]]
+name = "htop"
+description = "interactive process viewer"
+
+[[command]]
+name = "kill"
+description = "terminate process"
+
+[[command]]
+name = "apt"
+description = "Debian/Ubuntu package manager"
+[[command.subcommands]]
+name = "update"
+description = "refresh package lists"
+[[command.subcommands]]
+name = "upgrade"
+description = "upgrade installed packages"
+[[command.subcommands]]
+name = "install"
+description = "install packages"
+[[command.subcommands]]
+name = "remove"
+description = "remove packages"
+[[command.subcommands]]
+name = "search"
+description = "search package descriptions"
+
+[[command]]
+name = "dnf"
+description = "Fedora/RHEL package manager"
+[[command.subcommands]]
+name = "install"
+description = "install packages"
+[[command.subcommands]]
+name = "update"
+description = "upgrade packages"
+[[command.subcommands]]
+name = "search"
+description = "search packages"
+
+[[command]]
+name = "yum"
+description = "RHEL/CentOS package manager"
+
+[[command]]
+name = "pacman"
+description = "Arch Linux package manager"
+[[command.subcommands]]
+name = "-Syu"
+description = "sync and upgrade system"
+[[command.subcommands]]
+name = "-S"
+description = "install packages"
+
+[[command]]
+name = "brew"
+description = "Homebrew package manager"
+[[command.subcommands]]
+name = "install"
+description = "install formula or cask"
+[[command.subcommands]]
+name = "upgrade"
+description = "upgrade installed packages"
+[[command.subcommands]]
+name = "search"
+description = "search formulae and casks"
+
+[[command]]
+name = "ufw"
+description = "Uncomplicated Firewall"
+[[command.subcommands]]
+name = "status"
+description = "show firewall rules"
+[[command.subcommands]]
+name = "allow"
+description = "allow port or service"
+[[command.subcommands]]
+name = "deny"
+description = "deny port or service"
+[[command.subcommands]]
+name = "reload"
+description = "reload firewall"
+
+[[command]]
+name = "python3"
+description = "Python 3 interpreter"
+complete_path = "files"
+
+[[command]]
+name = "pip"
+description = "Python package installer"
+[[command.subcommands]]
+name = "install"
+description = "install Python packages"
+[[command.subcommands]]
+name = "list"
+description = "list installed packages"
+
+[[command]]
+name = "uv"
+description = "fast Python package manager"
+[[command.subcommands]]
+name = "run"
+description = "run command in project environment"
+complete_path = "files"
+[[command.subcommands]]
+name = "sync"
+description = "sync project dependencies"
+[[command.subcommands]]
+name = "add"
+description = "add dependency to project"
+
+[[command]]
+name = "go"
+description = "Go toolchain"
+[[command.subcommands]]
+name = "run"
+description = "compile and run Go program"
+complete_path = "files"
+[[command.subcommands]]
+name = "build"
+description = "compile packages"
+[[command.subcommands]]
+name = "test ./..."
+description = "run all Go tests"
+
+[[command]]
+name = "rustup"
+description = "Rust toolchain manager"
+[[command.subcommands]]
+name = "update"
+description = "update installed toolchains"
+[[command.subcommands]]
+name = "show"
+description = "show active and installed toolchains"
+
+[[command]]
+name = "clear"
+description = "clear terminal blocks"
+
+[[command]]
+name = "exit"
+description = "close shell session"

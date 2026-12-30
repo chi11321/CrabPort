@@ -34,21 +34,20 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_broadcast::Receiver;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Sizable as _, Size};
 use rust_i18n::t;
 
 use crabport_agent::limits::EXEC_CAPTURE_TIMEOUT;
 use crabport_agent::{
     Agent, AgentSession, COMPACTED_HEADER, COMPACTION_PROMPT, CompactCall, CompactTurn, Executed,
-    RegistryTunnel, ToolKind, ToolOutcome, TurnRole, agent_tools, compaction_cut,
-    compaction_transcript, system_prompt,
+    RegistryTunnel, TerminalDescriptor, ToolKind, ToolOutcome, ToolTable, TurnRole, agent_tools,
+    compaction_cut, compaction_transcript, system_prompt_with_terminals,
 };
 use crabport_ai::{
     AiError, ChatMessage, ChatRequest, ChatResponse, ChatStream, StreamEvent, ToolCall,
@@ -85,6 +84,7 @@ enum ToolDecision {
 /// The card's title for one tool.
 pub(crate) fn tool_title(name: &str) -> String {
     match name {
+        "terminal_list" => t!("ai_panel.tool_terminal_list_title").to_string(),
         "terminal_read" => t!("ai_panel.tool_read_title").to_string(),
         "terminal_exec" | "terminal_run" => t!("ai_panel.tool_exec_title").to_string(),
         "fetch" => t!("ai_panel.tool_fetch_title").to_string(),
@@ -132,6 +132,10 @@ struct ToolCallState {
     /// Result text: tool output, or why it was refused. `None` while the call
     /// is still running (or still waiting for a decision).
     result: Option<String>,
+    /// Native table the card renders instead of the code fence, when the
+    /// result is an enumerable list (tunnel list, directory listing). The
+    /// same cells went to the model as `text` in JSON.
+    table: Option<ToolTable>,
     /// True between approving an execution and its output settling — the card
     /// shows a running state and the loop waits instead of continuing.
     running: bool,
@@ -145,6 +149,16 @@ struct ToolCallState {
     /// Token that stops the running execution — the card's stop button
     /// flips it. A fresh token per call, harmless once the call is done.
     cancel: ExecCancel,
+    /// Whether the card shows its body (fields, result) or folds to just the
+    /// header line, like the thinking section. Ignored while the card needs
+    /// attention (pending approval, running) — those always stay expanded.
+    expanded: bool,
+    /// When execution started; feeds the card's elapsed readout while the
+    /// call runs. `None` for a call that never got to run (refused, denied).
+    started_at: Option<Instant>,
+    /// How long the run took, once it settled — shown on the card when the
+    /// wait was nontrivial. `None` for refusals, denials and instant results.
+    ran_for: Option<Duration>,
     /// True when the user stopped this call while it was running.
     cancelled: bool,
 }
@@ -172,7 +186,7 @@ impl ToolCallState {
         if self.cancelled {
             let note = match ToolKind::of(&self.call.name) {
                 ToolKind::ExecCapture => "[stopped by the user; output so far]",
-                _ => "[stopped waiting; the command may still be running in the terminal]",
+                _ => "[stopped waiting; the operation may still be running in the background]",
             };
             return format!("{note}\n{body}");
         }
@@ -206,28 +220,26 @@ const COMPACT_AT: f32 = 0.75;
 /// the summary replaces everything older.
 const COMPACT_KEEP: f32 = 0.4;
 
-/// Terminal session an AI panel is bound to.
+/// Terminal tab an AI panel is bound to.
 ///
-/// One panel instance exists per terminal pane (see
-/// `CrabportApp::ai_panels`), so every terminal keeps its own conversation —
-/// and the agent's terminal tools act on *this* session, never on another
-/// tab's. The handle is weak so a closed pane doesn't keep its view alive;
-/// tool calls on a dead session report "terminal closed".
+/// One panel instance exists per terminal tab (see `CrabportApp::ai_panels`),
+/// so a single conversation spans all split panes inside that tab — the agent
+/// can list every open terminal and target any pane via `terminal`. The app
+/// handle is weak so a closed window never leaks `CrabportApp`.
 #[derive(Clone)]
 pub struct AiSession {
-    /// The pane's terminal view. Tool calls take a cx-free snapshot of it
-    /// (see [`UiAgentSession`]) so the agent can work off the UI thread.
-    pub terminal: WeakEntity<TerminalView>,
+    /// Tab id this AI panel belongs to.
+    pub tab_id: u64,
+    /// Weak handle to `CrabportApp` used to snapshot all split panes belonging
+    /// to `tab_id` whenever a turn or tool call runs.
+    pub app: WeakEntity<crate::app::CrabportApp>,
     /// The app's tunnel registry — lets `tunnel_list` also report the
     /// tunnels the Tunnels page started *borrowing this terminal's*
-    /// connection. Read-only here: the agent manages only the tunnels it
-    /// created itself.
+    /// connection.
     pub tunnels: Arc<TunnelRegistry>,
     /// Where registry-tunnel mutations go: the UI thread drains it and calls
     /// the app's own start/stop/delete machinery, so the store and the
-    /// Tunnels page stay consistent. A channel rather than the app entity
-    /// because the agent's tools call this from background threads, where no
-    /// `cx` exists.
+    /// Tunnels page stay consistent.
     pub registry_commands: async_channel::Sender<RegistryCommand>,
 }
 
@@ -247,27 +259,21 @@ pub enum RegistryCommand {
     Delete(i64),
 }
 
-/// The UI side of the agent's session boundary: one terminal pane's shared
-/// handles plus the panel's tunnel plumbing, as the agent's tools see them.
-///
-/// `crabport-agent` defines its `AgentSession` trait free of GPUI — that is
-/// what lets the tools (command capture, output polling, SFTP waits, tunnel
-/// lifecycle) run on background threads while this side only awaits their
-/// result — and this implements it over handles the terminal view hands out
-/// without an entity read. Two things cannot travel through those handles,
-/// because they are panel state rather than terminal state:
-///
-/// - the agent's *own* [`TunnelManager`], kept on the panel so `tunnel_open`
-///   and `tunnel_close` hit the same manager across calls (and so the
-///   panel's `Drop` can stop everything it started);
-/// - the [`RegistryCommand`] channel, because registry mutations must run on
-///   the UI thread (see the enum's doc).
-struct UiAgentSession {
+/// Per-pane cx-free handles + tunnel manager bundled inside [`UiAgentSession`].
+#[derive(Clone)]
+struct PaneSnapshot {
     handles: AgentTerminalHandles,
-    /// The manager the agent's own tunnels live in. `None` on terminals with
-    /// no SSH source, which is what makes `allow_tunnels` false and blocks
-    /// the tunnel tools.
     manager: Option<Arc<TunnelManager>>,
+}
+
+/// The UI side of the agent's session boundary: the active pane's shared
+/// handles PLUS every peer pane in the same tab, as the agent's tools see
+/// them.
+#[derive(Clone)]
+struct UiAgentSession {
+    tab_id: u64,
+    active: PaneSnapshot,
+    peers: Vec<(TerminalDescriptor, PaneSnapshot)>,
     /// The app's tunnel registry, read live (cx-free) so `tunnel_list` and
     /// the `t…` handlers see the current state, not the panel's last render.
     registry: Arc<TunnelRegistry>,
@@ -278,14 +284,16 @@ struct UiAgentSession {
 
 impl UiAgentSession {
     fn new(
-        handles: AgentTerminalHandles,
+        tab_id: u64,
+        active: PaneSnapshot,
+        peers: Vec<(TerminalDescriptor, PaneSnapshot)>,
         registry: Arc<TunnelRegistry>,
         commands: async_channel::Sender<RegistryCommand>,
-        manager: Option<Arc<TunnelManager>>,
     ) -> Self {
         Self {
-            handles,
-            manager,
+            tab_id,
+            active,
+            peers,
             registry,
             commands,
         }
@@ -294,35 +302,69 @@ impl UiAgentSession {
 
 impl AgentSession for UiAgentSession {
     fn allow_exec_capture(&self) -> bool {
-        self.handles.session.allow_exec_capture()
+        self.active.handles.session.allow_exec_capture()
     }
 
     fn allow_sftp(&self) -> bool {
-        self.handles.session.allow_sftp()
+        self.active.handles.session.allow_sftp()
     }
 
     fn allow_tunnels(&self) -> bool {
-        self.manager.is_some()
+        self.active.manager.is_some()
     }
 
     fn cwd(&self) -> Option<String> {
-        self.handles.cwd.clone()
+        self.active.handles.cwd.clone()
     }
 
     fn host_id(&self) -> Option<i64> {
-        self.handles.host_id
+        self.active.handles.host_id
     }
 
     fn dump_text(&self, lines: usize) -> String {
-        self.handles.session.dump_text(lines)
+        self.active.handles.session.dump_text(lines)
+    }
+
+    fn dump_command_blocks(&self, lines: usize) -> Option<String> {
+        let blocks_on = config::with(|cfg| cfg.appearance.terminal.block_mode);
+        if !blocks_on || self.active.handles.session.alt_screen_active() {
+            return None;
+        }
+        self.active.handles.blocks_bridge.format_blocks_for_ai(lines)
     }
 
     fn try_dump_text(&self, lines: usize) -> Option<String> {
-        self.handles.session.try_dump_text(lines)
+        self.active.handles.session.try_dump_text(lines)
+    }
+
+    fn grid_revision(&self) -> Option<u64> {
+        Some(self.active.handles.session.grid_revision())
     }
 
     fn write_raw(&self, data: &[u8]) {
-        self.handles.session.write_raw(data);
+        let blocks_on = config::with(|cfg| cfg.appearance.terminal.block_mode);
+        if blocks_on
+            && !self.active.handles.session.alt_screen_active()
+            && (data.ends_with(b"\r") || data.ends_with(b"\n"))
+            && let Ok(text) = std::str::from_utf8(data)
+        {
+            let cmd = text.trim_end_matches(['\r', '\n']);
+            if !cmd.trim().is_empty() {
+                let session = &self.active.handles.session;
+                self.active.handles.blocks_bridge.queue_external_command(
+                    cmd.to_string(),
+                    self.active.handles.cwd.clone().unwrap_or_default(),
+                    session.monotonic_cursor_line(),
+                    session.osc_prompt_seq(),
+                    session.grid_revision(),
+                );
+                self.active
+                    .handles
+                    .needs_repaint
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.active.handles.session.write_raw(data);
     }
 
     fn exec_capture(
@@ -332,39 +374,46 @@ impl AgentSession for UiAgentSession {
         cancel: ExecCancel,
         done: ExecCallback,
     ) {
-        self.handles
+        self.active
+            .handles
             .backend
             .exec_capture(command, timeout, cancel, done);
     }
 
     fn subscribe_events(&self) -> Option<Receiver<BackendEvent>> {
-        Some(self.handles.session.subscribe_backend())
+        Some(self.active.handles.session.subscribe_backend())
     }
 
     fn sftp_listing(&self) -> Option<(String, Arc<Vec<FileEntry>>)> {
-        let cwd = self.handles.session.sftp_cwd()?;
-        let entries = self.handles.session.sftp_entries()?;
+        let cwd = self.active.handles.session.sftp_cwd()?;
+        let entries = self.active.handles.session.sftp_entries()?;
         Some((cwd.as_str().to_string(), entries))
     }
 
     fn sftp_navigate(&self, path: &str) {
-        self.handles.session.sftp_navigate(path);
+        self.active.handles.session.sftp_navigate(path);
     }
 
     fn sftp_download(&self, remote_path: &str, local_path: &str) {
-        self.handles.session.sftp_download(remote_path, local_path);
+        self.active
+            .handles
+            .session
+            .sftp_download(remote_path, local_path);
     }
 
     fn sftp_upload(&self, local_path: &str, remote_path: &str) {
-        self.handles.session.sftp_upload(local_path, remote_path);
+        self.active
+            .handles
+            .session
+            .sftp_upload(local_path, remote_path);
     }
 
     fn tunnel_manager(&self) -> Option<Arc<TunnelManager>> {
-        self.manager.clone()
+        self.active.manager.clone()
     }
 
     fn registry_tunnels(&self) -> Vec<RegistryTunnel> {
-        let Some(host_id) = self.handles.host_id else {
+        let Some(host_id) = self.active.handles.host_id else {
             return Vec::new();
         };
         self.registry
@@ -403,7 +452,7 @@ impl AgentSession for UiAgentSession {
     fn registry_open(&self, config_id: i64) {
         let _ = self.commands.try_send(RegistryCommand::Open {
             config_id,
-            tab_id: self.handles.pane_id,
+            tab_id: self.tab_id,
         });
     }
 
@@ -413,6 +462,80 @@ impl AgentSession for UiAgentSession {
 
     fn registry_delete(&self, config_id: i64) {
         let _ = self.commands.try_send(RegistryCommand::Delete(config_id));
+    }
+
+    fn list_terminals(&self) -> Vec<TerminalDescriptor> {
+        self.peers.iter().map(|(d, _)| d.clone()).collect()
+    }
+
+    fn target_session(&self, target: Option<&str>) -> Result<Option<Arc<dyn AgentSession>>, String> {
+        let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let normalized_id = raw
+            .strip_prefix("pane-")
+            .or_else(|| raw.strip_prefix('#'))
+            .unwrap_or(raw);
+
+        // 1. Exact pane id match.
+        if let Some((_, snap)) = self.peers.iter().find(|(d, _)| d.id == normalized_id) {
+            return Ok(Some(Arc::new(UiAgentSession {
+                tab_id: self.tab_id,
+                active: snap.clone(),
+                peers: self.peers.clone(),
+                registry: self.registry.clone(),
+                commands: self.commands.clone(),
+            })));
+        }
+
+        // 2. Case-insensitive exact label match (unambiguous).
+        let exact_labels: Vec<&(TerminalDescriptor, PaneSnapshot)> = self
+            .peers
+            .iter()
+            .filter(|(d, _)| d.label.eq_ignore_ascii_case(raw))
+            .collect();
+        if exact_labels.len() == 1 {
+            return Ok(Some(Arc::new(UiAgentSession {
+                tab_id: self.tab_id,
+                active: exact_labels[0].1.clone(),
+                peers: self.peers.clone(),
+                registry: self.registry.clone(),
+                commands: self.commands.clone(),
+            })));
+        }
+
+        // 3. Case-insensitive substring label match (must be unique).
+        let needle = raw.to_ascii_lowercase();
+        let substr_matches: Vec<&(TerminalDescriptor, PaneSnapshot)> = self
+            .peers
+            .iter()
+            .filter(|(d, _)| d.label.to_ascii_lowercase().contains(&needle))
+            .collect();
+        if substr_matches.len() == 1 {
+            return Ok(Some(Arc::new(UiAgentSession {
+                tab_id: self.tab_id,
+                active: substr_matches[0].1.clone(),
+                peers: self.peers.clone(),
+                registry: self.registry.clone(),
+                commands: self.commands.clone(),
+            })));
+        }
+
+        let roster: String = self
+            .peers
+            .iter()
+            .map(|(d, _)| format!("#{} ({})", d.id, d.label))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if substr_matches.len() > 1 || exact_labels.len() > 1 {
+            Err(format!(
+                "Ambiguous terminal '{raw}'. Specify an exact pane id from: {roster}"
+            ))
+        } else {
+            Err(format!(
+                "Unknown terminal '{raw}'. Available terminals in this window: {roster}"
+            ))
+        }
     }
 }
 
@@ -442,13 +565,22 @@ enum DisplayRole {
 /// live streaming tail always shows it expanded).
 struct DisplayMessage {
     role: DisplayRole,
-    content: String,
-    reasoning: String,
+    /// Refcounted so the per-frame list snapshot clones a pointer, not the
+    /// text: the conversation is rebuilt for the virtual list on every
+    /// render, and a streaming turn notifies ~60 times a second.
+    content: SharedString,
+    reasoning: SharedString,
     reasoning_expanded: bool,
     /// Tool calls this turn asked for. Empty for plain turns; the assistant
     /// message is only sent back to the model with its calls and results
     /// once every call has been resolved by the user.
-    tool_calls: Vec<ToolCallState>,
+    ///
+    /// `Rc` for the same reason as `content`: tool results can be large
+    /// (a command's captured output), and they are cloned into the list
+    /// snapshot on every frame. Mutation goes through `Rc::make_mut` in
+    /// [`AiPanel::tool_state_mut`], so the copy-on-write only happens when a
+    /// card actually changes.
+    tool_calls: Vec<Rc<ToolCallState>>,
 }
 
 /// One in-flight compaction round.
@@ -482,7 +614,7 @@ pub struct AiPanel {
     generation: u64,
     /// Lazily-created message input area. Auto-grow: starts at 3 visible
     /// rows, expands with the draft up to 6 (then scrolls internally).
-    input: Option<Entity<InputState>>,
+    input: Option<Entity<TextareaState>>,
     /// Lazily-created search box for the combined picker.
     combo_search: Option<Entity<InputState>>,
     /// Set by `send`, consumed by the next `set_state` (which has a
@@ -520,10 +652,12 @@ pub struct AiPanel {
     /// supplied per call as a cx-free snapshot, so a reconnect or split
     /// cannot leave the agent holding a stale session.
     agent: Agent,
-    /// This terminal's tunnel manager — created from the terminal's SSH
-    /// source on first use, so every tunnel tool acts only on tunnels this
-    /// panel started. `None` on terminals without an SSH source.
-    tunnel_manager: Option<Arc<TunnelManager>>,
+    /// Per-pane tunnel managers for agent-created tunnels, keyed by pane id
+    /// so every SSH pane in this tab can host its own temporary tunnels.
+    tunnel_managers: HashMap<u64, Arc<TunnelManager>>,
+    /// Latest snapshotted roster of terminals in this tab, injected into the
+    /// system prompt whenever 2+ panes are open.
+    cached_terminals: Vec<TerminalDescriptor>,
     /// Context windows learned from the endpoints' `/models` responses,
     /// keyed `"{provider_id}|{model}"`. A missing entry falls back to
     /// [`FALLBACK_CONTEXT_WINDOW`].
@@ -543,6 +677,32 @@ pub struct AiPanel {
     /// so the user lands on the new content — scrolling at the moment of the
     /// rewrite would be a no-op, the list still holds the old row count.
     scroll_to_end_pending: bool,
+    /// Received-but-not-yet-revealed content / reasoning: the reveal ticker
+    /// types these out into `stream_buf` / `stream_reasoning`. Endpoints
+    /// deliver tokens in bursts (sometimes one big chunk), and dumping a
+    /// burst into the tail all at once is the "it just pops in" feel this
+    /// layer avoids.
+    stream_pending: String,
+    stream_pending_reasoning: String,
+    /// Character counts of the two buffers above, maintained incrementally.
+    /// `reveal_step` runs ~60×/s and needs the pending length to pace the
+    /// reveal; recounting it with `chars().count()` each tick would be O(n)
+    /// over a buffer that can hold a whole burst of tokens.
+    stream_pending_chars: usize,
+    stream_pending_reasoning_chars: usize,
+    /// A finished turn whose reveal is still draining; `(generation,
+    /// result)`. The markdown commit waits for the drain so the final swap
+    /// doesn't flash a wall of text.
+    finish_pending: Option<(u64, Result<ChatResponse, AiError>)>,
+    /// One reveal ticker at a time (same pattern as the elapsed ticker).
+    reveal_ticking: bool,
+    /// Messages typed while the assistant was busy (streaming, compacting
+    /// or awaiting tool decisions), oldest first. Drained one per idle
+    /// break — when a reply finishes, the head goes out on its own. The tail
+    /// (last entry) is the only one the user can edit; any entry can be
+    /// deleted; pressing Enter on an empty input while a message is queued
+    /// cancels what is in flight and sends the head immediately.
+    queue: Vec<String>,
 }
 
 impl AiPanel {
@@ -567,12 +727,20 @@ impl AiPanel {
             session_id: new_session_id(),
             session,
             agent: Agent::new(),
-            tunnel_manager: None,
+            tunnel_managers: HashMap::new(),
+            cached_terminals: Vec::new(),
             model_windows: HashMap::new(),
             context_used: 0,
             compaction: None,
             status: None,
             scroll_to_end_pending: false,
+            stream_pending: String::new(),
+            stream_pending_reasoning: String::new(),
+            stream_pending_chars: 0,
+            stream_pending_reasoning_chars: 0,
+            finish_pending: None,
+            reveal_ticking: false,
+            queue: Vec::new(),
         }
     }
 
@@ -597,17 +765,21 @@ impl AiPanel {
         // picker has options without a manual refresh. Scheduled via
         // `defer_in` — this runs inside the app's render pass, and spawning
         // network work must not happen there.
-        let ai_cfg = config::snapshot().ai;
+        //
+        // Borrowed rather than snapshotted: this is per-frame work, and
+        // `config::snapshot()` clones every provider entry.
         let mut to_fetch: Vec<String> = Vec::new();
-        for entry in &ai_cfg.providers {
-            if entry.base_url.trim().is_empty() {
-                continue;
+        crabport_core::config::with(|cfg| {
+            for entry in &cfg.ai.providers {
+                if entry.base_url.trim().is_empty() {
+                    continue;
+                }
+                let key = format!("{}|{}", entry.id, entry.base_url);
+                if self.fetch_attempts.insert(key) {
+                    to_fetch.push(entry.id.clone());
+                }
             }
-            let key = format!("{}|{}", entry.id, entry.base_url);
-            if self.fetch_attempts.insert(key) {
-                to_fetch.push(entry.id.clone());
-            }
-        }
+        });
         if !to_fetch.is_empty() {
             cx.defer_in(window, move |panel, _w, cx| {
                 for provider_id in to_fetch {
@@ -615,6 +787,15 @@ impl AiPanel {
                 }
             });
         }
+    }
+
+    /// Release window-bound input entities before the macOS main window closes
+    /// to the Dock, keeping only the conversation history and any live stream.
+    pub fn prepare_for_background(&mut self) {
+        self.input = None;
+        self.combo_search = None;
+        self.combo_open = false;
+        self.input_empty = true;
     }
 
     fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -628,16 +809,17 @@ impl AiPanel {
             // the box holds anything — including IME composition text, which
             // lands in the editor's text while it is being composed. Keep it
             // short: the library never wraps a placeholder.
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(6, 12)
+                .submit_on_enter(true)
                 .placeholder(t!("ai_panel.placeholder").to_string())
         });
         cx.subscribe(&state, |this, input, event: &InputEvent, cx| {
             match event {
-                // Plain Enter sends; Cmd/Ctrl+Enter (`secondary`) keeps
-                // the newline the multi-line editor just inserted.
-                InputEvent::PressEnter { secondary } => {
-                    if !*secondary {
+                // Plain Enter sends; Shift+Enter inserts a newline without
+                // submitting; Cmd/Ctrl+Enter (`secondary`) also avoids send.
+                InputEvent::PressEnter { secondary, shift } => {
+                    if !*secondary && !*shift {
                         this.submit(cx);
                     }
                 }
@@ -658,10 +840,9 @@ impl AiPanel {
 
     /// A plain Enter in the input area. The editor inserts the newline
     /// *before* emitting `PressEnter`, so Enter on a box with nothing to
-    /// send would leave that newline sitting there — a real send clears the
-    /// box anyway, but an empty one has nothing to clear, so drop it here
-    /// (`pending_clear` is applied on the next `set_state`, which has the
-    /// window the clear needs).
+    /// send would leave that newline sitting there. With messages queued,
+    /// the bare Enter instead means "stop what is running, send the queue"
+    /// (see [`Self::send_queued_cancel_run`]).
     fn submit(&mut self, cx: &mut Context<Self>) {
         let empty = self
             .input
@@ -669,11 +850,41 @@ impl AiPanel {
             .map(|state| state.read(cx).value().trim().is_empty())
             .unwrap_or(true);
         if empty {
-            self.pending_clear = true;
-            cx.notify();
+            if self.queue.is_empty() {
+                self.pending_clear = true;
+                cx.notify();
+            } else {
+                self.send_queued_cancel_run(cx);
+            }
+            return;
+        }
+        // The agent is busy working (streaming, compacting, or waiting on
+        // tools): the draft joins the queue instead of interrupting anything,
+        // and goes out on its own once the panel is idle again.
+        if self.is_busy() {
+            let text = self
+                .input
+                .as_ref()
+                .map(|state| state.read(cx).value().trim().to_string())
+                .unwrap_or_default();
+            if !text.is_empty() {
+                self.queue.push(text);
+                self.pending_clear = true;
+                cx.notify();
+            }
             return;
         }
         self.send(cx);
+    }
+
+    /// Whether the agent is mid-task: streaming, compacting, or waiting for
+    /// a tool's approval or result — the states into which a fresh send
+    /// either queues or is refused.
+    fn is_busy(&self) -> bool {
+        self.stream.is_some()
+            || self.finish_pending.is_some()
+            || self.compaction.is_some()
+            || self.pending_tool_calls() > 0
     }
 
     fn ensure_combo_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -715,18 +926,124 @@ impl AiPanel {
         // the wire request, so it is included exactly once. Sending always
         // lands the view on the newest content — their message and the reply
         // streaming in under it — even if they had scrolled up to read.
+        self.commit_and_send(text, cx);
+
+        self.pending_clear = true;
+    }
+
+    /// Commit a user turn and start the turn for it — the identical path the
+    /// first send and every queued hand-off walk, compaction included.
+    /// A send always lands the view on the newest content (the user's own
+    /// message), even if they had scrolled up to read.
+    fn commit_and_send(&mut self, text: String, cx: &mut Context<Self>) {
         self.messages.push(DisplayMessage {
             role: DisplayRole::User,
-            content: text,
-            reasoning: String::new(),
+            content: text.into(),
+            reasoning: SharedString::default(),
             reasoning_expanded: false,
             tool_calls: Vec::new(),
         });
-        self.scroll_list_to_end();
-
-        self.pending_clear = true;
+        // Deferred to render (see `settle_tool`): the new row's height is
+        // measured next layout; scrolling now would land just short.
+        self.scroll_to_end_pending = true;
         // Compacts first when the request would be too large, then sends.
         self.continue_after_tools(cx);
+    }
+
+    /// Send one queued message when the panel is idle again — the normal
+    /// hand-off after a reply (or a turn's tool chain) completes. One at a
+    /// time: the next goes out when the reply to this one finishes.
+    fn send_queued(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() || self.is_busy() {
+            return;
+        }
+        let text = self.queue.remove(0);
+        self.commit_and_send(text, cx);
+        cx.notify();
+    }
+
+    /// Enter on an empty input while messages are queued: cancel everything
+    /// in flight — the reply stream, a compaction, and every running or
+    /// still-unapproved tool call — then send the queue head immediately.
+    /// The queue keeps its remaining entries; they go out one per turn as
+    /// usual.
+    fn send_queued_cancel_run(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if let Some(stream) = &self.stream {
+            stream.cancel();
+        }
+        if let Some(plan) = &self.compaction {
+            plan.stream.cancel();
+        }
+        // The cancelled pieces finalize through generation-guarded updates
+        // that get dropped once the new turn starts; close them out in the
+        // panel state here so the send below is not blocked.
+        self.stream = None;
+        self.compaction = None;
+        self.status = None;
+        self.stream_pending.clear();
+        self.stream_pending_reasoning.clear();
+        self.stream_pending_chars = 0;
+        self.stream_pending_reasoning_chars = 0;
+        self.finish_pending = None;
+        self.generation += 1;
+        // Every unresolved tool call is skipped: running ones record
+        // "stopped waiting" (what the card's stop button does), unapproved
+        // ones are refused with a note — the wire history can only carry
+        // calls with resolved results.
+        for msg_index in 0..self.messages.len() {
+            for call_index in 0..self.messages[msg_index].tool_calls.len() {
+                let Some(state) = self.tool_state_mut(msg_index, call_index) else {
+                    continue;
+                };
+                let changed = state.running
+                    || (state.decision == ToolDecision::Pending && state.result.is_none());
+                if state.running {
+                    state.cancel.cancel();
+                    state.cancelled = true;
+                    state.table = None;
+                    state.result = Some(t!("ai_panel.tool_wait_stopped").to_string());
+                    state.running = false;
+                    state.ran_for = state.started_at.map(|started| started.elapsed());
+                } else if state.decision == ToolDecision::Pending && state.result.is_none() {
+                    state.decision = ToolDecision::Denied;
+                    state.result = Some(t!("ai_panel.tool_cancelled_by_run").to_string());
+                }
+                if changed {
+                    // The card's look changed (buttons or loader gone);
+                    // let the list re-measure it.
+                    let row = self.list_row_of_tool_call(msg_index, call_index);
+                    if row < self.list_state.item_count() {
+                        self.list_state.splice(row..row + 1, 1);
+                    }
+                }
+            }
+        }
+        self.refresh_context_used();
+        let text = self.queue.remove(0);
+        self.commit_and_send(text, cx);
+        cx.notify();
+    }
+
+    /// Put a queued entry back into the input for editing; only the queue's
+    /// tail offers this (the entries go out head-first, so the tail is the
+    /// one still waiting). The entry leaves the queue while edited; a
+    /// re-submit while busy re-queues it.
+    fn edit_queued(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.queue.len() {
+            return;
+        }
+        let text = self.queue.remove(index);
+        if let Some(input) = self.input.clone()
+            && !text.is_empty()
+        {
+            input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+            input.update(cx, |state, cx| state.focus(window, cx));
+            self.input_empty = text.trim().is_empty();
+        }
+        cx.notify();
     }
 
     /// Spawn the worker for one request and pump its events into the panel.
@@ -746,7 +1063,21 @@ impl AiPanel {
         self.stream = Some(stream.clone());
         self.stream_buf.clear();
         self.stream_reasoning.clear();
+        self.stream_pending.clear();
+        self.stream_pending_reasoning.clear();
+        self.stream_pending_chars = 0;
+        self.stream_pending_reasoning_chars = 0;
+        self.finish_pending = None;
         self.error = None;
+        // The "responding" row appears now; when the user was already pinned
+        // to the bottom, keep them there. The scroll must wait for render's
+        // splice (the row count only changes there) — `scroll_to_end_pending`
+        // is exactly that deferred scroll. It only ever *sets* the flag: a
+        // send just forced it, and clearing it here would undo the "sending
+        // always follows the message" rule for a scrolled-up user.
+        if self.is_list_at_bottom() {
+            self.scroll_to_end_pending = true;
+        }
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -755,18 +1086,21 @@ impl AiPanel {
                     if panel.generation != generation {
                         return;
                     }
-                    // Stick to the bottom only while the user is already
-                    // there; scrolling up mid-stream keeps their view put.
-                    let stick = panel.is_list_at_bottom();
+                    // Buffer the chunk; the reveal ticker types it into the
+                    // visible tail at a smooth pace (stick-to-bottom happens
+                    // per reveal step, in `reveal_step`).
                     match event {
-                        StreamEvent::Content(chunk) => panel.stream_buf.push_str(&chunk),
-                        StreamEvent::Reasoning(chunk) => panel.stream_reasoning.push_str(&chunk),
+                        StreamEvent::Content(chunk) => {
+                            panel.stream_pending_chars += chunk.chars().count();
+                            panel.stream_pending.push_str(&chunk);
+                        }
+                        StreamEvent::Reasoning(chunk) => {
+                            panel.stream_pending_reasoning_chars += chunk.chars().count();
+                            panel.stream_pending_reasoning.push_str(&chunk);
+                        }
                         _ => return,
                     }
-                    if stick {
-                        panel.scroll_list_to_end();
-                    }
-                    cx.notify();
+                    panel.ensure_reveal_ticker(cx);
                 });
             }
             let outcome = stream.result().await;
@@ -791,7 +1125,109 @@ impl AiPanel {
         }
     }
 
+    /// The stream ended: commit the turn — after the reveal has drained
+    /// whatever is still buffered, so a burst that arrived in one final
+    /// chunk still types out instead of popping in whole. Cancellation
+    /// finalizes at once: the user asked it to stop, and anything not yet
+    /// revealed is dropped (it never appeared on screen).
     fn finish_turn(&mut self, outcome: Result<ChatResponse, AiError>, cx: &mut Context<Self>) {
+        if matches!(outcome, Err(AiError::Cancelled)) {
+            self.stream_pending.clear();
+            self.stream_pending_reasoning.clear();
+            self.stream_pending_chars = 0;
+            self.stream_pending_reasoning_chars = 0;
+            self.finalize_turn(outcome, cx);
+            return;
+        }
+        if self.stream_pending.is_empty() && self.stream_pending_reasoning.is_empty() {
+            self.finalize_turn(outcome, cx);
+        } else {
+            self.finish_pending = Some((self.generation, outcome));
+            self.ensure_reveal_ticker(cx);
+        }
+    }
+
+    /// One tick of the reveal: type out buffered content (faster when the
+    /// backlog is large — catching up beats literal typing). Returns whether
+    /// the ticker should keep running.
+    fn reveal_step(&mut self, cx: &mut Context<Self>) -> bool {
+        fn reveal_into(
+            pending: &mut String,
+            pending_chars: &mut usize,
+            shown: &mut String,
+        ) -> bool {
+            if pending.is_empty() {
+                return false;
+            }
+            // The length comes from the maintained counter, not a recount:
+            // this runs every tick, and the pending buffer holds whatever the
+            // endpoint delivered since the last one.
+            let steps = (*pending_chars / 6).clamp(3, 240);
+            let split = pending
+                .char_indices()
+                .nth(steps)
+                .map(|(index, _)| index)
+                .unwrap_or(pending.len());
+            let head: String = pending.drain(..split).collect();
+            *pending_chars = pending_chars.saturating_sub(head.chars().count());
+            shown.push_str(&head);
+            true
+        }
+
+        // Pin first (reads the last rendered frame), then grow the tail.
+        let stick = self.is_list_at_bottom();
+        let moved = reveal_into(
+            &mut self.stream_pending,
+            &mut self.stream_pending_chars,
+            &mut self.stream_buf,
+        ) | reveal_into(
+            &mut self.stream_pending_reasoning,
+            &mut self.stream_pending_reasoning_chars,
+            &mut self.stream_reasoning,
+        );
+        if moved {
+            if stick {
+                self.scroll_to_end_pending = true;
+            }
+            cx.notify();
+        }
+        let draining = !self.stream_pending.is_empty() || !self.stream_pending_reasoning.is_empty();
+        if draining {
+            return true;
+        }
+        // Drained: commit the finished turn, if one is waiting.
+        if let Some((generation, outcome)) = self.finish_pending.take()
+            && self.generation == generation
+        {
+            self.finalize_turn(outcome, cx);
+        }
+        false
+    }
+
+    /// Start the reveal ticker unless one is running. The task stops itself
+    /// once both buffers are drained (and after committing a waiting turn).
+    fn ensure_reveal_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.reveal_ticking {
+            return;
+        }
+        self.reveal_ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                smol::Timer::after(Duration::from_millis(16)).await;
+                let keep = this
+                    .update(cx, |panel, cx| panel.reveal_step(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    let _ = this.update(cx, |panel, _cx| panel.reveal_ticking = false);
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Commit the finished turn (the reveal has drained or was cancelled).
+    fn finalize_turn(&mut self, outcome: Result<ChatResponse, AiError>, cx: &mut Context<Self>) {
         self.stream = None;
         let partial = std::mem::take(&mut self.stream_buf);
         let partial_reasoning = std::mem::take(&mut self.stream_reasoning);
@@ -827,6 +1263,9 @@ impl AiPanel {
         // The turn changed the history; keep the context chip honest.
         self.refresh_context_used();
         cx.notify();
+        // The panel is idle again (unless tool calls just opened): hand off
+        // the queue head now, or leave it for the next idle break.
+        self.send_queued(cx);
     }
 
     /// Attach the tool calls from one assistant turn to the conversation.
@@ -842,15 +1281,16 @@ impl AiPanel {
         // retry while the user watches (terminal_run on a Serial connection,
         // the tunnel/SFTP tools on a local terminal, …).
         let session = self.agent_session(cx);
-        let blocked = |name: &str| -> Option<String> {
+        let blocked = |name: &str, args: Option<&serde_json::Value>| -> Option<String> {
             let Some(session) = session.as_ref() else {
                 return Some(t!("ai_panel.tool_terminal_closed").to_string());
             };
-            self.agent.blocked_reason(session.as_ref(), name)
+            self.agent
+                .blocked_reason_for_args(session.as_ref(), name, args)
         };
 
         let mut auto_resolved = false;
-        let states: Vec<ToolCallState> = calls
+        let states: Vec<Rc<ToolCallState>> = calls
             .into_iter()
             .map(|call| {
                 let args = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
@@ -859,18 +1299,22 @@ impl AiPanel {
                     args,
                     decision: ToolDecision::Pending,
                     result: None,
+                    table: None,
                     running: false,
                     exit_code: None,
                     timed_out: false,
                     cancel: ExecCancel::default(),
+                    started_at: None,
+                    ran_for: None,
+                    expanded: true,
                     cancelled: false,
                 };
-                if let Some(reason) = blocked(&state.call.name) {
+                if let Some(reason) = blocked(&state.call.name, state.args.as_ref()) {
                     state.decision = ToolDecision::Unavailable;
                     state.result = Some(reason);
                     auto_resolved = true;
                 }
-                state
+                Rc::new(state)
             })
             .collect();
 
@@ -883,8 +1327,8 @@ impl AiPanel {
         } else {
             self.messages.push(DisplayMessage {
                 role: DisplayRole::Assistant,
-                content: String::new(),
-                reasoning: String::new(),
+                content: SharedString::default(),
+                reasoning: SharedString::default(),
                 reasoning_expanded: false,
                 tool_calls: states,
             });
@@ -892,11 +1336,12 @@ impl AiPanel {
         // The last row grew (or a new one appeared); make sure the list
         // re-measures it, and bring it into view when the user is at the
         // bottom — there is something to approve. Scrolled-up readers keep
-        // their place.
+        // their place. Deferred to render (see `settle_tool`), so the scroll
+        // lands after the new card rows are measured.
         let stick = self.is_list_at_bottom();
         self.remeasure_row(self.list_row_of_message(self.messages.len() - 1));
         if stick {
-            self.scroll_list_to_end();
+            self.scroll_to_end_pending = true;
         }
 
         // Calls the Agent settings already decided: `Allow` runs them now,
@@ -962,10 +1407,12 @@ impl AiPanel {
     /// is pending.
     fn wire_history(&self) -> Vec<ChatMessage> {
         let mut wire: Vec<ChatMessage> = Vec::with_capacity(self.messages.len() + 1);
-        wire.push(ChatMessage::system(system_prompt()));
+        wire.push(ChatMessage::system(system_prompt_with_terminals(
+            &self.cached_terminals,
+        )));
         for msg in &self.messages {
             match msg.role {
-                DisplayRole::User => wire.push(ChatMessage::user(msg.content.clone())),
+                DisplayRole::User => wire.push(ChatMessage::user(msg.content.to_string())),
                 DisplayRole::Summary => wire.push(ChatMessage::user(format!(
                     "{COMPACTED_HEADER}{}",
                     msg.content
@@ -974,7 +1421,7 @@ impl AiPanel {
                     if msg.tool_calls.iter().any(|c| c.result.is_none()) {
                         continue;
                     }
-                    let mut assistant = ChatMessage::assistant(msg.content.clone());
+                    let mut assistant = ChatMessage::assistant(msg.content.to_string());
                     assistant.tool_calls = msg.tool_calls.iter().map(|c| c.call.clone()).collect();
                     wire.push(assistant);
                     for call in &msg.tool_calls {
@@ -1067,6 +1514,12 @@ impl AiPanel {
             );
             return;
         };
+        // The card's elapsed readout starts with the run (also applies to
+        // synchronously-completing calls, so long waits like `tunnel_list`'s
+        // network work read honestly).
+        if let Some(state) = self.tool_state_mut(msg_index, call_index) {
+            state.started_at = Some(Instant::now());
+        }
         match self.agent.run(&session, &name, &args) {
             Executed::Done(outcome) => self.finish_tool(msg_index, call_index, outcome, cx),
             Executed::Refused(reason) => {
@@ -1084,9 +1537,12 @@ impl AiPanel {
                 let stick = self.is_list_at_bottom();
                 self.remeasure_row(self.list_row_of_tool_call(msg_index, call_index));
                 if stick {
-                    self.scroll_list_to_end();
+                    self.scroll_to_end_pending = true;
                 }
                 cx.notify();
+                // The card now shows a running state with an elapsed readout
+                // that has to tick.
+                self.spawn_elapsed_ticker(cx);
                 let entity = cx.entity().downgrade();
                 cx.spawn(async move |_this, cx| {
                     // The agent sends exactly once; a closed channel without
@@ -1104,6 +1560,10 @@ impl AiPanel {
     }
 
     /// Store one finished call's outcome on its card and continue the loop.
+    ///
+    /// A late arrival after the user already stopped waiting for the call is
+    /// ignored — the "stopped waiting" record must not be overwritten, and
+    /// the loop already moved on.
     fn finish_tool(
         &mut self,
         msg_index: usize,
@@ -1112,31 +1572,138 @@ impl AiPanel {
         cx: &mut Context<Self>,
     ) {
         if let Some(state) = self.tool_state_mut(msg_index, call_index) {
+            if state.cancelled {
+                return;
+            }
             state.result = Some(outcome.text);
+            state.table = outcome.table;
             state.exit_code = outcome.exit_code;
             state.timed_out = outcome.timed_out;
             state.cancelled = outcome.cancelled;
             state.running = false;
+            state.ran_for = state.started_at.map(|started| started.elapsed());
+            // Synchronously-settling calls finish through here without any
+            // click when the permission preset is `Allow` — the decision must
+            // leave `Pending` or the approval buttons would stay on a card
+            // that already has its result.
+            if state.decision == ToolDecision::Pending {
+                state.decision = ToolDecision::Allowed;
+            }
         }
         self.settle_tool(msg_index, call_index, cx);
     }
 
-    /// A cx-free snapshot of this panel's terminal for the agent's tools,
-    /// plus the panel-scoped tunnel plumbing: the manager the agent's own
-    /// tunnels live in (created on first use from the terminal's SSH source)
-    /// and the registry-command channel. `None` when the terminal is gone.
+    /// Notify once every 500ms while any card is running, so the elapsed
+    /// readouts tick; the task per run self-terminates in the next tick
+    /// after the last card settles (or when the panel dies). Overlapping
+    /// tasks from concurrent runs no-op onto each other.
+    fn spawn_elapsed_ticker(&self, cx: &Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                smol::Timer::after(Duration::from_millis(500)).await;
+                let alive = this
+                    .update(cx, |panel, cx| {
+                        if panel.running_tool_count() == 0 {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Tool calls currently awaiting their result (the running cards the
+    /// elapsed readout ticks for).
+    fn running_tool_count(&self) -> usize {
+        self.messages
+            .iter()
+            .flat_map(|msg| msg.tool_calls.iter())
+            .filter(|call| call.running)
+            .count()
+    }
+
+    /// Snapshot all terminal panes currently belonging to this panel's tab.
+    /// Must NOT be called while `CrabportApp` is mutably borrowed (i.e. not
+    /// from `set_state`).
+    fn snapshot_terminals(
+        &self,
+        cx: &App,
+    ) -> Vec<(u64, TerminalDescriptor, AgentTerminalHandles)> {
+        let Some(app) = self.session.app.upgrade() else {
+            return Vec::new();
+        };
+        let Some((active_pane, panes)) = app.read(cx).tab_terminal_views(self.session.tab_id)
+        else {
+            return Vec::new();
+        };
+        panes
+            .into_iter()
+            .map(|(pane_id, view)| {
+                let (handles, label) = view.read_with(cx, |v, _| {
+                    let remote = v.remote_host();
+                    let label = if remote.is_empty() {
+                        t!("terminal.local_label").to_string()
+                    } else {
+                        remote.to_string()
+                    };
+                    (v.agent_handles(), label)
+                });
+                let desc = TerminalDescriptor {
+                    id: pane_id.to_string(),
+                    label,
+                    cwd: handles.cwd.clone(),
+                    is_active: pane_id == active_pane,
+                    allow_exec_capture: handles.session.allow_exec_capture(),
+                    allow_sftp: handles.session.allow_sftp(),
+                    allow_tunnels: handles.tunnel_source.is_some(),
+                };
+                (pane_id, desc, handles)
+            })
+            .collect()
+    }
+
+    /// A cx-free snapshot of all terminal panes in this tab for the agent's
+    /// tools, plus per-pane tunnel managers and the registry-command channel.
+    /// `None` when the tab has no live terminal panes left.
     fn agent_session(&mut self, cx: &mut Context<Self>) -> Option<Arc<dyn AgentSession>> {
-        let handles = self.session.terminal.upgrade()?.read(cx).agent_handles();
-        if self.tunnel_manager.is_none()
-            && let Some(source) = handles.tunnel_source.clone()
-        {
-            self.tunnel_manager = Some(Arc::new(TunnelManager::new(source, Arc::new(|| {}))));
+        let snapped = self.snapshot_terminals(cx);
+        if snapped.is_empty() {
+            return None;
         }
+        self.cached_terminals = snapped.iter().map(|(_, d, _)| d.clone()).collect();
+        let mut peers: Vec<(TerminalDescriptor, PaneSnapshot)> = Vec::with_capacity(snapped.len());
+        let mut active_snap: Option<PaneSnapshot> = None;
+
+        for (pane_id, desc, handles) in snapped {
+            let manager = if let Some(existing) = self.tunnel_managers.get(&pane_id) {
+                Some(existing.clone())
+            } else if let Some(source) = handles.tunnel_source.clone() {
+                let mgr = Arc::new(TunnelManager::new(source, Arc::new(|| {})));
+                self.tunnel_managers.insert(pane_id, mgr.clone());
+                Some(mgr)
+            } else {
+                None
+            };
+            let snap = PaneSnapshot { handles, manager };
+            if desc.is_active {
+                active_snap = Some(snap.clone());
+            }
+            peers.push((desc, snap));
+        }
+
+        let active = active_snap.or_else(|| peers.first().map(|(_, s)| s.clone()))?;
         Some(Arc::new(UiAgentSession::new(
-            handles,
+            self.session.tab_id,
+            active,
+            peers,
             self.session.tunnels.clone(),
             self.session.registry_commands.clone(),
-            self.tunnel_manager.clone(),
         )))
     }
 
@@ -1150,6 +1717,10 @@ impl AiPanel {
             .get_mut(msg_index)?
             .tool_calls
             .get_mut(call_index)
+            // The list snapshot holds `Rc` clones of every call; this is the
+            // single place that mutates one, so the copy-on-write clone
+            // happens here only when a card actually changes.
+            .map(Rc::make_mut)
     }
 
     /// Store a decision plus its result, re-measure the card and continue
@@ -1178,12 +1749,23 @@ impl AiPanel {
     /// height would otherwise leave a gap below (a shrunk card) or push the
     /// fresh result out of view (a grown one).
     fn settle_tool(&mut self, msg_index: usize, call_index: usize, cx: &mut Context<Self>) {
+        // A settled call folds its card to the header line (title + elapsed
+        // + status icon), like the thinking section once a turn commits —
+        // the result is a record now, not the focus; the user expands it
+        // when they need to read the output.
+        if let Some(state) = self.tool_state_mut(msg_index, call_index) {
+            state.expanded = false;
+        }
         // `is_list_at_bottom` reads the bounds the last frame rendered, i.e.
         // the position the user actually had before this change.
         let stick = self.is_list_at_bottom();
         self.remeasure_row(self.list_row_of_tool_call(msg_index, call_index));
+        // Deferred, not immediate: the row's new height is only measured
+        // during the next layout pass, and a scroll issued now would land at
+        // the *old* bottom — just short of the fresh result. The render
+        // applies the scroll after re-splicing, against the new measurements.
         if stick {
-            self.scroll_list_to_end();
+            self.scroll_to_end_pending = true;
         }
         self.refresh_context_used();
         self.maybe_continue_after_tools(cx);
@@ -1221,6 +1803,11 @@ impl AiPanel {
             cx.notify();
             return;
         };
+        self.cached_terminals = self
+            .snapshot_terminals(cx)
+            .into_iter()
+            .map(|(_, d, _)| d)
+            .collect();
         let model = config::snapshot().ai.model;
         let request = ChatRequest::new(model)
             .with_messages(self.wire_history())
@@ -1377,8 +1964,8 @@ impl AiPanel {
             0,
             DisplayMessage {
                 role: DisplayRole::Summary,
-                content: summary,
-                reasoning: String::new(),
+                content: summary.into(),
+                reasoning: SharedString::default(),
                 // Reused as the block's disclosure flag.
                 reasoning_expanded: false,
                 tool_calls: Vec::new(),
@@ -1400,19 +1987,57 @@ impl AiPanel {
         }
     }
 
-    /// Stop a running tool call — the card's stop button. A captured command
-    /// is closed down (its output so far is kept); a visible run stops being
-    /// waited on, and the command itself keeps running in the terminal,
-    /// which is where the user can interrupt it for real. Either way the
-    /// call settles through the normal path.
-    fn cancel_tool_call(&mut self, msg_index: usize, call_index: usize, cx: &mut Context<Self>) {
+    /// Stop a running call — the card's stop button. The command executors
+    /// stop for real through their cancel token: a captured command is closed
+    /// down (its output so far is kept) and a visible run stops being waited
+    /// on, the command itself keeps running in the terminal for the user to
+    /// interrupt. Tools without a stop token (fetch, SFTP waits, tunnel
+    /// lifecycle) settle right here as "stopped waiting" — like a deny, the
+    /// model hears about it and the loop moves on; a late outcome arriving
+    /// through [`Self::finish_tool`]'s guard must not overwrite the record.
+    fn stop_tool_call(&mut self, msg_index: usize, call_index: usize, cx: &mut Context<Self>) {
         let Some(state) = self.tool_state_mut(msg_index, call_index) else {
             return;
         };
         if !state.running {
             return;
         }
+        let cancellable = matches!(
+            ToolKind::of(&state.call.name),
+            ToolKind::ExecCapture | ToolKind::Run
+        );
         state.cancel.cancel();
+        if cancellable {
+            // The executors' worker settles the card itself (kept output, the
+            // cancelled marker); the card just shows its stop until then.
+            cx.notify();
+            return;
+        }
+        state.cancelled = true;
+        state.table = None;
+        state.result = Some(t!("ai_panel.tool_wait_stopped").to_string());
+        state.running = false;
+        state.ran_for = state.started_at.map(|started| started.elapsed());
+        self.settle_tool(msg_index, call_index, cx);
+    }
+
+    /// Fold/unfold one tool card (the header row is the click target, like
+    /// the thinking block). A card that still needs attention — pending
+    /// approval or running — cannot fold: its buttons and status are the
+    /// whole point.
+    fn toggle_tool_card(&mut self, msg_index: usize, call_index: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.tool_state_mut(msg_index, call_index) else {
+            return;
+        };
+        if state.running || state.decision == ToolDecision::Pending {
+            return;
+        }
+        state.expanded = !state.expanded;
+        let stick = self.is_list_at_bottom();
+        self.remeasure_row(self.list_row_of_tool_call(msg_index, call_index));
+        if stick {
+            self.scroll_to_end_pending = true;
+        }
         cx.notify();
     }
 
@@ -1432,14 +2057,19 @@ impl AiPanel {
 
     /// Commit an assistant turn unless both streams (answer and reasoning)
     /// are blank.
-    fn push_partial(&mut self, content: String, reasoning: String, tool_calls: Vec<ToolCallState>) {
+    fn push_partial(
+        &mut self,
+        content: String,
+        reasoning: String,
+        tool_calls: Vec<Rc<ToolCallState>>,
+    ) {
         if content.trim().is_empty() && reasoning.trim().is_empty() && tool_calls.is_empty() {
             return;
         }
         self.messages.push(DisplayMessage {
             role: DisplayRole::Assistant,
-            content,
-            reasoning,
+            content: content.into(),
+            reasoning: reasoning.into(),
             // Disclosure starts collapsed; the live streaming tail shows
             // reasoning in full while it streams.
             reasoning_expanded: false,
@@ -1448,11 +2078,12 @@ impl AiPanel {
         // The committed block (Markdown) replaces the streaming tail (plain
         // text) at the same list index, usually with a different height —
         // drop the cached row measurement so the list re-measures it, and
-        // keep the view pinned when the user was at the bottom.
+        // keep the view pinned when the user was at the bottom (deferred to
+        // render — see `settle_tool`).
         let stick = self.is_list_at_bottom();
         self.remeasure_row(self.list_row_of_message(self.messages.len() - 1));
         if stick {
-            self.scroll_list_to_end();
+            self.scroll_to_end_pending = true;
         }
     }
 
@@ -1475,7 +2106,10 @@ impl AiPanel {
     fn list_row_count(&self) -> usize {
         self.messages.len()
             + self.total_tool_calls()
-            + usize::from(!self.stream_reasoning.is_empty() || !self.stream_buf.is_empty())
+            // One row for the whole live stream — the "responding" spinner
+            // before the first token, the streaming tail after it (and while
+            // a finished turn's reveal is still draining).
+            + usize::from(self.stream.is_some() || self.finish_pending.is_some())
     }
 
     /// Total tool calls across the conversation (one card row each).
@@ -1549,7 +2183,12 @@ impl AiPanel {
     /// approve/deny callbacks) and the assistant rows carry theirs (for the
     /// thinking toggle) — mixing the two is what made every approval after
     /// the first one land on a message that doesn't exist.
-    fn message_items(&self, cwd: Option<&str>) -> Vec<MessageItem> {
+    fn message_items(&self, terminals: &[TerminalDescriptor]) -> Vec<MessageItem> {
+        let multi_pane = terminals.len() > 1;
+        let active_term = terminals
+            .iter()
+            .find(|t| t.is_active)
+            .or_else(|| terminals.first());
         let mut items: Vec<MessageItem> = Vec::with_capacity(self.list_row_count());
         for (message_ix, msg) in self.messages.iter().enumerate() {
             items.push(match msg.role {
@@ -1573,14 +2212,71 @@ impl AiPanel {
             // they get their own row rather than being buried in the assistant
             // bubble.
             for (call_ix, call) in msg.tool_calls.iter().enumerate() {
-                let tunnel = if ToolKind::of(&call.call.name) == ToolKind::Tunnel {
+                let kind = ToolKind::of(&call.call.name);
+                let is_terminal_scoped = call.call.name != "terminal_list"
+                    && matches!(
+                        kind,
+                        ToolKind::TerminalRead
+                            | ToolKind::ExecCapture
+                            | ToolKind::Run
+                            | ToolKind::Tunnel
+                            | ToolKind::Sftp
+                    );
+                let explicit_target = call
+                    .arg_str("terminal")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let matched_term = explicit_target
+                    .and_then(|raw| {
+                        let norm = raw
+                            .strip_prefix("pane-")
+                            .or_else(|| raw.strip_prefix('#'))
+                            .unwrap_or(raw);
+                        terminals
+                            .iter()
+                            .find(|d| d.id == norm || d.label.eq_ignore_ascii_case(raw))
+                            .or_else(|| {
+                                let needle = raw.to_ascii_lowercase();
+                                let mut matches = terminals
+                                    .iter()
+                                    .filter(|d| d.label.to_ascii_lowercase().contains(&needle));
+                                let first = matches.next()?;
+                                if matches.next().is_none() {
+                                    Some(first)
+                                } else {
+                                    None
+                                }
+                            })
+                    })
+                    .or(active_term);
+                let target_terminal = if is_terminal_scoped && (multi_pane || explicit_target.is_some())
+                {
+                    match (explicit_target, matched_term) {
+                        (_, Some(desc)) => Some(SharedString::from(format!(
+                            "#{} · {}",
+                            desc.id, desc.label
+                        ))),
+                        (Some(raw), None) => Some(SharedString::from(raw.to_string())),
+                        (None, None) => None,
+                    }
+                } else {
+                    None
+                };
+                let target_pane_id = matched_term.and_then(|d| d.id.parse::<u64>().ok());
+                let target_cwd = matched_term
+                    .and_then(|d| d.cwd.as_deref())
+                    .map(SharedString::new);
+                let tunnel = if kind == ToolKind::Tunnel {
+                    let mgr = target_pane_id
+                        .and_then(|pid| self.tunnel_managers.get(&pid))
+                        .or_else(|| self.tunnel_managers.values().next());
                     call.arg_str("tunnel_id").map(|token| {
                         // `a…` ids resolve against this panel's own agent (the
                         // tunnels it defined); `t…` ids against the Tunnels-page
                         // registry (host-scoped; anything else shows the token
                         // untouched).
                         self.agent
-                            .describe_tunnel_token(self.tunnel_manager.as_ref(), token)
+                            .describe_tunnel_token(mgr, token)
                             .unwrap_or_else(|| {
                                 let known = token
                                     .strip_prefix('t')
@@ -1606,16 +2302,17 @@ impl AiPanel {
                 items.push(MessageItem::Tool {
                     message_ix,
                     call_ix,
-                    state: call.clone(),
-                    cwd: cwd.map(str::to_string),
+                    state: Rc::clone(call),
+                    cwd: target_cwd,
+                    target_terminal,
                     tunnel,
                 });
             }
         }
-        if !self.stream_reasoning.is_empty() || !self.stream_buf.is_empty() {
+        if self.stream.is_some() || self.finish_pending.is_some() {
             items.push(MessageItem::Streaming {
-                reasoning: self.stream_reasoning.clone(),
-                content: self.stream_buf.clone(),
+                reasoning: SharedString::new(self.stream_reasoning.as_str()),
+                content: SharedString::new(self.stream_buf.as_str()),
                 streaming: self.stream.is_some(),
             });
         }
@@ -1802,10 +2499,12 @@ impl Render for AiPanel {
                 _ => base,
             })),
             code_block: StyleRefinement::default().p_2().text_size(px(12.)),
+            ..Default::default()
         };
         let has_conversation = !self.messages.is_empty()
-            || !self.stream_reasoning.is_empty()
-            || !self.stream_buf.is_empty();
+            || self.stream.is_some()
+            || self.finish_pending.is_some()
+            || !self.queue.is_empty();
         let not_configured = !ai::configured(cx);
 
         // --- Virtualized conversation ---
@@ -1831,15 +2530,14 @@ impl Render for AiPanel {
         // The list's render closure cannot borrow the view, so rows are
         // built from a per-frame snapshot plus a weak handle (used by the
         // thinking disclosures).
-        // The terminal's last-reported cwd, for the execute card's
-        // "execution path" line. Read once per frame — the handle is weak, so
-        // a closed pane simply yields `None`.
-        let terminal_cwd = self
-            .session
-            .terminal
-            .upgrade()
-            .and_then(|view| view.read(cx).cwd().map(str::to_string));
-        let items: Rc<Vec<MessageItem>> = Rc::new(self.message_items(terminal_cwd.as_deref()));
+        // Snapshot the tab's live terminals (id, label, cwd, active) so tool
+        // approval cards show the exact target host and working directory.
+        let terminals: Vec<TerminalDescriptor> = self
+            .snapshot_terminals(cx)
+            .into_iter()
+            .map(|(_, d, _)| d)
+            .collect();
+        let items: Rc<Vec<MessageItem>> = Rc::new(self.message_items(&terminals));
         let item_entity = cx.entity().downgrade();
         let item_style = md_style.clone();
         let list_el = list(self.list_state.clone(), move |ix, window, cx| {
@@ -1854,7 +2552,7 @@ impl Render for AiPanel {
         // refinements run after that, so `h_full` (empty state only) makes
         // the editor take the whole input area instead of hugging its rows.
         let input_el: AnyElement = match &self.input {
-            Some(state) => Input::new(state)
+            Some(state) => Textarea::new(state)
                 .appearance(false)
                 .bordered(false)
                 .with_size(Size::XSmall)
@@ -1867,6 +2565,75 @@ impl Render for AiPanel {
         // separately would be a few pixels off the caret, and would have to
         // duplicate the "hide while composing" rule by hand.
         let input_empty = self.input_empty;
+        // Queued messages between the controls and the input: one muted row
+        // each, in send order. The tail (last entry) gets an edit button;
+        // every row can be dropped.
+        let queue_rows: AnyElement = if self.queue.is_empty() {
+            div().into_any_element()
+        } else {
+            let count = self.queue.len();
+            let mut col = div().flex().flex_col().gap_0p5();
+            for (index, text) in self.queue.iter().enumerate() {
+                // The tail (last entry — the one that can be edited back into
+                // the input) sits right over the input; every row can be
+                // dropped from the queue.
+                let is_tail = index + 1 == count;
+                let h_edit = handle.clone();
+                let h_del = handle.clone();
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        svg()
+                            .path("icons/clock.svg")
+                            .size(px(12.0))
+                            .text_color(rgb(text_muted()))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(CONVERSATION_TEXT_SIZE - 1.0))
+                            .text_color(rgb(text_primary()))
+                            .child(text.clone()),
+                    );
+                if is_tail {
+                    row = row.child(
+                        Button::new(ElementId::Name(format!("ai-queue-edit-{index}").into()))
+                            .icon("icons/square-pen.svg")
+                            .icon_color(text_muted())
+                            .flex_shrink_0()
+                            .size_6()
+                            .centered(true)
+                            .on_click(move |_e, win, cx| {
+                                h_edit.update(cx, |panel, cx| panel.edit_queued(index, win, cx));
+                            }),
+                    );
+                }
+                row = row.child(
+                    Button::new(ElementId::Name(format!("ai-queue-del-{index}").into()))
+                        .icon("icons/x.svg")
+                        .icon_color(text_muted())
+                        .flex_shrink_0()
+                        .size_6()
+                        .centered(true)
+                        .on_click(move |_e, _win, cx| {
+                            h_del.update(cx, |panel, cx| {
+                                if index < panel.queue.len() {
+                                    panel.queue.remove(index);
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                );
+                col = col.child(row);
+            }
+            col.into_any_element()
+        };
         let input_area = div()
             // With no conversation the input area *is* the panel: it takes
             // every pixel the controls row doesn't need, and the editor
@@ -1875,11 +2642,19 @@ impl Render for AiPanel {
             // height — 6 rows, auto-growing to 12.
             .when(!has_conversation, |el| el.flex_1().min_h_0())
             .child(input_el);
-        // Send / Stop. One slot, icon-only: while a reply streams the action
-        // is cancel (the only way to stop — Esc isn't wired), otherwise
-        // send, which stays disabled until there is something to send. Enter
-        // in the input sends; Cmd/Ctrl+Enter inserts a newline.
-        let action_btn: AnyElement = if busy {
+        // Send / Stop. One slot, icon-only, three states:
+        //
+        // - idle → send (disabled until there is something to send);
+        // - busy with no messages queued → stop (the only way to stop — Esc
+        //   isn't wired);
+        // - busy with a queue → send-as-advance: the click cancels what is
+        //   running and sends the queue head, mirroring the bare-Enter rule.
+        //   Typing while busy queues via Enter; getting the stop slot back
+        //   is a matter of emptying the queue.
+        // A busy agent with pending tool calls but nothing queued still gets
+        // the stop slot — `busy_tools` doesn't change the button, the queue
+        // head cannot go out while a card waits anyway.
+        let action_btn: AnyElement = if busy && self.queue.is_empty() {
             // Stop reads as a danger action: the theme's red (`term_red`,
             // the same accent the danger alerts use) as a translucent fill +
             // tinted border, mirroring the accent chips used by the list
@@ -1899,6 +2674,18 @@ impl Render for AiPanel {
                 .centered(true)
                 .on_click(move |_e, _w, cx| {
                     h.update(cx, |panel, _cx| panel.stop());
+                })
+                .into_any_element()
+        } else if busy {
+            let h = handle.clone();
+            Button::new("ai-panel-send-queued")
+                .icon("icons/send-horizontal.svg")
+                .primary()
+                .size_6()
+                .flex_shrink_0()
+                .centered(true)
+                .on_click(move |_e, _w, cx| {
+                    h.update(cx, |panel, cx| panel.send_queued_cancel_run(cx));
                 })
                 .into_any_element()
         } else {
@@ -1935,7 +2722,10 @@ impl Render for AiPanel {
                     .min_h_0()
                     .relative()
                     .child(list_el.size_full())
-                    .vertical_scrollbar(&self.list_state),
+                    .child(crate::components::scroll::ScrollbarOverlay::vertical(
+                        "ai-conversation-scrollbar",
+                        self.list_state.clone(),
+                    )),
             );
         }
         root = root
@@ -1981,6 +2771,7 @@ impl Render for AiPanel {
                                 .child(t!("ai_panel.not_configured").to_string()),
                         )
                     })
+                    .child(queue_rows)
                     .child(input_area)
                     .child(
                         div()
@@ -1996,6 +2787,20 @@ impl Render for AiPanel {
     }
 }
 
+impl crate::views::panel::PanelPane for AiPanel {
+    fn panel_id(&self) -> &'static str {
+        "ai"
+    }
+
+    fn panel_icon(&self) -> &'static str {
+        "icons/sparkles.svg"
+    }
+
+    fn panel_order(&self) -> u32 {
+        50
+    }
+}
+
 impl Drop for AiPanel {
     /// Agent tunnels ride this terminal's connection; when the panel goes
     /// away they must go too, or their accept loops would outlive the
@@ -2003,10 +2808,10 @@ impl Drop for AiPanel {
     /// a few aborts (plus one round trip for a remote forward), bounded, and
     /// only blocks when something is actually running.
     fn drop(&mut self) {
-        if let Some(manager) = self.tunnel_manager.take()
-            && !manager.list().is_empty()
-        {
-            crabport_ssh::TOKIO.block_on(manager.stop_all());
+        for (_, manager) in self.tunnel_managers.drain() {
+            if !manager.list().is_empty() {
+                crabport_ssh::TOKIO.block_on(manager.stop_all());
+            }
         }
     }
 }
@@ -2014,23 +2819,27 @@ impl Drop for AiPanel {
 /// One row of the virtualized conversation list. Snapshotted from the
 /// panel's messages once per frame: `List`'s render closure gets no access
 /// to the view, so rows must be self-contained.
+///
+/// The `Tool` row deliberately carries the whole [`ToolCallState`] — the
+/// snapshot must be self-contained, so the size warning is by design.
+#[allow(clippy::large_enum_variant)]
 enum MessageItem {
     User {
-        content: String,
+        content: SharedString,
     },
     /// The compacted-history marker: one dim block where the summarized turns
     /// used to be, clicked to show the summary text.
     Summary {
         message_ix: usize,
-        text: String,
+        text: SharedString,
         expanded: bool,
     },
     Assistant {
         /// Index into `AiPanel::messages` — the thinking toggle needs the
         /// message, not the list row (they differ once cards exist).
         message_ix: usize,
-        reasoning: String,
-        content: String,
+        reasoning: SharedString,
+        content: SharedString,
         reasoning_expanded: bool,
     },
     /// One tool call awaiting the user's approval — or showing what they
@@ -2042,17 +2851,20 @@ enum MessageItem {
         message_ix: usize,
         /// Index within that turn's calls.
         call_ix: usize,
-        state: ToolCallState,
+        state: Rc<ToolCallState>,
         /// Directory the command would run in, when the shell reports one.
-        cwd: Option<String>,
+        cwd: Option<SharedString>,
+        /// Target terminal badge (`#2 · root@db-1`) shown when the tab has
+        /// multiple panes or when the model explicitly passed `terminal`.
+        target_terminal: Option<SharedString>,
         /// The tunnel a tunnel_* call refers to, described at snapshot time
         /// (`#2 socks — active on 127.0.0.1:1080`). `None` for every other
         /// tool.
         tunnel: Option<String>,
     },
     Streaming {
-        reasoning: String,
-        content: String,
+        reasoning: SharedString,
+        content: SharedString,
         streaming: bool,
     },
 }
@@ -2145,13 +2957,15 @@ fn render_list_item(
             call_ix,
             state,
             cwd,
+            target_terminal,
             tunnel,
         }) => row
             .child(tool_card(
                 *message_ix,
                 *call_ix,
                 state.clone(),
-                cwd.as_deref(),
+                cwd.as_ref().map(SharedString::as_str),
+                target_terminal.as_ref().map(SharedString::as_str),
                 tunnel.as_deref(),
                 entity,
                 md_style,
@@ -2185,21 +2999,129 @@ fn render_list_item(
 fn tool_card(
     message_ix: usize,
     call_ix: usize,
-    state: ToolCallState,
+    state: Rc<ToolCallState>,
     cwd: Option<&str>,
+    target_terminal: Option<&str>,
     tunnel: Option<&str>,
     entity: &WeakEntity<AiPanel>,
     md_style: &TextViewStyle,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
     let name = state.call.name.clone();
     let kind = ToolKind::of(&name);
     let title = tool_title(&name);
     let accent = tool_accent(&name);
     let is_execute = matches!(kind, ToolKind::ExecCapture | ToolKind::Run);
+    // The elapsed readout: live while running (the card ticks), frozen to
+    // the final duration once settled — but only when the wait was long
+    // enough to mean something ("0.0s" on instant calls is noise).
+    let elapsed: Option<String> = if state.running {
+        state
+            .started_at
+            .map(|started| format_elapsed(started.elapsed()))
+    } else {
+        state
+            .ran_for
+            .filter(|ran| *ran >= Duration::from_secs(1))
+            .map(format_elapsed)
+    };
 
-    let mut card = div()
+    // Collapsible like the thinking section: while the card needs attention
+    // (awaiting a click, or running) it stays expanded no matter what the
+    // flag says; once the result has settled the header folds the rest away.
+    let collapsible = !state.running && state.decision != ToolDecision::Pending;
+    let expanded = state.expanded || !collapsible;
+    let chevron_group: SharedString = format!("ai-tool-group-{message_ix}-{call_ix}").into();
+    let header = div()
+        .id(ElementId::Name(
+            format!("ai-tool-header-{message_ix}-{call_ix}").into(),
+        ))
+        .group(chevron_group.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .when(collapsible, |el| {
+            el.cursor_pointer().on_click({
+                let entity = entity.clone();
+                move |_event, _window, cx| {
+                    let _ = entity.update(cx, |panel, cx| {
+                        panel.toggle_tool_card(message_ix, call_ix, cx)
+                    });
+                }
+            })
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    svg()
+                        .path("icons/sparkles.svg")
+                        .size(px(12.0))
+                        .text_color(rgb(accent)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(accent))
+                        .child(title),
+                ),
+        )
+        // The elapsed readout ticks while the call runs (a 500ms ticker
+        // notifies the panel) and freezes at the final duration once
+        // settled; long waits — the kind a user asks "is it stuck?" about —
+        // are what makes it worth having.
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .children(elapsed.map(|label| {
+                    div()
+                        .text_xs()
+                        .text_color(rgb(text_muted()))
+                        .font_family(TerminalView::mono_font_family())
+                        .child(label)
+                }))
+                .when(!state.running, |el| {
+                    el.when_some(state_icon(&state.decision, false), |el, (path, color)| {
+                        el.child(svg().path(path).size(px(14.0)).text_color(rgb(color)))
+                    })
+                })
+                .when(state.running, |el| {
+                    el.child(loading_spinner(
+                        ElementId::Name(format!("ai-tool-loader-{message_ix}-{call_ix}").into()),
+                        14.0,
+                        text_muted(),
+                    ))
+                })
+                .when(collapsible, |el| {
+                    el.child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("ai-tool-chevron-{message_ix}-{call_ix}").into(),
+                            ))
+                            .opacity(0.5)
+                            .group_hover(chevron_group, |style| style.opacity(1.0))
+                            .child(
+                                svg()
+                                    .path("icons/chevron-down.svg")
+                                    .size(px(12.0))
+                                    .text_color(rgb(text_muted()))
+                                    .with_transformation(Transformation::rotate(radians(
+                                        if expanded { std::f32::consts::PI } else { 0.0 },
+                                    ))),
+                            ),
+                    )
+                }),
+        );
+    let card = div()
         .w_full()
         .rounded(RADIUS_MD)
         .border_1()
@@ -2210,62 +3132,34 @@ fn tool_card(
         .flex_col()
         .gap_1()
         .text_size(px(CONVERSATION_TEXT_SIZE))
-        // Header: which terminal tool is asking, and — once the user has
-        // decided — a check or a cross in the corner. The decision is not
-        // spelled out in words: the card already carries the outcome below.
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            svg()
-                                .path("icons/sparkles.svg")
-                                .size(px(12.0))
-                                .text_color(rgb(accent)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(accent))
-                                .child(title),
-                        ),
-                )
-                .when_some(
-                    state_icon(&state.decision, state.running),
-                    |el, (path, color)| {
-                        el.child(svg().path(path).size(px(14.0)).text_color(rgb(color)))
-                    },
-                ),
-        );
+        .child(header);
+    let mut body = div().flex().flex_col().gap_1().w_full();
+    if let Some(target_label) = target_terminal {
+        body = body.child(tool_card_field(
+            t!("ai_panel.tool_field_terminal").as_ref(),
+            target_label.to_string(),
+            true,
+        ));
+    }
 
     // Body: the fields the user asked for, per tool — the arguments spell out
     // exactly what a click would do.
     if is_execute {
         let command = state.arg_str("command").unwrap_or("");
         let expected = state.arg_str("expected").unwrap_or("");
-        card = card
+        body = body
             .child(tool_card_field(
                 t!("ai_panel.tool_field_path").as_ref(),
                 cwd.map(str::to_string)
                     .unwrap_or_else(|| t!("ai_panel.tool_field_path_unknown").to_string()),
                 false,
             ))
-            .child(tool_card_field(
-                t!("ai_panel.tool_field_command").as_ref(),
+            .child(command_block(
+                format!("ai-tool-{message_ix}-{call_ix}"),
                 command.to_string(),
-                true,
             ));
         if !expected.is_empty() {
-            card = card.child(tool_card_field(
+            body = body.child(tool_card_field(
                 t!("ai_panel.tool_field_expected").as_ref(),
                 expected.to_string(),
                 false,
@@ -2275,22 +3169,24 @@ fn tool_card(
         let purpose = state.arg_str("purpose").unwrap_or("");
         match kind {
             ToolKind::TerminalRead => {
-                let lines = state.arg_u64("lines").unwrap_or(200);
-                card = card.child(tool_card_field(
-                    t!("ai_panel.tool_field_read").as_ref(),
-                    t!("ai_panel.tool_field_read_lines", lines = lines).to_string(),
-                    false,
-                ));
+                if state.call.name != "terminal_list" {
+                    let lines = state.arg_u64("lines").unwrap_or(200);
+                    body = body.child(tool_card_field(
+                        t!("ai_panel.tool_field_read").as_ref(),
+                        t!("ai_panel.tool_field_read_lines", lines = lines).to_string(),
+                        false,
+                    ));
+                }
             }
             ToolKind::Fetch => {
                 let url = state.arg_str("url").unwrap_or("");
-                card = card.child(tool_card_field(
+                body = body.child(tool_card_field(
                     t!("ai_panel.tool_field_url").as_ref(),
                     url.to_string(),
                     true,
                 ));
                 if let Some(proxy) = state.arg_str("proxy") {
-                    card = card.child(tool_card_field(
+                    body = body.child(tool_card_field(
                         t!("ai_panel.tool_field_proxy").as_ref(),
                         proxy.to_string(),
                         true,
@@ -2299,23 +3195,23 @@ fn tool_card(
                 if let Some(method) = state.arg_str("method")
                     && !method.eq_ignore_ascii_case("GET")
                 {
-                    card = card.child(tool_card_field(
+                    body = body.child(tool_card_field(
                         t!("ai_panel.tool_field_method").as_ref(),
                         method.to_string(),
                         false,
                     ));
                 }
-                if let Some(body) = state.arg_str("body") {
-                    card = card.child(tool_card_field(
+                if let Some(request_body) = state.arg_str("body") {
+                    body = body.child(tool_card_field(
                         t!("ai_panel.tool_field_body").as_ref(),
-                        body.to_string(),
+                        request_body.to_string(),
                         true,
                     ));
                 }
                 if let Some(expected) = state.arg_str("expected")
                     && !expected.is_empty()
                 {
-                    card = card.child(tool_card_field(
+                    body = body.child(tool_card_field(
                         t!("ai_panel.tool_field_expected").as_ref(),
                         expected.to_string(),
                         false,
@@ -2328,7 +3224,7 @@ fn tool_card(
                 } else {
                     t!("ai_panel.tool_field_local_dir")
                 };
-                card = card.child(tool_card_field(
+                body = body.child(tool_card_field(
                     label.as_ref(),
                     state.arg_str("path").unwrap_or("").to_string(),
                     true,
@@ -2336,7 +3232,7 @@ fn tool_card(
             }
             ToolKind::Tunnel => {
                 if let Some(tunnel) = tunnel {
-                    card = card.child(tool_card_field(
+                    body = body.child(tool_card_field(
                         t!("ai_panel.tool_field_tunnel").as_ref(),
                         tunnel.to_string(),
                         false,
@@ -2344,7 +3240,7 @@ fn tool_card(
                 }
                 if name == "tunnel_create" {
                     let kind_arg = state.arg_str("kind").unwrap_or("dynamic");
-                    card = card.child(tool_card_field(
+                    body = body.child(tool_card_field(
                         t!("ai_panel.tool_field_tunnel_kind").as_ref(),
                         kind_arg.to_string(),
                         false,
@@ -2355,7 +3251,7 @@ fn tool_card(
                         .to_string()
                         + ":"
                         + &state.arg_u64("bind_port").unwrap_or(0).to_string();
-                    card = card.child(tool_card_field(
+                    body = body.child(tool_card_field(
                         t!("ai_panel.tool_field_bind").as_ref(),
                         bind,
                         true,
@@ -2366,7 +3262,7 @@ fn tool_card(
                             state.arg_str("target_host").unwrap_or("?"),
                             state.arg_u64("target_port").unwrap_or(0)
                         );
-                        card = card.child(tool_card_field(
+                        body = body.child(tool_card_field(
                             t!("ai_panel.tool_field_target").as_ref(),
                             target,
                             true,
@@ -2375,7 +3271,7 @@ fn tool_card(
                     if let Some(expected) = state.arg_str("expected")
                         && !expected.is_empty()
                     {
-                        card = card.child(tool_card_field(
+                        body = body.child(tool_card_field(
                             t!("ai_panel.tool_field_expected").as_ref(),
                             expected.to_string(),
                             false,
@@ -2398,7 +3294,7 @@ fn tool_card(
                         state.arg_str("local_path").unwrap_or("").to_string(),
                     ),
                 };
-                card = card.child(tool_card_field(label.as_ref(), value, true));
+                body = body.child(tool_card_field(label.as_ref(), value, true));
                 let second = match name.as_str() {
                     "sftp_download" => Some((
                         t!("ai_panel.tool_field_local_path"),
@@ -2411,13 +3307,13 @@ fn tool_card(
                     _ => None,
                 };
                 if let Some((label, value)) = second {
-                    card = card.child(tool_card_field(label.as_ref(), value, true));
+                    body = body.child(tool_card_field(label.as_ref(), value, true));
                 }
             }
             ToolKind::ExecCapture | ToolKind::Run | ToolKind::Unknown => {}
         }
         if !purpose.is_empty() {
-            card = card.child(tool_card_field(
+            body = body.child(tool_card_field(
                 t!("ai_panel.tool_field_purpose").as_ref(),
                 purpose.to_string(),
                 false,
@@ -2428,7 +3324,7 @@ fn tool_card(
     // Malformed arguments: say so instead of offering a decision that would
     // do nothing.
     if state.args.is_none() {
-        card = card.child(
+        body = body.child(
             div()
                 .text_xs()
                 .text_color(rgb(input_border_error()))
@@ -2444,9 +3340,9 @@ fn tool_card(
             ToolKind::ExecCapture => t!("ai_panel.tool_capture_cancelled").to_string(),
             _ => t!("ai_panel.tool_run_cancelled").to_string(),
         };
-        card = card.child(div().text_xs().text_color(rgb(text_muted())).child(caption));
+        body = body.child(div().text_xs().text_color(rgb(text_muted())).child(caption));
     } else if state.timed_out {
-        card = card.child(
+        body = body.child(
             div().text_xs().text_color(rgb(term_yellow())).child(
                 t!(
                     "ai_panel.tool_capture_timed_out",
@@ -2456,7 +3352,7 @@ fn tool_card(
             ),
         );
     } else if let Some(code) = state.exit_code.filter(|code| *code != 0) {
-        card = card.child(
+        body = body.child(
             div()
                 .text_xs()
                 .text_color(rgb(term_red()))
@@ -2468,7 +3364,7 @@ fn tool_card(
         ToolDecision::Pending => {
             let h_allow = entity.clone();
             let h_deny = entity.clone();
-            card = card.child(
+            body = body.child(
                 div()
                     .flex()
                     .flex_row()
@@ -2514,46 +3410,53 @@ fn tool_card(
                 .result
                 .clone()
                 .unwrap_or_else(|| t!("ai_panel.tool_exec_running").to_string());
-            let result_view: AnyElement = if result.trim().is_empty() {
-                div().into_any_element()
-            } else {
-                let border_color = match state.decision {
-                    ToolDecision::Allowed => rgb(border()),
-                    _ => rgba((term_red() << 8) | 0x66),
-                };
-                div()
-                    .w_full()
-                    .text_size(px(CONVERSATION_TEXT_SIZE))
-                    .border_l_1()
-                    .border_color(border_color)
-                    .pl_2()
-                    .child(
-                        TextView::markdown(
-                            ElementId::Name(
-                                format!("ai-tool-result-{message_ix}-{call_ix}").into(),
-                            ),
-                            {
-                                let fence = code_fence(&result);
-                                format!("{fence}\n{}\n{fence}", result.trim())
-                            },
-                            window,
-                            cx,
+            // A list-style result renders as the native table the outcome
+            // carried (the model got the same cells as JSON); everything else
+            // stays a code fence.
+            let result_view: AnyElement = match &state.table {
+                Some(table) if !table.rows.is_empty() => {
+                    tool_result_table(table, format!("ai-tool-table-{message_ix}-{call_ix}"))
+                }
+                _ if result.trim().is_empty() => div().into_any_element(),
+                _ => {
+                    let border_color = match state.decision {
+                        ToolDecision::Allowed => rgb(border()),
+                        _ => rgba((term_red() << 8) | 0x66),
+                    };
+                    div()
+                        .w_full()
+                        .text_size(px(CONVERSATION_TEXT_SIZE))
+                        .border_l_1()
+                        .border_color(border_color)
+                        .pl_2()
+                        .child(
+                            TextView::markdown(
+                                ElementId::Name(
+                                    format!("ai-tool-result-{message_ix}-{call_ix}").into(),
+                                ),
+                                {
+                                    let fence = code_fence(&result);
+                                    format!("{fence}\n{}\n{fence}", result.trim())
+                                },
+                            )
+                            .selectable(true)
+                            .h_auto()
+                            .style(md_style.clone()),
                         )
-                        .selectable(true)
-                        .h_auto()
-                        .style(md_style.clone()),
-                    )
-                    .into_any_element()
+                        .into_any_element()
+                }
             };
-            card = card.child(result_view);
-            if state.running && is_execute {
-                // Stop: the only control while a *cancellable* call runs —
-                // the two command executors. Other async tools (fetch, local
-                // reads, SFTP transfers) show just the loader; they cannot be
-                // stopped yet.
+            body = body.child(result_view);
+            if state.running {
+                // Stop is on every running card now: the command executors
+                // stop for real (their worker settles the card with the kept
+                // output), tools without a stop token of their own — fetch,
+                // SFTP waits, tunnel lifecycle — settle right here as
+                // "stopped waiting", like a deny; the work may still finish
+                // in the background.
                 let red = term_red();
                 let h = entity.clone();
-                card = card.child(
+                body = body.child(
                     div().flex().flex_row().justify_end().child(
                         Button::new(ElementId::Name(
                             format!("ai-tool-stop-{message_ix}-{call_ix}").into(),
@@ -2568,7 +3471,7 @@ fn tool_card(
                         .centered(true)
                         .on_click(move |_e, _w, cx| {
                             let _ = h.update(cx, |panel, cx| {
-                                panel.cancel_tool_call(message_ix, call_ix, cx)
+                                panel.stop_tool_call(message_ix, call_ix, cx)
                             });
                         }),
                     ),
@@ -2577,7 +3480,7 @@ fn tool_card(
         }
     }
 
-    card.into_any_element()
+    card.when(expanded, |el| el.child(body)).into_any_element()
 }
 
 /// The corner glyph for a card: a check once the call ran, a cross when the
@@ -2594,6 +3497,159 @@ fn state_icon(decision: &ToolDecision, running: bool) -> Option<(&'static str, u
         ToolDecision::Denied => Some(("icons/x.svg", term_red())),
         ToolDecision::Unavailable => Some(("icons/circle-alert.svg", text_muted())),
     }
+}
+
+/// A rotating loader icon — the shared "this is working" glyph for the
+/// streaming-tail's responding row and a running tool card's corner. gpui's
+/// animation keeps it spinning (one full turn per 0.9s).
+fn loading_spinner(id: impl Into<ElementId>, size: f32, color: u32) -> AnyElement {
+    svg()
+        .path("icons/loader-circle.svg")
+        .size(px(size))
+        .text_color(rgb(color))
+        .with_animation(
+            id.into(),
+            Animation::new(Duration::from_millis(900)).repeat(),
+            move |icon, delta| {
+                icon.with_transformation(Transformation::rotate(radians(
+                    delta * std::f32::consts::PI * 2.0,
+                )))
+            },
+        )
+        .into_any_element()
+}
+
+/// Elapsed-time label for a running/settled tool card: `3.2s`, `1m 05s`.
+fn format_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs_f32();
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        format!("{}m{:02}s", secs as u64 / 60, (secs % 60.0) as u64)
+    }
+}
+
+/// The command an approval card asks about, as a mono block with a copy
+/// button — the one thing the user might want verbatim (paste it into the
+/// terminal themselves, or hand it to a snippet).
+fn command_block(base_id: String, command: String) -> AnyElement {
+    if command.trim().is_empty() {
+        return div().into_any_element();
+    }
+    let h = command.clone();
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(text_muted()))
+                .child(t!("ai_panel.tool_field_command").to_string()),
+        )
+        .child(
+            div()
+                .w_full()
+                .mt_0p5()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .rounded(RADIUS_MD)
+                .border_1()
+                .border_color(rgb(border()))
+                .bg(rgb(surface_hover()))
+                .pl_2()
+                .pr_1()
+                .py_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(TerminalView::mono_font_family())
+                        .text_size(px(12.0))
+                        .text_color(rgb(text_primary()))
+                        .child(command),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("{base_id}-copy").into()))
+                        .icon("icons/copy.svg")
+                        .icon_color(text_muted())
+                        .flex_shrink_0()
+                        .size_5()
+                        .centered(true)
+                        .on_click(move |_e, _w, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(h.clone()));
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// How many rows of a result table the card shows before the "…more" note —
+/// the card sits inside a scrollable list; five hundred rows would push
+/// everything else out of the viewport.
+const TOOL_TABLE_MAX_ROWS: usize = 60;
+
+/// A native table for a list-style tool result. Header row muted; cells in
+/// the mono face (ids, paths and addresses are what these tables carry);
+/// overflowing rows collapse into a muted "…more" note.
+fn tool_result_table(table: &ToolTable, base_id: String) -> AnyElement {
+    let mut body = div().flex().flex_col().gap_1().w_full().child(
+        div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .pb_1()
+            .border_b_1()
+            .border_color(rgb(border()))
+            .children(table.headers.iter().map(|header| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(text_muted()))
+                    .child(header.clone())
+            })),
+    );
+    for (ix, row) in table.rows.iter().take(TOOL_TABLE_MAX_ROWS).enumerate() {
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .id(ElementId::Name(format!("{base_id}-row-{ix}").into()))
+                .children(row.iter().map(|cell| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(rgb(text_primary()))
+                        .font_family(TerminalView::mono_font_family())
+                        .child(cell.clone())
+                })),
+        );
+    }
+    let more = table.rows.len().saturating_sub(TOOL_TABLE_MAX_ROWS);
+    if more > 0 {
+        body = body.child(
+            div()
+                .text_xs()
+                .text_color(rgb(text_muted()))
+                .child(t!("ai_panel.table_more", more = more.to_string()).to_string()),
+        );
+    }
+    div()
+        .w_full()
+        .rounded(RADIUS_MD)
+        .border_1()
+        .border_color(rgb(border()))
+        .bg(rgb(surface_hover()))
+        .p_2()
+        .child(body)
+        .into_any_element()
 }
 
 /// Fence long enough to survive the output itself containing backticks: a
@@ -2647,8 +3703,8 @@ fn tool_card_field(label: &str, value: String, monospace: bool) -> AnyElement {
 #[allow(clippy::too_many_arguments)]
 fn assistant_block(
     ix: usize,
-    reasoning: String,
-    content: String,
+    reasoning: SharedString,
+    content: SharedString,
     expanded: bool,
     entity: &WeakEntity<AiPanel>,
     md_style: &TextViewStyle,
@@ -2667,8 +3723,6 @@ fn assistant_block(
                 TextView::markdown(
                     ElementId::Name(format!("ai-assistant-{ix}").into()),
                     content,
-                    window,
-                    cx,
                 )
                 .selectable(true)
                 .h_auto()
@@ -2686,7 +3740,7 @@ fn assistant_block(
 #[allow(clippy::too_many_arguments)]
 fn thinking_section(
     ix: usize,
-    reasoning: String,
+    reasoning: SharedString,
     expanded: bool,
     entity: &WeakEntity<AiPanel>,
     md_style: &TextViewStyle,
@@ -2745,12 +3799,12 @@ fn thinking_section(
 /// transcript stays honest about what happened to the history.
 fn summary_block(
     ix: usize,
-    text: String,
+    text: SharedString,
     expanded: bool,
     entity: &WeakEntity<AiPanel>,
     md_style: &TextViewStyle,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
     let h = entity.clone();
     let mut col = div().flex().flex_col().gap_1().w_full().child(
@@ -2790,8 +3844,6 @@ fn summary_block(
                     TextView::markdown(
                         ElementId::Name(format!("ai-summary-{ix}").into()),
                         text,
-                        window,
-                        cx,
                     )
                     .selectable(true)
                     .h_auto()
@@ -2806,11 +3858,11 @@ fn summary_block(
 /// turns read as distinct from the assistant's unlabeled content. Own
 /// selectable Markdown view.
 fn user_bubble(
-    text: String,
+    text: SharedString,
     id: String,
     md_style: &TextViewStyle,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
     div()
         .w_full()
@@ -2825,7 +3877,7 @@ fn user_bubble(
                 .border_color(rgb(border()))
                 .text_size(px(CONVERSATION_TEXT_SIZE))
                 .child(
-                    TextView::markdown(ElementId::Name(id.into()), text, window, cx)
+                    TextView::markdown(ElementId::Name(id.into()), text)
                         .selectable(true)
                         .h_auto()
                         .style(md_style.clone()),
@@ -2837,11 +3889,11 @@ fn user_bubble(
 /// Thinking body: the reasoning Markdown view indented behind a left
 /// rail, rendered smaller/muted via ambient style inheritance.
 fn thinking_body(
-    text: String,
+    text: SharedString,
     id: String,
     md_style: &TextViewStyle,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
     div()
         .mt_1()
@@ -2852,7 +3904,7 @@ fn thinking_body(
         .text_xs()
         .text_color(rgb(text_muted()))
         .child(
-            TextView::markdown(ElementId::Name(id.into()), text, window, cx)
+            TextView::markdown(ElementId::Name(id.into()), text)
                 .selectable(true)
                 .h_auto()
                 .style(md_style.clone()),
@@ -2887,11 +3939,19 @@ fn thinking_header_label() -> AnyElement {
 /// Markdown views coalesce changes behind their 200ms debounce), styled to
 /// match the committed blocks. Carets mark the growing end while the
 /// stream is active.
-fn streaming_block(reasoning: String, content: String, streaming: bool) -> AnyElement {
+fn streaming_block(reasoning: SharedString, content: SharedString, streaming: bool) -> AnyElement {
     let mut col = div().flex().flex_col().gap_2().w_full();
+    if reasoning.is_empty() && content.is_empty() {
+        // Nothing streamed yet — a lone spinning loader, so the turn visibly
+        // starts moving from the moment the request goes out (and not only
+        // when the first token lands).
+        return col
+            .child(loading_spinner("ai-respond-spinner", 12.0, text_muted()))
+            .into_any_element();
+    }
     if !reasoning.is_empty() {
         let text = if streaming && content.is_empty() {
-            format!("{reasoning}▍")
+            SharedString::from(format!("{reasoning}▍"))
         } else {
             reasoning
         };
@@ -2915,7 +3975,7 @@ fn streaming_block(reasoning: String, content: String, streaming: bool) -> AnyEl
     }
     if !content.is_empty() {
         let text = if streaming {
-            format!("{content}▍")
+            SharedString::from(format!("{content}▍"))
         } else {
             content
         };

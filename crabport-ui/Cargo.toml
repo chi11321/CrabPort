@@ -2,17 +2,19 @@
 name = "crabport-ui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 crabport-agent = { path = "../crabport-agent" }
 crabport-core = { path = "../crabport-core" }
 crabport-ai = { path = "../crabport-ai" }
 crabport-terminal = { path = "../crabport-terminal" }
+crabport-blocks = { path = "../crabport-blocks" }
 crabport-ssh = { path = "../crabport-ssh" }
 crabport-sftp = { path = "../crabport-sftp" }
 crabport-telnet = { path = "../crabport-telnet" }
 crabport-serial = { path = "../crabport-serial" }
-gpui = { version = "0.2", default-features = false, features = ["font-kit"] }
+gpui = { version = "0.3", default-features = false }
 alacritty_terminal = { git = "https://github.com/zed-industries/alacritty", rev = "fcf32feacb367b75ec84dd40f041e4fd411d3cc1" }
 parking_lot = "0.12"
 smol = "2.0.2"
@@ -23,8 +25,9 @@ async-channel = "2.5"
 # Used by the AI panel's SFTP tools to await a transfer's completion event
 # (the same broadcast the terminal view and session already consume).
 async-broadcast = "0.7"
-gpui-animation = "0.2.63"
-gpui-component = "0.5"
+# Declarative VSync-driven animation engine with springs, Presence & presets.
+gpui-animation = { git = "https://github.com/chi11321/gpui-animation", branch = "gpui-0.3" }
+gpui-component = "1.1"
 rust-i18n = "3"
 lru = "0.12"
 rustc-hash = "2"
@@ -56,6 +59,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # `flock`, Windows `LockFileEx`). Used in `app_state` to prevent a second
 # process from running while the first is alive.
 fs2 = "0.4"
+# Staging files / temp directories for atomic in-place self-updates.
+tempfile = "3"
+# Pure-Rust DEFLATE + CRC-32 used by `version_check::zip_extract` to unpack
+# `CrabPort.exe` from the Windows release `.zip` (and run its unit tests on
+# all platforms).
+flate2 = "1"
 
 # macOS-only: used by `macos_services.rs` to dynamically add a Service
 # selector (`openInCrabPort:userData:error:`) to GPUI's app delegate
@@ -73,6 +82,7 @@ objc = "0.2"
 raw-window-handle = "0.6"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -15,7 +15,9 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::scroll::ScrollableElement as _;
+use gpui_animation::preset::backdrop::BackdropLayerExt;
+use gpui_animation::preset::pop::PopTarget;
+use crate::components::scroll::ScrollView;
 use rust_i18n::t;
 
 use crabport_core::credential::{GroupEntry, GroupKind};
@@ -28,8 +30,110 @@ use crate::components::context_menu::{
 };
 use crate::components::dialog::AlertController;
 use crate::components::group_header::group_header;
-use crate::components::list_row::collapsible_group_body;
+use crate::components::list_row::{AnimatedCardItem, AnimatedGroupList, GroupSectionSpec};
 use crate::views::group_rename::GroupRenameView;
+
+/// Visual variant for top-right page header action buttons shared across
+/// Sessions, Tunnels, Snippets, and History.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderButtonKind {
+    /// Accent-filled primary CTA (e.g. New Connection / New Tunnel / New Snippet).
+    Primary,
+    /// Subtle bordered secondary action (e.g. Import SSH).
+    Secondary,
+    /// Minimal ghost action (e.g. Clear History).
+    Ghost,
+}
+
+/// Sleek, uniform header action button shared by all sidebar pages.
+///
+/// Uses compact 30px height, 12px medium typography, 14px icon, and balanced
+/// horizontal padding so every page's top-right toolbar aligns cleanly.
+pub(crate) fn header_action_button(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: String,
+    kind: HeaderButtonKind,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let icon_color = match kind {
+        HeaderButtonKind::Primary => text_primary(),
+        HeaderButtonKind::Secondary | HeaderButtonKind::Ghost => text_muted(),
+    };
+    let mut btn = Button::new(id);
+    btn = match kind {
+        HeaderButtonKind::Primary => btn.primary().border_color(btn_primary_bg()),
+        HeaderButtonKind::Secondary => btn
+            .bg(bg_tab_bar())
+            .bg_hover(surface_hover())
+            .border_color(border()),
+        HeaderButtonKind::Ghost => btn.ghost(),
+    };
+    btn.centered(true)
+        .w_auto()
+        .h(px(30.0))
+        .px_3()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    svg()
+                        .path(icon)
+                        .size_3p5()
+                        .flex_shrink_0()
+                        .text_color(rgb(icon_color)),
+                )
+                .child(label),
+        )
+        .on_click(on_click)
+}
+
+/// Shared header row for all full-page sidebar views (Sessions / Tunnels /
+/// Snippets / History) so title, action buttons, and height stay
+/// pixel-identical across every page.
+pub(crate) fn render_page_header(title: String, actions: Vec<AnyElement>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_6()
+        .pt_5()
+        .pb_3()
+        .child(
+            div()
+                .h(px(30.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(text_primary()))
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .h(px(30.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .children(actions),
+        )
+}
+
+/// Shared horizontal divider immediately below [`render_page_header`].
+pub(crate) fn render_page_separator() -> Div {
+    div().h_px().bg(rgb(border())).mx_6()
+}
 
 /// Sentinel id used for the virtual "Favorites" group in collapse state.
 /// Uses `i64::MAX` so it can never collide with a real group id.
@@ -54,6 +158,10 @@ pub trait GroupedListView: GroupRenameView + Render + Sized + 'static {
     const GROUP_KIND: GroupKind;
     /// Fixed row height used by the collapse animation.
     const ROW_HEIGHT: f32;
+    /// Minimum responsive card width in pixels.
+    const CARD_MIN_WIDTH: f32;
+    /// Maximum responsive card width in pixels.
+    const CARD_MAX_WIDTH: f32;
     /// Tunnels hides groups with no members; Sessions/Snippets render
     /// empty group headers.
     const SKIP_EMPTY_GROUPS: bool;
@@ -65,11 +173,18 @@ pub trait GroupedListView: GroupRenameView + Render + Sized + 'static {
     const NEW_BUTTON_ID: &'static str;
     const NEW_BUTTON_KEY: &'static str;
     const EMPTY_KEY: &'static str;
+    /// Element id of the modal form opened by the header "+ New" button, so
+    /// clicking it launches the form directly from the button's coordinates.
+    const FORM_DIALOG_ID: &'static str;
 
     fn items(&self) -> &[Self::Item];
     fn item_id(item: &Self::Item) -> i64;
     fn item_group_id(item: &Self::Item) -> Option<i64>;
     fn item_favorite(item: &Self::Item) -> bool;
+
+    /// Natural resting order for ungrouped items, ignoring `favorite` so
+    /// starring an ungrouped item does not re-sort the ungrouped grid.
+    fn cmp_ungrouped(a: &Self::Item, b: &Self::Item) -> std::cmp::Ordering;
 
     fn context_menu_handle(&self) -> Option<Entity<ContextMenuController>>;
     fn alert_handle(&self) -> Option<Entity<AlertController>>;
@@ -108,18 +223,23 @@ fn rows_for<V: GroupedListView>(
     hovered: Option<(i64, bool)>,
     menu_row: Option<(i64, bool)>,
     is_favorite_copy: bool,
-) -> Vec<AnyElement> {
+) -> Vec<AnimatedCardItem> {
     slice
         .iter()
         .map(|item| {
             let id = V::item_id(item);
-            view.render_row(
+            let element = view.render_row(
                 item,
                 is_favorite_copy,
                 hovered == Some((id, is_favorite_copy)),
                 menu_row == Some((id, is_favorite_copy)),
                 cx,
-            )
+            );
+            AnimatedCardItem {
+                item_id: id,
+                is_favorite_copy,
+                element,
+            }
         })
         .collect()
 }
@@ -247,16 +367,14 @@ pub fn render_grouped_list<V: GroupedListView>(
     let header_actions = view.render_header_actions(cx);
     let entity = cx.entity().downgrade();
 
-    // Load this view's groups once per render so newly-created groups
-    // appear immediately (ordered by sort_order, id).
-    let groups: Vec<GroupEntry> = AppState::store(cx)
-        .lock()
-        .groups(V::GROUP_KIND)
-        .unwrap_or_default();
+    // Read this view's cached groups (invalidated on group CRUD / import) so
+    // hot render frames (hover glow, smooth scroll) never lock SQLite.
+    let groups = AppState::groups(V::GROUP_KIND, cx);
 
-    // Partition items: ungrouped first, then one bucket per group. The
-    // store's queries sort `favorite DESC, ...`, so favorites float to the
-    // top of each bucket without further work here.
+    // Partition items: ungrouped first, then one bucket per group.
+    // Re-sort ungrouped items without the store's `favorite DESC` prefix so
+    // toggling the star on an ungrouped item never shifts its card position
+    // (starred items already appear in the dedicated Favorites section).
     let mut ungrouped: Vec<V::Item> = Vec::new();
     let mut grouped: HashMap<i64, Vec<V::Item>> = HashMap::new();
     for item in &items {
@@ -265,6 +383,7 @@ pub fn render_grouped_list<V: GroupedListView>(
             None => ungrouped.push(item.clone()),
         }
     }
+    ungrouped.sort_by(V::cmp_ungrouped);
 
     // Favorites bucket: every starred item, regardless of group. This is a
     // *virtual* group — the items still appear in their real groups below.
@@ -279,7 +398,7 @@ pub fn render_grouped_list<V: GroupedListView>(
     let ungrouped_rows = rows_for(view, cx, &ungrouped, hovered, menu_row, false);
 
     // --- Virtual Favorites section ---
-    let favorites_section: Option<(AnyElement, AnyElement)> = (!favorites.is_empty()).then(|| {
+    let favorites_section: Option<GroupSectionSpec> = (!favorites.is_empty()).then(|| {
         let header = group_header(
             V::ID_PREFIX,
             FAVORITES_GROUP_ID,
@@ -296,20 +415,18 @@ pub fn render_grouped_list<V: GroupedListView>(
         )
         .into_any_element();
         let rows = rows_for(view, cx, &favorites, hovered, menu_row, true);
-        let body = collapsible_group_body(
-            V::ID_PREFIX,
-            FAVORITES_GROUP_ID,
-            !favorites_collapsed,
-            favorites.len(),
-            V::ROW_HEIGHT,
+        GroupSectionSpec {
+            group_id: FAVORITES_GROUP_ID,
+            expanded: !favorites_collapsed,
+            compact_gap: false,
+            header,
             rows,
-        );
-        (header, body)
+        }
     });
 
     // --- One section per real group: header + animated body ---
-    let mut group_sections: Vec<AnyElement> = Vec::new();
-    for g in &groups {
+    let mut group_sections: Vec<GroupSectionSpec> = Vec::new();
+    for g in groups.iter() {
         let members = grouped.remove(&g.id).unwrap_or_default();
         if V::SKIP_EMPTY_GROUPS && members.is_empty() {
             continue;
@@ -325,13 +442,15 @@ pub fn render_grouped_list<V: GroupedListView>(
             false,
             toggle_collapse(entity.clone(), g.id),
             None,
-            Some(group_menu_opener::<V>(
-                g,
-                entity.clone(),
-                view.app_entity().clone(),
-                context_menu.clone(),
-                alert.clone(),
-            )),
+            view.app_entity().map(|app| {
+                group_menu_opener::<V>(
+                    g,
+                    entity.clone(),
+                    app,
+                    context_menu.clone(),
+                    alert.clone(),
+                )
+            }),
             renaming_group_id == Some(g.id),
             if renaming_group_id == Some(g.id) {
                 rename_input.clone()
@@ -341,90 +460,54 @@ pub fn render_grouped_list<V: GroupedListView>(
         )
         .into_any_element();
         let rows = rows_for(view, cx, &members, hovered, menu_row, false);
-        let body = collapsible_group_body(
-            V::ID_PREFIX,
-            g.id,
-            !is_collapsed,
-            members.len(),
-            V::ROW_HEIGHT,
+        group_sections.push(GroupSectionSpec {
+            group_id: g.id,
+            expanded: !is_collapsed,
+            compact_gap: V::WRAP_SECTIONS,
+            header,
             rows,
-        );
-        if V::WRAP_SECTIONS {
-            group_sections.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(header)
-                    .child(body)
-                    .into_any_element(),
-            );
-        } else {
-            group_sections.push(header);
-            group_sections.push(body);
-        }
+        });
     }
 
     let overlay = view.render_overlay(cx);
 
+    let mut all_actions = header_actions;
+    all_actions.push(
+        header_action_button(
+            V::NEW_BUTTON_ID,
+            "icons/plus.svg",
+            t!(V::NEW_BUTTON_KEY).to_string(),
+            HeaderButtonKind::Primary,
+            move |_e, w, cx| {
+                if let Some(ref cb) = on_new {
+                    cb(w, cx);
+                }
+            },
+        )
+        .pop_origin_to(V::FORM_DIALOG_ID, PopTarget::Center)
+        .into_any_element(),
+    );
+
+    let page_bounds_probe = canvas(
+        |bounds, _window, _cx| {
+            crate::components::overlay::record_page_bounds(bounds);
+        },
+        |_bounds, (), _window, _cx| {},
+    )
+    .absolute()
+    .inset_0();
+
     div()
         .size_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .relative()
-        // --- Header: title + New button ---
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px_4()
-                .pt_4()
-                .pb_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_baseline()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(text_primary()))
-                                .child(t!(V::TITLE_KEY).to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(text_muted()))
-                                .child(format!("· {}", items.len())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .children(header_actions)
-                        .child(
-                            Button::new(V::NEW_BUTTON_ID)
-                                .primary()
-                                .icon("icons/plus.svg")
-                                .w_auto()
-                                .px_2()
-                                .child(t!(V::NEW_BUTTON_KEY).to_string())
-                                .on_click(move |_e, w, cx| {
-                                    if let Some(ref cb) = on_new {
-                                        cb(w, cx);
-                                    }
-                                }),
-                        ),
-                ),
-        )
+        .child(page_bounds_probe)
+        // --- Header: title + action buttons ---
+        .child(render_page_header(t!(V::TITLE_KEY).to_string(), all_actions))
         // --- Separator ---
-        .child(div().h_px().bg(rgb(border())).mx_4())
+        .child(render_page_separator())
         // --- List (or empty state) ---
         //
         // `min_h_0` is load-bearing: gpui's `flex_1` only sets
@@ -435,16 +518,18 @@ pub fn render_grouped_list<V: GroupedListView>(
         // never be reached). All other scroll regions in this crate pair
         // `flex_1` with `min_h_0` for the same reason.
         .child(
-            div()
+            ScrollView::new(SharedString::from(format!("{}-scroll", V::ID_PREFIX)))
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .px_4()
-                .py_2()
+                .content_style(|d| {
+                    d.px_6().py_4().when(items.is_empty(), |el| {
+                        el.flex().items_center().justify_center()
+                    })
+                })
                 .when_else(
                     items.is_empty(),
                     |el| {
-                        el.flex().items_center().justify_center().child(
+                        el.child(
                             div()
                                 .flex()
                                 .flex_col()
@@ -466,14 +551,18 @@ pub fn render_grouped_list<V: GroupedListView>(
                         )
                     },
                     |el| {
-                        el.flex()
-                            .flex_col()
-                            .gap_1()
-                            .children(ungrouped_rows)
-                            .when_some(favorites_section, |el, (header, body)| {
-                                el.child(header).child(body)
-                            })
-                            .children(group_sections)
+                        el.child(
+                            AnimatedGroupList {
+                                id_prefix: V::ID_PREFIX,
+                                favorites_group_id: FAVORITES_GROUP_ID,
+                                card_min_width: V::CARD_MIN_WIDTH,
+                                card_max_width: V::CARD_MAX_WIDTH,
+                                ungrouped: ungrouped_rows,
+                                favorites: favorites_section,
+                                groups: group_sections,
+                            }
+                            .with_backdrop_layer(),
+                        )
                     },
                 ),
         )

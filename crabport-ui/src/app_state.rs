@@ -16,7 +16,17 @@ use fs2::FileExt;
 use gpui::*;
 use parking_lot::Mutex;
 
-use crabport_core::store::Store;
+use crabport_core::credential::{GroupEntry, GroupKind, SnippetEntry};
+use crabport_core::store::{ConnectionEvent, Store};
+
+#[inline]
+const fn group_kind_slot(kind: GroupKind) -> usize {
+    match kind {
+        GroupKind::Host => 0,
+        GroupKind::Snippet => 1,
+        GroupKind::Tunnel => 2,
+    }
+}
 
 use crate::windows::AuxWindowKind;
 
@@ -25,6 +35,22 @@ use crate::windows::AuxWindowKind;
 pub struct AppState {
     /// Shared persistent store. Lock briefly around each DB call.
     pub store: Arc<Mutex<Store>>,
+    /// Global built-in update controller shared between main-window toasts and
+    /// the About window.
+    pub updater: Entity<crate::version_check::UpdateController>,
+    /// Single-instance lock file held for the process lifetime (released early
+    /// right before `cx.quit()` during an in-place self-update restart).
+    single_instance_lock: Mutex<Option<std::fs::File>>,
+    /// In-memory cache of groups per [`GroupKind`] so collection views never
+    /// hit SQLite on every render frame. Invalidated via
+    /// [`AppState::invalidate_groups`] whenever groups are mutated.
+    groups_cache: Mutex<[Option<Arc<Vec<GroupEntry>>>; 3]>,
+    /// In-memory cache of saved snippets shared by `SnippetsView` and
+    /// `SnippetsPanel`. Invalidated via [`AppState::invalidate_snippets`].
+    snippets_cache: Mutex<Option<Arc<Vec<SnippetEntry>>>>,
+    /// In-memory cache of connection history events for `HistoryView`.
+    /// Invalidated via [`AppState::invalidate_connection_history`].
+    history_cache: Mutex<Option<Arc<Vec<ConnectionEvent>>>>,
 }
 
 impl Global for AppState {}
@@ -41,8 +67,14 @@ impl AppState {
                 panic!("failed to open store: {e}");
             }
         };
+        let updater = cx.new(|_| crate::version_check::UpdateController::new());
         cx.set_global(Self {
             store: Arc::new(Mutex::new(store)),
+            updater,
+            single_instance_lock: Mutex::new(None),
+            groups_cache: Mutex::new([None, None, None]),
+            snippets_cache: Mutex::new(None),
+            history_cache: Mutex::new(None),
         });
     }
 
@@ -50,6 +82,88 @@ impl AppState {
     /// programmer error (the global is set before any window is opened).
     pub fn store(cx: &App) -> Arc<Mutex<Store>> {
         cx.global::<Self>().store.clone()
+    }
+
+    /// Return the cached group list for `kind`, loading from SQLite only on
+    /// cache miss (and after [`Self::invalidate_groups`]).
+    pub fn groups(kind: GroupKind, cx: &App) -> Arc<Vec<GroupEntry>> {
+        let state = cx.global::<Self>();
+        let slot = group_kind_slot(kind);
+        if let Some(ref cached) = state.groups_cache.lock()[slot] {
+            return Arc::clone(cached);
+        }
+        let loaded = Arc::new(state.store.lock().groups(kind).unwrap_or_default());
+        state.groups_cache.lock()[slot] = Some(Arc::clone(&loaded));
+        loaded
+    }
+
+    /// Clear the cached group lists so the next render reloads fresh rows from
+    /// SQLite. Call after any group insert, rename, reorder, favorite toggle,
+    /// or deletion.
+    pub fn invalidate_groups(cx: &App) {
+        *cx.global::<Self>().groups_cache.lock() = [None, None, None];
+    }
+
+    /// Return the cached snippet list, loading from SQLite only on cache miss
+    /// (and after [`Self::invalidate_snippets`]).
+    pub fn snippets(cx: &App) -> Arc<Vec<SnippetEntry>> {
+        let state = cx.global::<Self>();
+        if let Some(ref cached) = *state.snippets_cache.lock() {
+            return Arc::clone(cached);
+        }
+        let loaded = Arc::new(state.store.lock().snippets().unwrap_or_default());
+        *state.snippets_cache.lock() = Some(Arc::clone(&loaded));
+        loaded
+    }
+
+    /// Clear the cached snippets list after any snippet mutation.
+    pub fn invalidate_snippets(cx: &App) {
+        *cx.global::<Self>().snippets_cache.lock() = None;
+    }
+
+    /// Return the cached connection history events, loading from SQLite only
+    /// on cache miss (and after [`Self::invalidate_connection_history`]).
+    pub fn connection_history(cx: &App) -> Arc<Vec<ConnectionEvent>> {
+        let state = cx.global::<Self>();
+        if let Some(ref cached) = *state.history_cache.lock() {
+            return Arc::clone(cached);
+        }
+        let loaded = Arc::new(state.store.lock().connection_history().unwrap_or_default());
+        *state.history_cache.lock() = Some(Arc::clone(&loaded));
+        loaded
+    }
+
+    /// Clear the cached connection history after adding, removing, or clearing
+    /// connection events.
+    pub fn invalidate_connection_history(cx: &App) {
+        *cx.global::<Self>().history_cache.lock() = None;
+    }
+
+    /// Drop all in-memory SQLite read caches (called when the macOS main
+    /// window closes to the Dock so background memory stays minimal). They
+    /// repopulate lazily from SQLite the next time a window opens.
+    pub fn clear_caches(cx: &App) {
+        let state = cx.global::<Self>();
+        *state.groups_cache.lock() = [None, None, None];
+        *state.snippets_cache.lock() = None;
+        *state.history_cache.lock() = None;
+    }
+
+    /// Shared built-in updater entity.
+    pub fn updater(cx: &App) -> Entity<crate::version_check::UpdateController> {
+        cx.global::<Self>().updater.clone()
+    }
+
+    /// Transfer ownership of the process-wide single-instance lock into
+    /// `AppState` so self-update restart handoff can release it before exiting.
+    pub fn set_single_instance_lock(lock: std::fs::File, cx: &App) {
+        *cx.global::<Self>().single_instance_lock.lock() = Some(lock);
+    }
+
+    /// Release the single-instance lock immediately (called right before
+    /// `cx.quit()` during an in-place self-update restart).
+    pub fn release_single_instance_lock(cx: &App) {
+        let _ = cx.global::<Self>().single_instance_lock.lock().take();
     }
 
     /// Open (or focus) an auxiliary window of the given kind. Idempotent for

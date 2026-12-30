@@ -19,13 +19,15 @@ use super::CrabportApp;
 use super::connection::upsert_proxy_for_host;
 
 impl CrabportApp {
-    /// Connect to a saved host by ID. Resolves the linked credential password.
-    pub fn connect_to_host(&mut self, host_id: i64, cx: &mut Context<Self>) {
+    /// Connect to a saved host by ID. Resolves the linked credential password
+    /// and returns the newly opened terminal tab's id (or `None` if `host_id`
+    /// was not found).
+    pub fn connect_to_host(&mut self, host_id: i64, cx: &mut Context<Self>) -> Option<u64> {
         let host = match self.hosts.iter().find(|h| h.id == host_id) {
             Some(h) => h.clone(),
             None => {
                 tracing::warn!("connect_to_host: host_id={host_id} not found in memory");
-                return;
+                return None;
             }
         };
         tracing::info!(
@@ -94,20 +96,18 @@ impl CrabportApp {
         // its full auth (password / private key / passphrase); Telnet uses
         // password-only auth (credentials are sent via the terminal prompt
         // in v1). Serial opens a local serial port (no auth, no proxy).
-        match host.kind {
-            crate::views::sessions::ConnectionKind::Telnet => {
-                self.add_telnet_tab(
-                    &host.name,
-                    Some(host_id),
-                    &host.host,
-                    host.port,
-                    &host.username,
-                    &password,
-                    proxy_config,
-                    startup_command.as_deref(),
-                    cx,
-                );
-            }
+        let tab_id = match host.kind {
+            crate::views::sessions::ConnectionKind::Telnet => self.add_telnet_tab(
+                &host.name,
+                Some(host_id),
+                &host.host,
+                host.port,
+                &host.username,
+                &password,
+                proxy_config,
+                startup_command.as_deref(),
+                cx,
+            ),
             crate::views::sessions::ConnectionKind::Serial => {
                 let s = stored.as_ref();
                 // Device path is stored in the host field.
@@ -134,7 +134,7 @@ impl CrabportApp {
                     &flow_control,
                     startup_command.as_deref(),
                     cx,
-                );
+                )
             }
             _ => {
                 // Resolve the jump-host (bastion) chain, if configured.
@@ -155,9 +155,10 @@ impl CrabportApp {
                     startup_command.as_deref(),
                     jump_hosts,
                     cx,
-                );
+                )
             }
-        }
+        };
+        Some(tab_id)
     }
 
     /// Switch the SFTP tab's right panel to a different host (or Local).

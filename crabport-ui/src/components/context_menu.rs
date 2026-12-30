@@ -27,7 +27,9 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 
 use crate::color::*;
-use crate::motion::{EASE_STANDARD, RADIUS_MD, RADIUS_SM, duration_base, duration_instant};
+use crate::motion::{
+    EASE_STANDARD, RADIUS_MD, RADIUS_SM, SPRING_POPOVER, duration_base, duration_instant,
+};
 
 // ---------------------------------------------------------------------------
 // ContextMenuItem
@@ -411,18 +413,16 @@ fn render_context_menu(
                 .p_1()
                 .gap_0p5()
                 .overflow_hidden()
-                // Initial hidden state; the transition animates these to
-                // visible. A subtle scale (via opacity + translate) gives
-                // the menu a "pop in" feel.
+                // Initial hidden state; nimble spring pop-in from 6px above.
                 .opacity(0.0)
-                .mt(px(-4.0))
+                .mt(px(-6.0))
                 .with_transition(menu_id)
                 .transition_when_else(
                     open,
                     duration_base(),
-                    EASE_STANDARD,
+                    SPRING_POPOVER,
                     |el| el.opacity(1.0).mt_0(),
-                    |el| el.opacity(0.0).mt(px(-4.0)),
+                    |el| el.opacity(0.0).mt(px(-6.0)),
                 )
                 // Stop clicks on the menu card from bubbling up to the
                 // backdrop (which would dismiss the menu). Item clicks still

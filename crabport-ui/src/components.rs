@@ -1,4 +1,6 @@
+pub mod active_pill;
 pub mod button;
+pub mod color_picker;
 pub mod context_menu;
 pub mod dialog;
 pub mod drop_zone_overlay;
@@ -11,6 +13,7 @@ pub mod list_row;
 pub mod notification;
 pub mod number_input;
 pub mod overlay;
+pub mod scroll;
 pub mod segmented_control;
 pub mod settings_section;
 pub mod switch;

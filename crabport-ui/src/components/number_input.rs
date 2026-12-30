@@ -170,20 +170,22 @@ impl RenderOnce for StyledNumberInput {
 
         let state = self.state.clone();
 
-        // The `−` / `+` stepper buttons are plain interactive divs that sit
-        // flush against the input inside the shared shell. They use a flat
-        // `btn_bg()` background (no hover state, no rounded corners — the
-        // shell's `overflow_hidden` + `rounded_md` clips their outer edges).
+        // The `−` / `+` stepper buttons sit flush inside the shared rounded
+        // shell with crisp hairline dividers and subtle hover feedback.
+        let minus_id = ElementId::Name(format!("{}-minus", self.id).into());
         let minus_state = state.clone();
         let minus_btn = div()
-            .id(ElementId::Name(format!("{}-minus", self.id).into()))
+            .id(minus_id.clone())
             .flex()
             .items_center()
             .justify_center()
-            .h(height)
-            .w(height)
+            .h_full()
+            .w(px(28.0))
             .flex_shrink_0()
-            .bg(rgb(btn_bg()))
+            .border_r_1()
+            .border_color(rgb(base_border))
+            .bg(rgb(base_bg))
+            .when(!disabled, |el| el.cursor_pointer())
             .when(disabled, |el| el.opacity(0.5))
             .child(
                 svg()
@@ -191,6 +193,16 @@ impl RenderOnce for StyledNumberInput {
                     .size_3p5()
                     .text_color(rgb(text_muted())),
             )
+            .with_transition(minus_id)
+            .transition_on_hover(duration_fast(), EASE_LINEAR, move |hovered, el| {
+                if disabled {
+                    el
+                } else if *hovered {
+                    el.bg(rgb(surface_active()))
+                } else {
+                    el.bg(rgb(base_bg))
+                }
+            })
             .on_click(move |_, window, cx| {
                 if disabled {
                     return;
@@ -205,16 +217,20 @@ impl RenderOnce for StyledNumberInput {
             });
 
         // The `+` button.
+        let plus_id = ElementId::Name(format!("{}-plus", self.id).into());
         let plus_state = state.clone();
         let plus_btn = div()
-            .id(ElementId::Name(format!("{}-plus", self.id).into()))
+            .id(plus_id.clone())
             .flex()
             .items_center()
             .justify_center()
-            .h(height)
-            .w(height)
+            .h_full()
+            .w(px(28.0))
             .flex_shrink_0()
-            .bg(rgb(btn_bg()))
+            .border_l_1()
+            .border_color(rgb(base_border))
+            .bg(rgb(base_bg))
+            .when(!disabled, |el| el.cursor_pointer())
             .when(disabled, |el| el.opacity(0.5))
             .child(
                 svg()
@@ -222,6 +238,16 @@ impl RenderOnce for StyledNumberInput {
                     .size_3p5()
                     .text_color(rgb(text_muted())),
             )
+            .with_transition(plus_id)
+            .transition_on_hover(duration_fast(), EASE_LINEAR, move |hovered, el| {
+                if disabled {
+                    el
+                } else if *hovered {
+                    el.bg(rgb(surface_active()))
+                } else {
+                    el.bg(rgb(base_bg))
+                }
+            })
             .on_click(move |_, window, cx| {
                 if disabled {
                     return;
@@ -263,8 +289,11 @@ impl RenderOnce for StyledNumberInput {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .px_1()
                     .flex()
                     .items_center()
+                    .justify_center()
+                    .font_family(crate::components::list_row::mono_font())
                     .child(
                         Input::new(&state)
                             .appearance(false)

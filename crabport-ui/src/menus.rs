@@ -71,6 +71,7 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action(t!("menu.quit"), Quit),
             ],
+            disabled: false,
         },
         Menu {
             name: t!("menu.edit").into(),
@@ -83,6 +84,7 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::os_action(t!("menu.paste"), Paste, OsAction::Paste),
                 MenuItem::os_action(t!("menu.select_all"), SelectAll, OsAction::SelectAll),
             ],
+            disabled: false,
         },
         Menu {
             name: t!("menu.window").into(),
@@ -90,6 +92,7 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action(t!("menu.minimize"), Minimize),
                 MenuItem::action(t!("menu.zoom"), Zoom),
             ],
+            disabled: false,
         },
     ]
 }

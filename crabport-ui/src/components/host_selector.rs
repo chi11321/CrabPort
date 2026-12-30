@@ -10,12 +10,15 @@ use gpui::*;
 use gpui_animation::animation::AnimatedWrapper;
 use gpui_animation::animation::TransitionExt;
 use gpui_component::input::InputState;
-use gpui_component::scroll::ScrollableElement as _;
+use crate::components::scroll::ScrollView;
 use rust_i18n::t;
 use std::rc::Rc;
 
 use crate::color::*;
-use crate::motion::{EASE_LINEAR, RADIUS_LG, RADIUS_SM, duration_base, duration_fast};
+use crate::components::overlay::modal_glow_shadows;
+use crate::motion::{
+    EASE_LINEAR, RADIUS_LG, RADIUS_SM, SPRING_POPOVER, duration_base, duration_fast,
+};
 use crate::views::sessions::ConnectionHost;
 use crate::views::sessions::ConnectionKind;
 
@@ -32,6 +35,13 @@ pub enum PanelSide {
 /// but only lists "Local" + saved SSH hosts.
 pub struct HostSelectorOverlay {
     pub open: bool,
+    /// When `false` (default, for SFTP), only SSH hosts are listed.
+    /// When `true` (terminal split-connect), SSH / Telnet / Serial hosts are
+    /// all shown alongside Local Terminal.
+    allow_all_kinds: bool,
+    /// Prefix for element / transition IDs so multiple overlays (e.g. SFTP
+    /// host selector vs. terminal split-connect host selector) never collide.
+    id_prefix: &'static str,
     search_state: Option<Entity<InputState>>,
     /// Current search query, kept in sync via an `InputEvent::Change`
     /// subscription on `search_state`.
@@ -46,12 +56,24 @@ impl HostSelectorOverlay {
     pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
         Self {
             open: false,
+            allow_all_kinds: false,
+            id_prefix: "host-selector",
             search_state: None,
             search_query: String::new(),
             hosts: Vec::new(),
             on_close: None,
             on_select: None,
         }
+    }
+
+    pub fn allow_all_kinds(mut self, allow: bool) -> Self {
+        self.allow_all_kinds = allow;
+        self
+    }
+
+    pub fn id_prefix(mut self, prefix: &'static str) -> Self {
+        self.id_prefix = prefix;
+        self
     }
 
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -103,9 +125,18 @@ impl Render for HostSelectorOverlay {
         let on_select = self.on_select.clone();
         let hosts = self.hosts.clone();
         let query = self.search_query.clone();
+        let allow_all_kinds = self.allow_all_kinds;
+        let id_prefix = self.id_prefix;
 
-        render_overlay(is_open, on_close)
-            .child(render_dialog(is_open, search, hosts, query, on_select))
+        render_overlay(id_prefix, is_open, on_close).child(render_dialog(
+            id_prefix,
+            is_open,
+            allow_all_kinds,
+            search,
+            hosts,
+            query,
+            on_select,
+        ))
     }
 }
 
@@ -161,10 +192,11 @@ fn placeholder_search_bar() -> AnyElement {
 }
 
 fn render_overlay(
+    id_prefix: &'static str,
     is_open: bool,
     on_close: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
 ) -> AnimatedWrapper<Stateful<gpui::Div>> {
-    let overlay_id = ElementId::Name("host-selector-overlay".into());
+    let overlay_id = ElementId::Name(format!("{id_prefix}-overlay").into());
 
     div()
         .id(overlay_id.clone())
@@ -195,28 +227,31 @@ fn render_overlay(
 }
 
 fn render_dialog(
+    id_prefix: &'static str,
     is_open: bool,
+    allow_all_kinds: bool,
     search: AnyElement,
     hosts: Vec<ConnectionHost>,
     query: String,
     on_select: Option<Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
-    let dialog_id = ElementId::Name("host-selector-dialog".into());
+    let dialog_id = ElementId::Name(format!("{id_prefix}-dialog").into());
+    let open_shadows = modal_glow_shadows(input_border_focused());
 
     div()
         .id(dialog_id.clone())
+        .relative()
         .w(px(520.0))
         .max_h(px(420.0))
         .bg(rgb(command_bg()))
         .border_1()
-        .border_color(rgb(command_border()))
+        .border_color(rgb(input_border_hover()))
         .rounded(RADIUS_LG)
-        .shadow_lg()
         .flex()
         .flex_col()
         .overflow_hidden()
         .opacity(0.0)
-        .mt(px(-16.0))
+        .top(px(-8.0))
         .when(is_open, |el| {
             el.on_click(|_, _, cx| {
                 cx.stop_propagation();
@@ -226,9 +261,13 @@ fn render_dialog(
         .transition_when_else(
             is_open,
             duration_base(),
-            EASE_LINEAR,
-            |el| el.opacity(1.0).mt_0(),
-            |el| el.opacity(0.0).mt(px(-16.0)),
+            SPRING_POPOVER,
+            move |el| {
+                el.opacity(1.0)
+                    .translate_y(px(0.0))
+                    .shadow(open_shadows)
+            },
+            |el| el.opacity(0.0).translate_y(px(-8.0)).shadow(vec![]),
         )
         // --- Search bar ---
         .child(
@@ -241,30 +280,35 @@ fn render_dialog(
         )
         // --- Scrollable item list ---
         .child(
-            div()
+            ScrollView::new(ElementId::Name(format!("{id_prefix}-scroll").into()))
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .p_2()
-                .flex()
-                .flex_col()
-                .child(render_items_list(hosts, query, is_open, on_select)),
+                .content_style(|d| d.p_2().flex().flex_col())
+                .child(render_items_list(
+                    id_prefix,
+                    hosts,
+                    query,
+                    is_open,
+                    allow_all_kinds,
+                    on_select,
+                )),
         )
 }
 
 fn render_items_list(
+    id_prefix: &'static str,
     hosts: Vec<ConnectionHost>,
     query: String,
     is_open: bool,
+    allow_all_kinds: bool,
     on_select: Option<Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
     // Live-filter hosts by the current search query. Case-insensitive
     // match on name / host / username. Empty query shows all.
-    // Only SSH hosts are shown — Telnet and Serial don't support SFTP.
     let q = query.trim().to_lowercase();
     let filtered: Vec<ConnectionHost> = hosts
         .into_iter()
-        .filter(|h| h.kind == ConnectionKind::SSH)
+        .filter(|h| allow_all_kinds || h.kind == ConnectionKind::SSH)
         .filter(|h| {
             if q.is_empty() {
                 true
@@ -277,16 +321,31 @@ fn render_items_list(
         .collect();
 
     let local_on_select = on_select.clone();
-    let local_id = ElementId::Name("host-selector-local".into());
+    let local_id = ElementId::Name(format!("{id_prefix}-local").into());
+    let local_icon = if allow_all_kinds {
+        "icons/square-terminal.svg"
+    } else {
+        "icons/folder.svg"
+    };
+    let local_label = if allow_all_kinds {
+        t!("sidebar.local_terminal").to_string()
+    } else {
+        t!("sftp_tab.local_entry").to_string()
+    };
+    let local_desc = if allow_all_kinds {
+        None
+    } else {
+        Some(t!("sftp_tab.local_entry_desc").to_string())
+    };
 
     div()
         // --- Local entry (always at top) ---
         .child(group_label(t!("sftp_tab.select_host")))
         .child(host_item(
             local_id,
-            "icons/folder.svg",
-            t!("sftp_tab.local_entry").to_string(),
-            Some(t!("sftp_tab.local_entry_desc").to_string()),
+            local_icon,
+            local_label,
+            local_desc,
             is_open,
             false,
             move |w, cx| {
@@ -305,11 +364,18 @@ fn render_items_list(
                         let on_select = on_select.clone();
                         let host_id = host.id;
                         let is_favorite = host.favorite;
+                        let desc = match host.kind {
+                            ConnectionKind::Serial => host.host.clone(),
+                            ConnectionKind::Telnet if host.username.is_empty() => {
+                                format!("{}:{}", host.host, host.port)
+                            }
+                            _ => format!("{}@{}:{}", host.username, host.host, host.port),
+                        };
                         host_item(
-                            ElementId::Name(format!("host-selector-host-{i}").into()),
+                            ElementId::Name(format!("{id_prefix}-host-{i}").into()),
                             "icons/server.svg",
                             host.name.clone(),
-                            Some(format!("{}@{}:{}", host.username, host.host, host.port)),
+                            Some(desc),
                             is_open,
                             is_favorite,
                             move |w, cx| {

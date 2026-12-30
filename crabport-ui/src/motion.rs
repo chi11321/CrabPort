@@ -88,8 +88,12 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use gpui::Pixels;
-use gpui_animation::transition::general::{EaseInOutCubic, EaseOutQuad, Linear};
+use gpui::prelude::ParentElement as _;
+use gpui::{Div, ElementId, InteractiveElement as _, IntoElement, Pixels, Styled as _};
+use gpui_animation::animation::TransitionExt as _;
+use gpui_animation::transition::Transition;
+use gpui_animation::transition::general::{EaseInOutCubic, EaseOutCubic, EaseOutQuad, Linear};
+pub use gpui_animation::transition::spring::Spring;
 
 // ---------------------------------------------------------------------------
 // Durations
@@ -118,31 +122,38 @@ use gpui_animation::transition::general::{EaseInOutCubic, EaseOutQuad, Linear};
 /// visibility, not cross-field synchronization.
 static SPEED_MICROS_PER_MS: AtomicU32 = AtomicU32::new(1000);
 
-/// Apply the live multiplier to a baseline `Duration`. Returns the scaled
-/// duration; called by every `duration_*()` below.
-///
-/// `Duration` doesn't expose `* f32` directly, so we scale the underlying
-/// nanosecond count. `as_nanos` is `u128`, which doesn't overflow for any
-/// plausible baseline × multiplier (a 500 ms baseline at 1.25× is 625 ms =
-/// 625_000_000 ns, far below `u128::MAX`).
-fn scale(base: Duration) -> Duration {
-    let per_ms = SPEED_MICROS_PER_MS.load(Ordering::Relaxed) as f32 / 1000.0;
-    let nanos = base.as_nanos() as f64;
-    Duration::from_nanos((nanos * per_ms as f64).round() as u64)
+/// Current duration multiplier (`1.0` = Standard, `1.25` = Slow, `0.75` =
+/// Fast, `0.5` = Fastest). Used by manual animation loops outside
+/// `gpui-animation` (such as the cursor-following card glow).
+pub fn speed_multiplier() -> f32 {
+    SPEED_MICROS_PER_MS.load(Ordering::Relaxed) as f32 / 1000.0
 }
 
-/// Set the global animation speed multiplier (1.0 = baseline). Called at
-/// app init from `config::snapshot().appearance.animation_speed.multiplier()`
-/// and again whenever the user changes the Settings dropdown. Passing a
-/// non-finite or non-positive value is a no-op so a corrupted config can't
-/// zero-out every animation.
+/// Return the baseline duration for `gpui-animation` transitions.
+///
+/// Global speed scaling is applied uniformly inside `gpui-animation` via
+/// [`gpui_animation::set_time_scale`] so BOTH duration-based easing curves
+/// AND physics springs (`SPRING_TACTILE` / `SPRING_SMOOTH` / `SPRING_POPOVER`)
+/// respond in lockstep without double-scaling duration curves.
+fn scale(base: Duration) -> Duration {
+    base
+}
+
+/// Set the global animation duration multiplier (`1.0` = Standard, `0.5` =
+/// Fastest, `1.25` = Slow). Called at app init from
+/// `config::snapshot().appearance.animation_speed.multiplier()` and again
+/// whenever the user changes the Settings dropdown.
+///
+/// Updates both CrabPort's local `SPEED_MICROS_PER_MS` (for custom timers like
+/// the card glow) AND `gpui_animation::set_time_scale(1.0 / multiplier)` so
+/// every spring, easing curve, `Presence`, and `preset::pop` obeys the speed
+/// setting immediately.
 pub fn set_speed_multiplier(multiplier: f32) {
     if !multiplier.is_finite() || multiplier <= 0.0 {
         return;
     }
-    // Store as µs-per-ms (1000 = 1.0×) so the `scale` fast path stays in
-    // integer arithmetic.
     SPEED_MICROS_PER_MS.store((multiplier * 1000.0).round() as u32, Ordering::Relaxed);
+    gpui_animation::set_time_scale(1.0 / multiplier);
 }
 
 /// Baseline 0 ms ("Standard" tier). For state changes that should appear
@@ -158,46 +169,68 @@ pub fn duration_instant() -> Duration {
     scale(DURATION_INSTANT)
 }
 
-/// Baseline 100 ms ("Standard" tier) — micro-interactions: hover bg /
-/// opacity on list rows, menu items, small chips.
-pub const DURATION_FAST: Duration = Duration::from_millis(100);
+/// Baseline 60 ms ("Standard" tier) — micro-interactions: hover bg /
+/// border / opacity on cards, list rows, menu items, small chips.
+pub const DURATION_FAST: Duration = Duration::from_millis(60);
 /// Live version of [`DURATION_FAST`] — apply the current speed multiplier.
 pub fn duration_fast() -> Duration {
     scale(DURATION_FAST)
 }
 
-/// Baseline 150 ms ("Standard" tier) — default for most state transitions:
-/// dialog fade, overlay dim, input border, tooltip.
-pub const DURATION_BASE: Duration = Duration::from_millis(150);
+/// Baseline 85 ms ("Standard" tier) — crisp state transitions: dialog fade,
+/// dropdown/menu fade, overlay dim, tab cross-fade.
+pub const DURATION_BASE: Duration = Duration::from_millis(85);
 /// Live version of [`DURATION_BASE`] — apply the current speed multiplier.
 pub fn duration_base() -> Duration {
     scale(DURATION_BASE)
 }
 
-/// Baseline 200 ms ("Standard" tier) — open/close transitions with
-/// rotation or height changes: chevrons, collapsible row sections.
-pub const DURATION_MODERATE: Duration = Duration::from_millis(200);
+/// Baseline 110 ms ("Standard" tier) — compact stateful motion: switch knob,
+/// chevrons, segmented control indicator.
+pub const DURATION_MODERATE: Duration = Duration::from_millis(110);
 /// Live version of [`DURATION_MODERATE`] — apply the current speed
 /// multiplier.
 pub fn duration_moderate() -> Duration {
     scale(DURATION_MODERATE)
 }
 
-/// Baseline 250 ms ("Standard" tier) — larger state flips: dropdown menu
-/// open, segmented control indicator slide, button background.
-pub const DURATION_SLOW: Duration = Duration::from_millis(250);
+/// Baseline 130 ms ("Standard" tier) — panel / sidebar toggle and toolbar
+/// reveal.
+pub const DURATION_SLOW: Duration = Duration::from_millis(130);
 /// Live version of [`DURATION_SLOW`] — apply the current speed multiplier.
 pub fn duration_slow() -> Duration {
     scale(DURATION_SLOW)
 }
 
-/// Baseline 320 ms ("Standard" tier) — tab indicator slide (multi-step
-/// layout animation).
-pub const DURATION_SLOWER: Duration = Duration::from_millis(320);
+/// Baseline 180 ms ("Standard" tier) — synced multi-step transitions
+/// (segmented tab bar indicator + page slide + height expand/shrink).
+pub const DURATION_SLOWER: Duration = Duration::from_millis(180);
 /// Live version of [`DURATION_SLOWER`] — apply the current speed
 /// multiplier.
 pub fn duration_slower() -> Duration {
     scale(DURATION_SLOWER)
+}
+
+/// Baseline 220 ms ("Standard" tier) — floating popover surfaces (SFTP
+/// transfer center, color picker, toolbar disk-usage popover) fading and
+/// sliding into place with [`EASE_FLUID`] so open/close feels deliberate and
+/// smooth rather than abrupt.
+pub const DURATION_POPOVER: Duration = Duration::from_millis(220);
+/// Live version of [`DURATION_POPOVER`] — apply the current speed
+/// multiplier.
+pub fn duration_popover() -> Duration {
+    scale(DURATION_POPOVER)
+}
+
+/// Baseline 280 ms ("Standard" tier) — large spatial chrome drawers (right
+/// side panel, left sidebar, bottom status bar). Paired with [`EASE_FLUID`]
+/// so wide panels launch responsively and glide to a feather-soft landing
+/// instead of snapping.
+pub const DURATION_DRAWER: Duration = Duration::from_millis(280);
+/// Live version of [`DURATION_DRAWER`] — apply the current speed
+/// multiplier.
+pub fn duration_drawer() -> Duration {
+    scale(DURATION_DRAWER)
 }
 
 // ---------------------------------------------------------------------------
@@ -218,9 +251,97 @@ pub const EASE_STANDARD: EaseInOutCubic = EaseInOutCubic;
 /// [`EASE_STANDARD`] when the same element also animates out.
 pub const EASE_OUT: EaseOutQuad = EaseOutQuad;
 
-/// Reserved for progress bars and continuous-value animations (memory
-/// meter, transfer progress) where easing would feel laggy.
+/// Fluid deceleration curve for spatial drawers (side panel, sidebar,
+/// bottom toolbar) — uses `gpui_animation::transition::general::EaseOutCubic`.
+pub const EASE_FLUID: EaseOutCubic = EaseOutCubic;
+
+/// Tactile micro-spring (slight crisp snap, zero cartoonish bounce) for
+/// switches, segmented-control indicators, and magnetic hover card lift.
+pub const SPRING_TACTILE: Spring = Spring::new(480.0, 34.0);
+
+/// Velvety critically-damped spatial spring for side panels, left sidebar,
+/// bottom status bar, and synchronized tab page slides / height transitions.
+/// Preserves momentum seamlessly when interrupted mid-flight.
+pub const SPRING_SMOOTH: Spring = Spring::new(300.0, 32.0);
+
+/// Nimble, weightless spring for floating popovers, dropdown menus, command
+/// palette, context menus, modal dialogs, and toast notifications.
+pub const SPRING_POPOVER: Spring = Spring::new(420.0, 34.0);
+
+/// Reserved for values that must never lag the newest reading: pointer
+/// hovers, overlays, and continuous-value fills that update many times per
+/// second (transfer progress). A slow-polling gauge (memory / CPU meters)
+/// settles better on [`EASE_OUT`], where easing reads as a response rather
+/// than a delay.
 pub const EASE_LINEAR: Linear = Linear;
+
+/// An ease-out that holds its start value for the first `delay` fraction of
+/// the duration before playing an `EaseOutQuad` over the remainder.
+///
+/// This is the "let the frame lead its content" curve: the container starts
+/// moving immediately while the wrapped text (or any other content) holds
+/// for a beat, then catches up. A closing element reads the same way in
+/// reverse — the content lingers briefly before it lets go — so the collapse
+/// looks like the drawer yielding around its content rather than a curtain
+/// cutting it off.
+#[derive(Clone, Copy)]
+pub struct DelayedEaseOut {
+    /// Fraction of the duration held at the start value, in `[0, 1)`.
+    pub delay: f32,
+}
+
+impl Transition for DelayedEaseOut {
+    fn calculate(&self, t: f32) -> f32 {
+        let t = ((t - self.delay) / (1.0 - self.delay).max(f32::EPSILON)).clamp(0.0, 1.0);
+        1.0 - (1.0 - t) * (1.0 - t)
+    }
+}
+
+/// [`DelayedEaseOut`] at a subtle hold used by drawer content that follows
+/// its container: the surface leads for 14% of the travel, then the inner
+/// content glides and fades in cleanly.
+pub const EASE_CONTENT_REVEAL: DelayedEaseOut = DelayedEaseOut { delay: 0.14 };
+
+/// Wrap content that follows its container's show/hide transition with a
+/// staggered opacity fade and subtle positional settle (`drift`).
+///
+/// Opening holds briefly (`EASE_CONTENT_REVEAL`) so the drawer surface leads
+/// its content instead of popping in prematurely; closing fades slightly
+/// faster so rows disappear cleanly ahead of the shrinking clip edge.
+pub fn content_follow(
+    id: impl Into<ElementId>,
+    show: bool,
+    drift: Pixels,
+    base: Div,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    let id: ElementId = id.into();
+    let has_drift = f32::from(drift).abs() > f32::EPSILON;
+    let duration = if show {
+        duration_drawer()
+    } else {
+        duration_slow()
+    };
+    let mut el = base.id(id.clone()).opacity(if show { 1.0 } else { 0.0 });
+    if has_drift {
+        el = if show { el.ml_0() } else { el.ml(drift) };
+    }
+    el.with_transition(id)
+        .transition_when_else(
+            show,
+            duration,
+            EASE_CONTENT_REVEAL,
+            move |el| {
+                let el = el.opacity(1.0);
+                if has_drift { el.ml_0() } else { el }
+            },
+            move |el| {
+                let el = el.opacity(0.0);
+                if has_drift { el.ml(drift) } else { el }
+            },
+        )
+        .child(content)
+}
 
 // ---------------------------------------------------------------------------
 // Corner radii

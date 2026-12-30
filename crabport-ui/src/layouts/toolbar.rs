@@ -34,19 +34,86 @@
 //! each prefixed with a checkmark when the slot is currently visible.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::preset::reveal::Reveal;
 
 use rust_i18n::t;
 
 use crate::color::*;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};
-use crate::motion::{EASE_STANDARD, duration_slower};
+use crate::components::list_row::mono_font;
+use crate::motion::{EASE_FLUID, SPRING_SMOOTH, duration_drawer};
 
-pub const TOOLBAR_HEIGHT: f32 = 36.0;
-pub const BAR_WIDTH: f32 = 80.0;
-pub const BAR_HEIGHT: f32 = 6.0;
+pub const TOOLBAR_HEIGHT: f32 = 28.0;
+pub const BAR_WIDTH: f32 = 64.0;
+pub const BAR_HEIGHT: f32 = 4.0;
+
+const TOOLBAR_ITEM_ENTER: Duration = Duration::from_millis(220);
+const TOOLBAR_ITEM_EXIT: Duration = Duration::from_millis(170);
+const TOOLBAR_ITEM_SLIDE_PX: f32 = 20.0;
+
+/// Animated presence wrapper for any toolbar item backed by
+/// [`gpui_animation::preset::reveal::Reveal`]: slides strictly along the
+/// Y-axis — UP from below the bottom bar (`+20px → 0px`, `opacity 0 → 1`) when
+/// appearing, and DOWN out the bottom (`0px → +20px`, `opacity 1 → 0`) when
+/// disappearing, with no X-axis motion or horizontal width animation.
+#[derive(IntoElement)]
+pub struct ToolbarSlideItem {
+    id: ElementId,
+    present: bool,
+    gap_right: f32,
+    child: Option<AnyElement>,
+}
+
+impl ToolbarSlideItem {
+    pub fn new(
+        id: impl Into<ElementId>,
+        present: bool,
+        gap_right: f32,
+        child: Option<AnyElement>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            present,
+            gap_right,
+            child,
+        }
+    }
+}
+
+impl RenderOnce for ToolbarSlideItem {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let mut reveal = Reveal::new(self.id, self.present && self.child.is_some())
+            .slide_y(px(TOOLBAR_ITEM_SLIDE_PX))
+            .enter(TOOLBAR_ITEM_ENTER, EASE_FLUID)
+            .exit(TOOLBAR_ITEM_EXIT, EASE_FLUID)
+            .collapse_inline()
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .overflow_hidden();
+
+        if self.gap_right > 0.0 {
+            reveal = reveal.mr(px(self.gap_right));
+        }
+        if let Some(child) = self.child {
+            reveal = reveal.child(
+                div()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(child),
+            );
+        }
+        reveal
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Status colors (used by the terminal concrete toolbar below)
@@ -175,25 +242,33 @@ impl ToolbarProps {
 /// Render the toolbar framework.
 ///
 /// The toolbar's overall height animates between `TOOLBAR_HEIGHT` and `0`
-/// based on whether any slot produced visible content. The transition
-/// mirrors the original terminal toolbar's feel (320ms EaseInOutCubic).
+/// based on whether any slot produced visible content — fast out, soft in
+/// (250ms EaseOutQuad), so the bar appears to react immediately instead of
+/// dawdling through the first half of the travel.
 pub fn render_toolbar(props: ToolbarProps) -> impl IntoElement {
-    // Compute the visible-element list up front so we can decide whether
-    // the toolbar should be open at all. We materialize the elements
-    // (rather than deferring to a lazy iterator) because gpui's `.children()`
-    // takes a concrete `IntoIterator` and we need a stable count for the
-    // show/hide decision anyway.
-    let mut visible: Vec<AnyElement> = Vec::new();
+    // Evaluate every slot so toggling a slot OFF in the context menu still
+    // hands its live element to `ToolbarSlideItem` while it slides smoothly
+    // down out of the toolbar.
+    let mut any_visible_slot = false;
+    let mut slot_items: Vec<AnyElement> = Vec::with_capacity(props.slots.len());
     for slot in &props.slots {
-        if !slot.visible {
-            continue;
+        let rendered = (slot.render)();
+        let is_present = slot.visible && rendered.is_some();
+        if is_present {
+            any_visible_slot = true;
         }
-        if let Some(el) = (slot.render)() {
-            visible.push(el);
-        }
+        slot_items.push(
+            ToolbarSlideItem::new(
+                ElementId::Name(format!("toolbar-slot-slide-{}", slot.id).into()),
+                is_present,
+                16.0,
+                rendered,
+            )
+            .into_any_element(),
+        );
     }
     let has_trailing = !props.trailing.is_empty();
-    let show_toolbar = !visible.is_empty() || has_trailing;
+    let show_toolbar = any_visible_slot || has_trailing;
 
     let on_toggle = props.on_toggle.clone();
     let context_menu = props.context_menu.clone();
@@ -210,31 +285,73 @@ pub fn render_toolbar(props: ToolbarProps) -> impl IntoElement {
         .with_transition("terminal-toolbar-height")
         .transition_when_else(
             show_toolbar,
-            duration_slower(),
-            EASE_STANDARD,
+            duration_drawer(),
+            SPRING_SMOOTH,
             |el| el.h(px(TOOLBAR_HEIGHT)),
             |el| el.h_0(),
         )
-        .bg(rgb(bg_tab_bar()))
+        .bg(bg_tab_bar_rgba())
         .border_b_1()
-        .border_color(rgb(border()))
+        .border_color(border_rgba())
         .when(show_toolbar, |el| {
+            let bar_bg = bg_tab_bar();
             el.child(
                 div()
+                    .relative()
                     .w_full()
                     .min_w_0()
                     .h(px(TOOLBAR_HEIGHT))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px_3()
-                    .gap_4()
+                    .overflow_hidden()
+                    .font_family(mono_font())
                     .text_color(rgb(text_muted()))
-                    .children(visible)
-                    // Flexible spacer pushes the trailing cluster to the
-                    // far right edge of the toolbar.
-                    .child(div().flex_1())
-                    .children(trailing)
+                    // Base layer: left-aligned metric & progress slots (each
+                    // manages its own slide-up/down presence + trailing gap).
+                    .child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .px_3()
+                            .overflow_hidden()
+                            .children(slot_items),
+                    )
+                    // Top overlay layer: right-aligned trailing action buttons.
+                    // Pinned to the right edge above the base layer so when
+                    // horizontal space is tight, the action buttons stay fully
+                    // visible and cleanly cover the overflowing left content
+                    // instead of getting pushed off-screen.
+                    .when(has_trailing, |el| {
+                        let fade_mask = linear_gradient(
+                            90.0,
+                            linear_color_stop(rgba((bar_bg << 8) | 0x00), 0.0),
+                            linear_color_stop(rgb(bar_bg), 1.0),
+                        );
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(div().w(px(16.0)).h_full().bg(fade_mask))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .pl_1()
+                                        .pr_3()
+                                        .bg(rgb(bar_bg))
+                                        .occlude()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_3()
+                                        .children(trailing),
+                                ),
+                        )
+                    })
                     // Right-click anywhere on the toolbar opens the
                     // slot-visibility context menu. This replaces the
                     // earlier gear button — same menu, but discoverable
@@ -396,43 +513,93 @@ pub fn format_byte_ratio(done: u64, total: u64) -> String {
 ///
 /// Lifted verbatim from the previous terminal-toolbar module so the SFTP
 /// progress chip keeps its existing behavior.
+/// directory) and tail (filename) visible with `…` between them.
+///
+/// Lifted from the previous terminal-toolbar module so the SFTP progress
+/// chip keeps its existing behavior.
+///
+/// **All measurements are in characters, not bytes.** Paths routinely
+/// contain CJK names (e.g. `第二课堂__秦子皓.zip`); slicing a `&str` by a
+/// byte offset lands mid-codepoint and panics the whole UI thread.
 pub fn truncate_path_middle(path: &str, max: usize) -> String {
-    if path.len() <= max {
+    // Take the first / last `n` characters of `s`.
+    fn head_chars(s: &str, n: usize) -> String {
+        s.chars().take(n).collect()
+    }
+    fn tail_chars(s: &str, n: usize) -> String {
+        let count = s.chars().count();
+        s.chars().skip(count.saturating_sub(n)).collect()
+    }
+
+    let char_len = path.chars().count();
+    if char_len <= max {
         return path.to_string();
     }
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let is_absolute = path.starts_with('/');
     let prefix = if is_absolute { "/" } else { "" };
+    let prefix_len = prefix.chars().count();
 
     if parts.len() >= 3 {
         let head = parts[0];
-        let tail = parts.last().unwrap();
+        let tail = *parts.last().unwrap();
+        let head_len = head.chars().count();
         let candidate = format!("{prefix}{head}/…/{tail}");
-        if candidate.len() <= max {
+        if candidate.chars().count() <= max {
             return candidate;
         }
-        let budget = max.saturating_sub(prefix.len() + head.len() + 4); // "/…/…"
+        let budget = max.saturating_sub(prefix_len + head_len + 4); // "/…/…"
         if budget > 4 {
             let half = budget / 2;
-            let t_len = tail.len();
-            if t_len > budget {
-                let keep_head = &tail[..half];
-                let keep_tail = &tail[t_len - half..];
+            if tail.chars().count() > budget {
+                let keep_head = head_chars(tail, half);
+                let keep_tail = tail_chars(tail, half);
                 return format!("{prefix}{head}/…/{keep_head}…{keep_tail}");
             }
         }
-        let tail_budget = max.saturating_sub(prefix.len() + head.len() + 3); // "/…"
+        let tail_budget = max.saturating_sub(prefix_len + head_len + 3); // "/…"
         let cut = tail_budget.saturating_sub(1).max(1);
-        return format!("{prefix}{head}/…/{}…", &tail[..cut.min(tail.len())]);
+        return format!("{prefix}{head}/…/{}…", head_chars(tail, cut));
     }
 
     let cut = max.saturating_sub(1);
     let half = cut / 2;
-    let chars: Vec<char> = path.chars().collect();
-    if chars.len() > cut {
-        let head: String = chars[..half].iter().collect();
-        let tail: String = chars[chars.len() - half..].iter().collect();
+    if char_len > cut {
+        let head = head_chars(path, half);
+        let tail = tail_chars(path, half);
         return format!("{head}…{tail}");
     }
-    path.chars().take(cut).collect::<String>() + "…"
+    head_chars(path, cut) + "…"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_path_middle;
+
+    #[test]
+    fn short_paths_are_returned_unchanged() {
+        assert_eq!(truncate_path_middle("/a/b.txt", 40), "/a/b.txt");
+        assert_eq!(truncate_path_middle("第二课堂.zip", 40), "第二课堂.zip");
+    }
+
+    /// Regression: a CJK path used to panic the UI thread because the
+    /// multi-segment branch sliced `&tail[..n]` by *byte* offset.
+    #[test]
+    fn cjk_paths_truncate_without_panicking() {
+        let path = "/Users/weed/课程/第二课堂__秦子皓_2208210127.zip";
+        let out = truncate_path_middle(path, 20);
+        assert!(
+            out.chars().count() <= 20,
+            "output wider than the limit: {out:?}"
+        );
+        assert!(out.contains('…'), "expected an ellipsis: {out:?}");
+    }
+
+    #[test]
+    fn cjk_filename_without_directories_truncates_by_char() {
+        assert_eq!(
+            truncate_path_middle("文件名称非常长的一个文件.txt", 10),
+            "文件名称….txt"
+        );
+    }
 }

@@ -27,11 +27,11 @@ pub mod text;
 pub mod tools;
 pub mod tunnel;
 
-pub use agent::{Agent, Executed, ToolOutcome};
+pub use agent::{Agent, Executed, ToolOutcome, ToolTable};
 pub use compaction::{
     COMPACTED_HEADER, COMPACTION_PROMPT, CompactCall, CompactTurn, TurnRole, compaction_cut,
     compaction_transcript,
 };
-pub use prompt::system_prompt;
-pub use session::{AgentSession, RegistryTunnel};
+pub use prompt::{system_prompt, system_prompt_with_terminals};
+pub use session::{AgentSession, RegistryTunnel, TerminalDescriptor};
 pub use tools::{TOOL_NAMES, ToolKind, agent_tools};

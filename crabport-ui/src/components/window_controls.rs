@@ -1,23 +1,13 @@
-//! Client-side window control buttons (about / settings / minimize /
-//! maximize / close).
+//! Client-side window control buttons (minimize / maximize / close).
 //!
 //! Rendered in the top-right corner on Windows and Linux where the system
 //! title bar is disabled. On macOS the native traffic-light buttons are used
 //! instead, so [`WindowControls`] renders nothing.
-//!
-//! On Windows/Linux two extra auxiliary buttons (About, Settings) are
-//! prepended to the left of the standard minimize/maximize/close trio, since
-//! macOS gets those via the app menu bar but Windows/Linux has no such
-//! chrome. They dispatch the same `OpenAbout` / `OpenSettings` actions the
-//! macOS menu items and keybindings use, so the App-level `on_action`
-//! handlers open the singleton windows.
 
-use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::color::*;
 use crate::components::button::Button;
-use crate::menus::{OpenAbout, OpenSettings};
 
 /// Whether the platform uses client-side window controls.
 /// macOS uses native traffic-light buttons, so we never render our own.
@@ -34,15 +24,9 @@ pub const HAS_CLIENT_CONTROLS: bool = cfg!(not(target_os = "macos"));
 /// `prefix` is used to namespace the button element ids so that multiple
 /// windows (main + settings + about) don't share animation state in the
 /// global transition registry.
-///
-/// When `aux_buttons` is set (main window only), two extra buttons (About,
-/// Settings) are prepended to the left of minimize/maximize/close. Secondary
-/// windows don't render them — they already *are* the About/Settings windows,
-/// and macOS gets those via the app menu bar.
 #[derive(IntoElement)]
 pub struct WindowControls {
     prefix: &'static str,
-    aux_buttons: bool,
 }
 
 impl WindowControls {
@@ -51,22 +35,8 @@ impl WindowControls {
     /// The prefix should be unique per window (e.g. `"main"`, `"settings"`,
     /// `"about"`) so the generated button ids (`"{prefix}-win-minimize"`,
     /// etc.) don't collide with controls in other windows.
-    ///
-    /// Defaults to `aux_buttons = false`. Use [`.with_aux_buttons(true)`](
-    /// WindowControls::with_aux_buttons) on the main window to render the
-    /// About / Settings launcher buttons.
     pub fn new(prefix: &'static str) -> Self {
-        Self {
-            prefix,
-            aux_buttons: false,
-        }
-    }
-
-    /// Enable the auxiliary About / Settings launcher buttons on the left of
-    /// the minimize button. Intended for the main window only.
-    pub fn with_aux_buttons(mut self, enable: bool) -> Self {
-        self.aux_buttons = enable;
-        self
+        Self { prefix }
     }
 }
 
@@ -77,31 +47,10 @@ impl RenderOnce for WindowControls {
         }
 
         let prefix = self.prefix;
-        let aux = self.aux_buttons;
         div()
             .flex()
             .items_center()
             .gap_1()
-            .when(aux, |el| {
-                el.child(render_control_button(
-                    ElementId::Name(format!("{prefix}-win-about").into()),
-                    "icons/info.svg",
-                    None,
-                    None,
-                    |w, cx| {
-                        w.dispatch_action(Box::new(OpenAbout), cx);
-                    },
-                ))
-                .child(render_control_button(
-                    ElementId::Name(format!("{prefix}-win-settings").into()),
-                    "icons/settings.svg",
-                    None,
-                    None,
-                    |w, cx| {
-                        w.dispatch_action(Box::new(OpenSettings), cx);
-                    },
-                ))
-            })
             .child(render_control_button(
                 ElementId::Name(format!("{prefix}-win-minimize").into()),
                 "icons/minus.svg",
@@ -209,29 +158,25 @@ pub(crate) fn toggle_maximize(window: &mut Window) {
 /// mouse-down event.
 ///
 /// Platform behavior:
-/// - **macOS**: no-op. macOS already provides window drag via the
-///   transparent system title bar + `traffic_light_position`; client-side
-///   drag regions are not needed there (and `Window::start_window_move`
-///   is a no-op on macOS anyway).
+/// - **macOS**: calls [`Window::start_window_move`], which invokes
+///   `-[NSWindow performWindowDragWithEvent:]`. Used with
+///   `WindowOptions::app_owns_titlebar_drag = true` on the main window so
+///   empty tab-bar space moves the window while tab chips can be freely
+///   dragged to merge without fighting AppKit's native titlebar drag.
 /// - **Windows**: no-op at the app level. `window_control_area(Drag)` makes
 ///   `WM_NCHITTEST` return `HTCAPTION`, so Windows itself drives the drag
-///   via `WM_NCLBUTTONDOWN` — calling `start_window_move` here would be
-///   redundant (and GPUI's `start_window_move` is a no-op on Windows
-///   anyway).
+///   via `WM_NCLBUTTONDOWN`.
 /// - **Linux (X11/Wayland)**: GPUI's `on_hit_test_window_control` is a
-///   no-op, so `window_control_area(Drag)` alone does nothing. We must
-///   explicitly call [`Window::start_window_move`], which fires
-///   `_NET_WM_MOVERESIZE` (X11) / `xdg_toplevel._move` (Wayland) to let
-///   the compositor take over the drag.
+///   no-op, so we explicitly call [`Window::start_window_move`] to trigger
+///   `_NET_WM_MOVERESIZE` (X11) / `xdg_toplevel._move` (Wayland).
 pub(crate) fn start_window_move(window: &mut Window) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         window.start_window_move();
     }
 
-    // macOS and Windows handle drag natively (see doc comment); no app-side
-    // call needed.
-    #[cfg(not(target_os = "linux"))]
+    // Windows drives native drag via `WM_NCHITTEST` → `HTCAPTION`.
+    #[cfg(target_os = "windows")]
     {
         let _ = window;
     }

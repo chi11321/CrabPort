@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -83,6 +84,9 @@ pub(super) struct PanelState {
     pub show_hidden: bool,
     pub hovered: Option<String>,
     pub selected: FxHashSet<String>,
+    /// Anchor entry name for Shift+click range selection against the rendered
+    /// listing order.
+    pub selection_anchor: Option<String>,
     pub context_menu_entry: Option<String>,
     pub drag_over: bool,
     pub scroll: VirtualListScrollHandle,
@@ -99,6 +103,13 @@ pub(super) struct PanelState {
     /// on every connection attempt instead of being cached from the
     /// previous one.
     pub connect_count: u64,
+    /// When `Some`, a remote directory refresh is in flight; cleared as soon
+    /// as the backend delivers a new `Arc<Vec<FileEntry>>` snapshot (or after
+    /// a safety timeout).
+    pub refreshing_since: Option<Instant>,
+    /// Monotonic counter incremented on every user-triggered refresh so even
+    /// synchronous local reloads pulse the refresh icon through a full turn.
+    pub refresh_nonce: u64,
     pub on_navigate: Option<Rc<dyn Fn(String, &mut App)>>,
     pub on_download: Option<Rc<dyn Fn(String, String, &mut App)>>,
     pub on_upload: Option<Rc<dyn Fn(String, String, &mut App)>>,
@@ -121,6 +132,7 @@ impl PanelState {
             show_hidden: false,
             hovered: None,
             selected: FxHashSet::default(),
+            selection_anchor: None,
             context_menu_entry: None,
             drag_over: false,
             scroll: VirtualListScrollHandle::new(),
@@ -129,6 +141,8 @@ impl PanelState {
             mkdir_pending: None,
             mkdir_input: None,
             connect_count: 0,
+            refreshing_since: None,
+            refresh_nonce: 0,
             on_navigate: None,
             on_download: None,
             on_upload: None,
@@ -142,10 +156,19 @@ impl PanelState {
     /// Clear selection + rename state.
     fn clear_interaction(&mut self) {
         self.selected.clear();
+        self.selection_anchor = None;
         self.renaming = None;
         self.context_menu_entry = None;
         self.hovered = None;
         self.mkdir_pending = None;
+    }
+
+    /// Whether a remote refresh request is currently in flight (with a 10s
+    /// safety cap so a failed/dropped network call never spins forever).
+    pub(super) fn is_refreshing(&self) -> bool {
+        self.refreshing_since
+            .map(|t| t.elapsed() < Duration::from_secs(10))
+            .unwrap_or(false)
     }
 }
 
@@ -162,7 +185,7 @@ pub struct SftpTabView {
     pub(super) context_menu: Option<Entity<ContextMenuController>>,
     pub(super) alert_controller: Option<Entity<AlertController>>,
     pub(super) tooltip: Option<Entity<crate::components::tooltip::TooltipController>>,
-    pub(super) transfer_history: Option<Entity<crate::views::sftp::TransferHistoryController>>,
+    pub(super) transfers: Option<Entity<crate::views::sftp::TransferCenter>>,
 
     // --- Host selector overlay ---
     pub(super) host_selector: Option<Entity<HostSelectorOverlay>>,
@@ -179,7 +202,7 @@ impl SftpTabView {
             context_menu: None,
             alert_controller: None,
             tooltip: None,
-            transfer_history: None,
+            transfers: None,
             host_selector: None,
             host_selector_open_for: None,
             hosts: Vec::new(),
@@ -187,19 +210,57 @@ impl SftpTabView {
         }
     }
 
-    /// Read the local filesystem entries for a given path.
-    /// Returns `FileEntry` tuples, sorted directories-first then
-    /// alphabetically. Does NOT prepend `..` — that's added at render
-    /// time so the entries vec stays a pure mirror of the directory.
-    pub(super) fn read_local_dir(path: &Path) -> Vec<crabport_sftp::FileEntry> {
-        Self::read_local_dir_filtered(path, false)
+    /// Returns `true` if either SFTP panel currently holds an active remote
+    /// SSH connection that should stay alive when the macOS window closes.
+    pub fn has_remote_connection(&self) -> bool {
+        self.left.host.is_remote() || self.right.host.is_remote()
     }
 
-    /// Read a local directory, optionally including hidden (dot-prefixed)
-    /// entries. Sorting is the same as [`Self::read_local_dir`].
+    /// Release all UI-only state, window-bound `InputState`s, overlays, and
+    /// strong controller/app references before the macOS main window closes,
+    /// keeping only active remote SFTP sessions alive.
+    pub fn prepare_for_background(&mut self, cx: &mut App) {
+        self.app = None;
+        self.context_menu = None;
+        self.alert_controller = None;
+        self.tooltip = None;
+        self.transfers = None;
+        self.host_selector = None;
+        self.host_selector_open_for = None;
+        self.hosts.clear();
+        self.hosts.shrink_to_fit();
+
+        for panel in [&mut self.left, &mut self.right] {
+            panel.path_input = None;
+            panel.last_synced_path = None;
+            panel.rename_input = None;
+            panel.mkdir_input = None;
+            panel.local_entries.clear();
+            panel.local_entries.shrink_to_fit();
+            panel.clear_interaction();
+            if let Some(term) = panel.host.terminal() {
+                term.update(cx, |v, _| v.prepare_for_background());
+            }
+        }
+    }
+
+    /// Resume any remote SFTP terminal sessions after the macOS main window
+    /// reopens.
+    pub fn resume_from_background(&mut self, cx: &mut App) {
+        for panel in [&self.left, &self.right] {
+            if let Some(term) = panel.host.terminal() {
+                term.update(cx, |v, _| v.resume_from_background());
+            }
+        }
+    }
+
+    /// Read a local directory, returning `FileEntry` values sorted
+    /// directories-first then alphabetically. Does NOT prepend `..` — that's
+    /// added at render time so the entries vec stays a pure mirror of the
+    /// directory.
     pub(super) fn read_local_dir_filtered(
         path: &Path,
-        _show_hidden: bool,
+        show_hidden: bool,
     ) -> Vec<crabport_sftp::FileEntry> {
         use std::time::UNIX_EPOCH;
         let mut out: Vec<crabport_sftp::FileEntry> = Vec::new();
@@ -208,10 +269,9 @@ impl SftpTabView {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let metadata = entry.metadata().ok();
                 let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                // Skip hidden files on Unix for a cleaner listing, unless the
-                // user has explicitly enabled "show hidden files".
-                #[cfg(unix)]
-                if !_show_hidden && name.starts_with('.') {
+                // Skip dotfiles on every platform, plus Windows `HIDDEN`
+                // entries, unless the user has enabled "show hidden files".
+                if !show_hidden && is_local_entry_hidden(&name, metadata.as_ref()) {
                     continue;
                 }
                 let size = metadata.as_ref().filter(|m| !m.is_dir()).map(|m| m.len());
@@ -240,28 +300,73 @@ impl SftpTabView {
         out
     }
 
-    /// Navigate the local panel to `path` and refresh entries.
+    /// Surface a Danger toast notification when a local filesystem operation
+    /// fails (especially `PermissionDenied`), falling back cleanly if the app
+    /// handle has not been wired yet.
+    pub(super) fn notify_local_fs_error(
+        &self,
+        fallback_title: String,
+        target: &Path,
+        err: &std::io::Error,
+        cx: &mut App,
+    ) {
+        let Some(ref ah) = self.app else {
+            return;
+        };
+        let title = if err.kind() == std::io::ErrorKind::PermissionDenied
+            || super::pane::is_sftp_permission_error(&err.to_string())
+        {
+            t!("sftp.notif_permission_denied_title").to_string()
+        } else {
+            fallback_title
+        };
+        let message = format!("{}: {}", target.display(), err);
+        let _ = ah.update(cx, |app, cx| {
+            app.app_ctx.notifications.update(cx, |c, cx| {
+                c.show(
+                    crate::components::notification::Notification::new(title)
+                        .level(crate::components::notification::NotificationLevel::Danger)
+                        .message(message)
+                        .duration(std::time::Duration::from_secs(5)),
+                    cx,
+                );
+            });
+        });
+    }
+
+    /// Navigate the local panel to `path` and refresh entries. If the target
+    /// directory cannot be read (e.g. `PermissionDenied`), stay in the current
+    /// directory and surface a toast notification.
     pub(super) fn local_navigate(
         &mut self,
         side: PanelSide,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let panel = self.panel_mut(side);
-        if path.is_dir() {
-            panel.local_cwd = path;
-            panel.local_entries =
-                Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
-            panel.selected.clear();
-            panel.renaming = None;
-            // NOTE: do NOT touch `last_synced_path` here. Leaving it at the
-            // previous cwd lets `sync_path_input` (called next render from
-            // `set_state`) see `last != actual` and overwrite the input text
-            // to match the new cwd. Setting it to the new cwd would trick the
-            // guard into thinking the input is already synced, so the text
-            // would stay stale after navigation.
-            cx.notify();
+        if !path.is_dir() {
+            return;
         }
+        if let Err(err) = std::fs::read_dir(&path) {
+            tracing::warn!("local navigate failed for {}: {err}", path.display());
+            self.notify_local_fs_error(
+                t!("sftp.notif_navigate_failed_title").to_string(),
+                &path,
+                &err,
+                cx,
+            );
+            // Reset `last_synced_path` so the path input snaps back to the real
+            // cwd if the user typed an unreadable path into the input bar.
+            self.panel_mut(side).last_synced_path = None;
+            cx.notify();
+            return;
+        }
+        let panel = self.panel_mut(side);
+        panel.local_cwd = path;
+        panel.local_entries = Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
+        panel.selected.clear();
+        panel.selection_anchor = None;
+        panel.renaming = None;
+        cx.notify();
     }
 
     /// Navigate a remote panel by invoking `on_navigate`.
@@ -328,7 +433,7 @@ impl SftpTabView {
         context_menu: Entity<ContextMenuController>,
         alert_controller: Entity<AlertController>,
         tooltip: Entity<crate::components::tooltip::TooltipController>,
-        transfer_history: Entity<crate::views::sftp::TransferHistoryController>,
+        transfers: Entity<crate::views::sftp::TransferCenter>,
         hosts: Vec<ConnectionHost>,
         app: Entity<CrabportApp>,
         window: &mut Window,
@@ -380,7 +485,7 @@ impl SftpTabView {
         }
         self.hosts = hosts;
         self.app = Some(app);
-        self.transfer_history = Some(transfer_history);
+        self.transfers = Some(transfers);
         // Keep the overlay's host list in sync.
         if let Some(ref overlay) = self.host_selector {
             overlay.update(cx, |o, cx| {
@@ -433,9 +538,10 @@ impl SftpTabView {
                 .default_value(initial_local)
                 .placeholder("/path/to/dir")
         });
-        cx.subscribe(
+        cx.subscribe_in(
             &entity,
-            move |this, input, event: &gpui_component::input::InputEvent, cx| {
+            window,
+            move |this, input, event: &gpui_component::input::InputEvent, window, cx| {
                 if let gpui_component::input::InputEvent::PressEnter { .. } = event {
                     let path = input.read(cx).value().to_string();
                     if !path.is_empty() {
@@ -447,6 +553,7 @@ impl SftpTabView {
                             this.local_navigate(side, PathBuf::from(path), cx);
                         }
                     }
+                    this.release_panel_focus(side, Some(window), cx);
                 }
             },
         )
@@ -490,8 +597,12 @@ impl SftpTabView {
 
         let panel = self.panel_mut(side);
 
+        // Any new Arc snapshot from the backend means a pending `sftp_navigate`
+        // (including refreshes whose entries didn't change) has completed.
+        let snapshot_updated = !Arc::ptr_eq(&panel.remote_entries, &remote_entries);
+
         // Detect listing change for selection invalidation
-        let remote_entries_changed = if Arc::ptr_eq(&panel.remote_entries, &remote_entries) {
+        let remote_entries_changed = if !snapshot_updated {
             false
         } else {
             let prev: Vec<&str> = panel
@@ -506,8 +617,18 @@ impl SftpTabView {
         panel.remote_cwd = remote_cwd;
         panel.remote_entries = remote_entries;
 
+        if snapshot_updated
+            || panel
+                .refreshing_since
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(false)
+        {
+            panel.refreshing_since = None;
+        }
+
         if remote_entries_changed {
             panel.selected.clear();
+            panel.selection_anchor = None;
             panel.renaming = None;
         }
     }
@@ -575,14 +696,15 @@ impl SftpTabView {
                 state.focus(window, cx);
                 state
             });
-            cx.subscribe(
+            cx.subscribe_in(
                 &entity,
-                move |this, _input, event: &gpui_component::input::InputEvent, cx| {
+                window,
+                move |this, _input, event: &gpui_component::input::InputEvent, window, cx| {
                     if let gpui_component::input::InputEvent::PressEnter { .. } = event {
                         if remote {
-                            this.commit_remote_rename(side, cx);
+                            this.commit_remote_rename(side, Some(window), cx);
                         } else {
-                            this.commit_local_rename(side, cx);
+                            this.commit_local_rename(side, Some(window), cx);
                         }
                     }
                 },
@@ -607,6 +729,25 @@ impl SftpTabView {
         cx.notify();
     }
 
+    /// Clear selection, anchor, and context-menu highlight on `side`, and
+    /// release keyboard focus when a `Window` is available. Called after
+    /// completing any item operation so focus/selection doesn't linger.
+    pub(super) fn release_panel_focus(
+        &mut self,
+        side: PanelSide,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = self.panel_mut(side);
+        panel.selected.clear();
+        panel.selection_anchor = None;
+        panel.context_menu_entry = None;
+        if let Some(window) = window {
+            window.blur(cx);
+        }
+        cx.notify();
+    }
+
     /// Read the pending rename input's value, or `None` if it's empty
     /// or the input doesn't exist.
     fn rename_input_value(&self, side: PanelSide, cx: &App) -> Option<String> {
@@ -616,7 +757,12 @@ impl SftpTabView {
         })
     }
 
-    pub(super) fn commit_remote_rename(&mut self, side: PanelSide, cx: &mut Context<Self>) {
+    pub(super) fn commit_remote_rename(
+        &mut self,
+        side: PanelSide,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(new_name) = self.rename_input_value(side, cx) else {
             return;
         };
@@ -633,8 +779,7 @@ impl SftpTabView {
         let new_path = join_remote_path(&cwd_str, &new_name);
         let cb = panel.on_rename.clone();
         if new_name == entry_name {
-            panel.selected.clear();
-            cx.notify();
+            self.release_panel_focus(side, window, cx);
             return;
         }
         if let Some(ref cb) = cb {
@@ -643,12 +788,15 @@ impl SftpTabView {
             let new = new_path.clone();
             cx.defer(move |cx| cb(old, new, cx));
         }
-        let panel = self.panel_mut(side);
-        panel.selected.clear();
-        cx.notify();
+        self.release_panel_focus(side, window, cx);
     }
 
-    pub(super) fn commit_local_rename(&mut self, side: PanelSide, cx: &mut Context<Self>) {
+    pub(super) fn commit_local_rename(
+        &mut self,
+        side: PanelSide,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(new_name) = self.rename_input_value(side, cx) else {
             return;
         };
@@ -657,26 +805,30 @@ impl SftpTabView {
             return;
         };
         if new_name == entry_name {
-            panel.selected.clear();
-            cx.notify();
+            self.release_panel_focus(side, window, cx);
             return;
         }
         let old_path = panel.local_cwd.join(&entry_name);
         let new_path = panel.local_cwd.join(&new_name);
         if let Err(e) = std::fs::rename(&old_path, &new_path) {
             tracing::warn!("local rename failed: {e}");
+            self.notify_local_fs_error(
+                t!("sftp.notif_rename_failed_title").to_string(),
+                &old_path,
+                &e,
+                cx,
+            );
         }
         let panel = self.panel_mut(side);
-        panel.local_entries = Self::read_local_dir(&panel.local_cwd);
-        panel.selected.clear();
-        cx.notify();
+        panel.local_entries = Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
+        self.release_panel_focus(side, window, cx);
     }
 
     /// Abort an in-progress rename (local or remote) without invoking
     /// any callback.
     pub(super) fn cancel_rename(&mut self, side: PanelSide, cx: &mut Context<Self>) {
         self.panel_mut(side).renaming = None;
-        cx.notify();
+        self.release_panel_focus(side, None, cx);
     }
 
     // --- Host switching ---
@@ -871,41 +1023,78 @@ impl SftpTabView {
             )
         });
 
-        // Wire callbacks for SFTP progress + transfer notifications.
-        let app_handle = self.app.clone().map(|e| e.downgrade());
+        // Wire callbacks for SFTP progress + transfer notifications. Look up
+        // `MainAppHandle` dynamically so notifications keep routing to the
+        // live main window even after macOS background close + reopen.
+        let transfers_for_progress = self.transfers.clone();
         terminal_view.update(cx, |view, _cx| {
             view.set_on_sftp_progress_changed(move |cx| {
-                if let Some(ref ah) = app_handle {
+                if let Some(ah) = cx
+                    .try_global::<crate::app::MainAppHandle>()
+                    .and_then(|h| h.weak.clone())
+                {
                     let _ = ah.update(cx, |_, cx| cx.notify());
+                }
+                // Repaint the open transfer panel so its job rows animate with
+                // the backend's byte counters (the panel reads the control
+                // directly rather than the broadcast snapshot).
+                if let Some(ref tc) = transfers_for_progress {
+                    let _ = tc.update(cx, |c, cx| {
+                        if c.is_open() {
+                            cx.notify();
+                        }
+                    });
                 }
             });
         });
 
-        let app_handle = self.app.clone().map(|e| e.downgrade());
-        let transfer_history_ctrl = self.transfer_history.clone();
+        let transfers_ctrl = self.transfers.clone();
         terminal_view.update(cx, |view, _cx| {
             view.set_on_sftp_transfer_finished(move |kind, success, message, cx| {
-                // Append to the global transfer-history controller so
-                // the popover can display it. Done before the early-return
-                // arms below (Rename/Edit on success skip the toast but
-                // should still be logged in history).
-                let record = crate::views::sftp::TransferRecord {
-                    kind,
-                    success,
-                    message: message.clone(),
-                    finished_at: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0),
-                };
-                if let Some(ref ctrl) = transfer_history_ctrl {
-                    let _ = ctrl.update(cx, |c, cx| {
-                        c.push(record, cx);
-                    });
+                // Repaint the panel so a finished job is retired into history
+                // on the next render (its control carries the outcome). Also
+                // handled by the progress callback at the end of a transfer,
+                // but a cancelled transfer may never emit a final progress
+                // event.
+                if let Some(ref ctrl) = transfers_ctrl {
+                    let _ = ctrl.update(cx, |_, cx| cx.notify());
                 }
-                let Some(ref ah) = app_handle else { return };
+                // Uploads and downloads are already recorded by the transfer
+                // center when it retires their job (it owns the control and
+                // therefore the outcome). Pushing them here too would
+                // duplicate every row. The remaining kinds don't run as jobs
+                // (`Rename` / `Edit` / `Delete` / `Mkdir`), so record them
+                // directly.
+                if !matches!(
+                    kind,
+                    SftpTransferKind::Upload
+                        | SftpTransferKind::Download
+                        | SftpTransferKind::Navigate
+                ) {
+                    let record = crate::views::sftp::TransferRecord {
+                        kind,
+                        success,
+                        message: message.clone(),
+                        finished_at: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0),
+                    };
+                    if let Some(ref ctrl) = transfers_ctrl {
+                        let _ = ctrl.update(cx, |c, cx| {
+                            c.push(record, cx);
+                        });
+                    }
+                }
+                let Some(ah) = cx
+                    .try_global::<crate::app::MainAppHandle>()
+                    .and_then(|h| h.weak.clone())
+                else {
+                    return;
+                };
+                let perm_denied = !success && super::pane::is_sftp_permission_error(&message);
                 let _ = ah.update(cx, |app, cx| {
-                    let (title, message_notif, level, duration) = match (kind, success) {
+                    let (mut title, message_notif, level, duration) = match (kind, success) {
                         (SftpTransferKind::Download, true) => (
                             t!("sftp.notif_download_done_title").to_string(),
                             t!("sftp.notif_download_done_msg", message = message.as_str())
@@ -977,7 +1166,18 @@ impl SftpTabView {
                             crate::components::notification::NotificationLevel::Danger,
                             std::time::Duration::from_secs(5),
                         ),
+                        (SftpTransferKind::Navigate, true) => return,
+                        (SftpTransferKind::Navigate, false) => (
+                            t!("sftp.notif_navigate_failed_title").to_string(),
+                            t!("sftp.notif_navigate_failed_msg", message = message.as_str())
+                                .to_string(),
+                            crate::components::notification::NotificationLevel::Danger,
+                            std::time::Duration::from_secs(5),
+                        ),
                     };
+                    if perm_denied {
+                        title = t!("sftp.notif_permission_denied_title").to_string();
+                    }
                     app.app_ctx.notifications.update(cx, |c, cx| {
                         c.show(
                             crate::components::notification::Notification::new(title)
@@ -992,7 +1192,10 @@ impl SftpTabView {
             });
         });
 
-        // Wire SFTP callbacks for this panel.
+        // Wire SFTP callbacks for this panel. Downloads / uploads are
+        // registered with the global transfer center first, so the panel can
+        // show them immediately and offer pause / cancel; the backend then
+        // runs the transfer against the job's control handle.
         let term = terminal_view.clone();
         let on_navigate: Rc<dyn Fn(String, &mut App)> = Rc::new({
             let term = term.clone();
@@ -1004,25 +1207,55 @@ impl SftpTabView {
         });
         let on_download: Rc<dyn Fn(String, String, &mut App)> = Rc::new({
             let term = term.clone();
+            let transfers = self.transfers.clone();
             move |remote_path: String, local_path: String, cx: &mut App| {
+                let control = crabport_sftp::TransferControl::new();
+                let label = crate::views::sftp::transfer_label(&remote_path);
+                if let Some(ref tc) = transfers {
+                    let job_control = control.clone();
+                    let _ = tc.update(cx, |center, cx| {
+                        center.start_job(SftpTransferKind::Download, label, job_control, cx);
+                    });
+                }
                 term.read_with(cx, |view, _cx| {
-                    view.sftp_download(&remote_path, &local_path);
+                    view.sftp_download_controlled(&remote_path, &local_path, control);
                 });
             }
         });
         let on_upload: Rc<dyn Fn(String, String, &mut App)> = Rc::new({
             let term = term.clone();
+            let transfers = self.transfers.clone();
             move |local_path: String, remote_path: String, cx: &mut App| {
+                let control = crabport_sftp::TransferControl::new();
+                let label = crate::views::sftp::transfer_label(&local_path);
+                if let Some(ref tc) = transfers {
+                    let job_control = control.clone();
+                    let _ = tc.update(cx, |center, cx| {
+                        center.start_job(SftpTransferKind::Upload, label, job_control, cx);
+                    });
+                }
                 term.read_with(cx, |view, _cx| {
-                    view.sftp_upload(&local_path, &remote_path);
+                    view.sftp_upload_controlled(&local_path, &remote_path, control);
                 });
             }
         });
         let on_upload_batch: Rc<dyn Fn(Vec<(String, String)>, &mut App)> = Rc::new({
             let term = term.clone();
+            let transfers = self.transfers.clone();
             move |items: Vec<(String, String)>, cx: &mut App| {
+                if items.is_empty() {
+                    return;
+                }
+                let control = crabport_sftp::TransferControl::new();
+                let label = t!("sftp.upload_n", count = items.len()).to_string();
+                if let Some(ref tc) = transfers {
+                    let job_control = control.clone();
+                    let _ = tc.update(cx, |center, cx| {
+                        center.start_job(SftpTransferKind::Upload, label, job_control, cx);
+                    });
+                }
                 term.read_with(cx, |view, _cx| {
-                    view.sftp_upload_batch(&items);
+                    view.sftp_upload_batch_controlled(&items, control);
                 });
             }
         });
@@ -1058,6 +1291,7 @@ impl SftpTabView {
         };
         panel.remote_cwd = None;
         panel.remote_entries = Arc::new(Vec::new());
+        panel.refreshing_since = None;
         panel.clear_interaction();
         panel.on_navigate = Some(on_navigate);
         panel.on_download = Some(on_download);
@@ -1099,6 +1333,7 @@ impl SftpTabView {
         panel.local_entries = Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
         panel.remote_cwd = None;
         panel.remote_entries = Arc::new(Vec::new());
+        panel.refreshing_since = None;
         panel.clear_interaction();
         panel.on_navigate = None;
         panel.on_download = None;
@@ -1121,31 +1356,18 @@ impl SftpTabView {
 
     // --- Panel actions driven by the ellipsis menu ---
 
-    /// Toggle whether hidden files (Unix dotfiles) are shown on this panel.
-    ///
-    /// For local panels this is a synchronous re-read of the cwd with the
-    /// new filter. For remote panels there's no client-side filter (the
-    /// backend's `read_dir` returns everything), so we just trigger a fresh
-    /// `sftp_navigate` to the current cwd to re-fetch and re-render.
+    /// Toggle whether hidden files (dotfiles, and Windows hidden attributes on
+    /// local panes) are shown on this panel.
     pub(super) fn toggle_hidden(&mut self, side: PanelSide, cx: &mut Context<Self>) {
         let panel = self.panel_mut(side);
         panel.show_hidden = !panel.show_hidden;
         let show_hidden = panel.show_hidden;
-        let is_remote = panel.host.is_remote();
-        let local_cwd = panel.local_cwd.clone();
-        let remote_cwd = panel.remote_cwd.clone();
-        let on_navigate = panel.on_navigate.clone();
-        if is_remote {
-            if let (Some(cb), Some(cwd)) = (on_navigate, remote_cwd) {
-                let cwd = cwd.as_str().to_string();
-                cx.defer(move |cx| {
-                    cb(cwd, cx);
-                });
-            }
-        } else {
+        if !panel.host.is_remote() {
+            let local_cwd = panel.local_cwd.clone();
             panel.local_entries = Self::read_local_dir_filtered(&local_cwd, show_hidden);
         }
         panel.selected.clear();
+        panel.selection_anchor = None;
         cx.notify();
     }
 
@@ -1186,11 +1408,12 @@ impl SftpTabView {
                 state.focus(window, cx);
                 state
             });
-            cx.subscribe(
+            cx.subscribe_in(
                 &entity,
-                move |this, _input, event: &gpui_component::input::InputEvent, cx| {
+                window,
+                move |this, _input, event: &gpui_component::input::InputEvent, window, cx| {
                     if let gpui_component::input::InputEvent::PressEnter { .. } = event {
-                        this.commit_make_folder(side, cx);
+                        this.commit_make_folder(side, Some(window), cx);
                     }
                 },
             )
@@ -1217,7 +1440,12 @@ impl SftpTabView {
     /// Commit the mkdir: read the new name from `mkdir_input`, create the
     /// folder (local `std::fs::create_dir` or remote `sftp_mkdir`), and
     /// close the inline input.
-    pub(super) fn commit_make_folder(&mut self, side: PanelSide, cx: &mut Context<Self>) {
+    pub(super) fn commit_make_folder(
+        &mut self,
+        side: PanelSide,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let name = self.panel(side).mkdir_input.as_ref().and_then(|input| {
             let v = input.read(cx).value().to_string();
             if v.trim().is_empty() { None } else { Some(v) }
@@ -1225,6 +1453,9 @@ impl SftpTabView {
         let Some(name) = name else {
             // Empty name → cancel.
             self.cancel_make_folder(side, cx);
+            if let Some(window) = window {
+                window.blur(cx);
+            }
             return;
         };
         let panel = self.panel_mut(side);
@@ -1233,31 +1464,41 @@ impl SftpTabView {
         if is_remote {
             let remote_cwd = panel.remote_cwd.clone();
             let term = panel.host.terminal().cloned();
-            let Some(cwd) = remote_cwd else { return };
-            let Some(term) = term else { return };
-            let remote_path = join_remote_path(cwd.as_str(), &name);
-            term.read_with(cx, |view, _cx| {
-                view.sftp_mkdir(&remote_path);
-            });
+            if let (Some(cwd), Some(term)) = (remote_cwd, term) {
+                let remote_path = join_remote_path(cwd.as_str(), &name);
+                term.read_with(cx, |view, _cx| {
+                    view.sftp_mkdir(&remote_path);
+                });
+            }
         } else {
             let path = panel.local_cwd.join(&name);
-            let _ = std::fs::create_dir(&path);
+            if let Err(err) = std::fs::create_dir(&path) {
+                tracing::warn!("local mkdir failed for {}: {err}", path.display());
+                self.notify_local_fs_error(
+                    t!("sftp.notif_mkdir_failed_title").to_string(),
+                    &path,
+                    &err,
+                    cx,
+                );
+            }
+            let panel = self.panel_mut(side);
             panel.local_entries =
                 Self::read_local_dir_filtered(&panel.local_cwd, panel.show_hidden);
         }
-        cx.notify();
+        self.release_panel_focus(side, window, cx);
     }
 
     /// Abort the mkdir flow without creating anything.
     pub(super) fn cancel_make_folder(&mut self, side: PanelSide, cx: &mut Context<Self>) {
         self.panel_mut(side).mkdir_pending = None;
-        cx.notify();
+        self.release_panel_focus(side, None, cx);
     }
 
     /// Refresh the panel's listing — local re-reads its cwd, remote
     /// re-navigates to its current cwd.
     pub(super) fn refresh_listing(&mut self, side: PanelSide, cx: &mut Context<Self>) {
         let panel = self.panel_mut(side);
+        panel.refresh_nonce = panel.refresh_nonce.wrapping_add(1);
         let is_remote = panel.host.is_remote();
         let local_cwd = panel.local_cwd.clone();
         let remote_cwd = panel.remote_cwd.clone();
@@ -1265,14 +1506,17 @@ impl SftpTabView {
         let on_navigate = panel.on_navigate.clone();
         if is_remote {
             if let (Some(cb), Some(cwd)) = (on_navigate, remote_cwd) {
+                panel.refreshing_since = Some(Instant::now());
                 let cwd = cwd.as_str().to_string();
                 cx.defer(move |cx| {
                     cb(cwd, cx);
                 });
             }
+            cx.notify();
         } else {
             panel.local_entries = Self::read_local_dir_filtered(&local_cwd, show_hidden);
             panel.selected.clear();
+            panel.selection_anchor = None;
             cx.notify();
         }
     }
@@ -1299,6 +1543,7 @@ impl SftpTabView {
         let panel = self.panel_mut(side);
         panel.remote_cwd = None;
         panel.remote_entries = Arc::new(Vec::new());
+        panel.refreshing_since = None;
         panel.clear_interaction();
         panel.on_navigate = None;
         panel.on_download = None;
@@ -1346,6 +1591,26 @@ impl CrabPortTab for SftpTabView {
         // Remote terminals are closed when switching hosts or dropping
         // the entity. Nothing extra to do here for the persistent tab.
     }
+}
+
+/// Return `true` when a local filesystem entry should be treated as hidden:
+/// any dotfile (`name.starts_with('.')`) on all platforms, plus entries with
+/// `FILE_ATTRIBUTE_HIDDEN` (`0x2`) on Windows.
+fn is_local_entry_hidden(name: &str, metadata: Option<&std::fs::Metadata>) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(m) = metadata {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if (m.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0 {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = metadata;
+    false
 }
 
 /// Format a Unix mode integer as an `ls`-style permission string

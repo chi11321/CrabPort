@@ -1,124 +1,155 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-     width="1200" height="360" viewBox="0 0 1200 360"
+     width="1200" height="368" viewBox="0 0 1200 368"
      role="img" aria-labelledby="hero-title hero-desc">
-  <title id="hero-title">CrabPort —— 基于 Rust + GPUI 的 SSH / Telnet / 串口 / SFTP / 隧道 / 代理 / 内置轻量 AI Agent 终端</title>
-  <desc id="hero-desc">左侧：项目类别、名称、一句话价值、端口节点连接示意与平台 / Rust / 许可证元数据。右侧：使用项目 modern-dark 配色的终端 + SFTP 分栏示意。</desc>
+  <title id="hero-title">CrabPort v0.2 —— 基于 Rust + GPUI 0.3 的跨平台终端工作区，集成 Blocks 模式、多窗格同步输入、SFTP、隧道与轻量 AI Agent</title>
+  <desc id="hero-desc">左侧展示产品定位、CrabPort v0.2 标题、核心特性、端口节点连接母题与平台信息；右侧展示 Blocks 模式分屏、同步输入与 AI Agent 执行的界面示意图。</desc>
 
-  <rect width="1200" height="360" rx="26" fill="#14161c"/>
-  <rect x="1" y="1" width="1198" height="358" rx="25" fill="none" stroke="#23262f" stroke-width="1"/>
+  <rect width="1200" height="368" rx="26" fill="#14161c"/>
+  <rect x="1" y="1" width="1198" height="366" rx="25" fill="none" stroke="#23262f" stroke-width="1"/>
 
   <defs>
     <symbol id="port-dot" viewBox="0 0 12 12">
       <circle cx="6" cy="6" r="5" fill="none" stroke="#6366f1" stroke-width="1.5"/>
       <circle cx="6" cy="6" r="2" fill="#6366f1"/>
     </symbol>
+    <symbol id="sparkle" viewBox="0 0 16 16">
+      <path d="M8 1.5 C8.8 5.6 10.4 7.2 14.5 8 C10.4 8.8 8.8 10.4 8 14.5 C7.2 10.4 5.6 8.8 1.5 8 C5.6 7.2 7.2 5.6 8 1.5 Z" fill="none" stroke="#c084fc" stroke-width="1.5" stroke-linejoin="round"/>
+    </symbol>
   </defs>
 
-  <!-- 左侧：标题块 -->
-  <g id="title-block" transform="translate(64 60)">
+  <!-- ================= LEFT: title block ================= -->
+  <g id="title-block" transform="translate(56 58)">
     <text x="0" y="0"
-          font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
-          font-size="16" letter-spacing="3"
+          font-family="ui-monospace, SFMono-Regular, Menlo, 'PingFang SC', monospace"
+          font-size="15" letter-spacing="2.4"
           fill="#6366f1" font-weight="600">
-      跨平台终端 · RUST + GPUI
+      GPU 加速跨平台终端 · RUST + GPUI 0.3
     </text>
 
     <text x="0" y="76"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif"
-          font-size="76" font-weight="700"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="74" font-weight="700"
           fill="#e6e9ef" letter-spacing="-1.5">
       CrabPort
     </text>
-
-    <text x="0" y="128"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif"
-          font-size="24" font-weight="500"
-          fill="#8b90a0">
-      把 SSH、Telnet、串口、SFTP、隧道、代理
-    </text>
-    <text x="0" y="160"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif"
-          font-size="24" font-weight="500"
-          fill="#8b90a0">
-      与内置轻量 AI 助手收进一个窗口 —— 用 Rust 构建。
-    </text>
-
-    <!-- 端口节点连接示意 -->
-    <g transform="translate(0 200)">
-      <line x1="6" y1="6" x2="150" y2="6" stroke="#2e333f" stroke-width="1.5"/>
-      <line x1="162" y1="6" x2="306" y2="6" stroke="#2e333f" stroke-width="1.5"/>
-      <use href="#port-dot" x="0" y="0" width="12" height="12"/>
-      <use href="#port-dot" x="156" y="0" width="12" height="12"/>
-      <use href="#port-dot" x="312" y="0" width="12" height="12"/>
-      <text x="0" y="32" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#6b7080">prod-host</text>
-      <text x="156" y="32" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#6b7080">edge-ssh</text>
-      <text x="312" y="32" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#6b7080">ttyUSB0</text>
+    <g transform="translate(324 38)">
+      <rect width="74" height="30" rx="15" fill="#6366f1" fill-opacity="0.16" stroke="#6366f1" stroke-opacity="0.5"/>
+      <text x="37" y="20" text-anchor="middle"
+            font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+            font-size="14" font-weight="700" fill="#818cf8">v0.2</text>
     </g>
 
-    <!-- 元数据 -->
-    <g transform="translate(0 258)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#8b90a0">
+    <text x="0" y="126"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="22" font-weight="500"
+          fill="#c1c5d0">
+      SSH、Telnet、串口、SFTP、隧道与代理合一，
+    </text>
+    <text x="0" y="158"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="22" font-weight="500"
+          fill="#8b90a0">
+      全新 Blocks 模式、多窗格同步输入与 AI Agent。
+    </text>
+
+    <g transform="translate(0 198)">
+      <line x1="6" y1="6" x2="156" y2="6" stroke="#2e333f" stroke-width="1.5"/>
+      <line x1="168" y1="6" x2="318" y2="6" stroke="#2e333f" stroke-width="1.5"/>
+      <line x1="330" y1="6" x2="452" y2="6" stroke="#2e333f" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <use href="#port-dot" x="0" y="0" width="12" height="12"/>
+      <use href="#port-dot" x="162" y="0" width="12" height="12"/>
+      <use href="#port-dot" x="324" y="0" width="12" height="12"/>
+      <circle cx="458" cy="6" r="4.5" fill="#facc15"/>
+      <text x="0" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#6b7080">prod-ssh</text>
+      <text x="162" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#6b7080">edge-sftp</text>
+      <text x="324" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#6b7080">ttyUSB0</text>
+      <text x="434" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, 'PingFang SC', monospace" font-size="12" fill="#facc15">同步输入</text>
+    </g>
+
+    <g transform="translate(0 264)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#8b90a0">
       <text x="0" y="0">macOS · Linux · Windows</text>
-      <text x="252" y="0">·</text>
-      <text x="272" y="0">Rust 1.91+</text>
-      <text x="400" y="0">·</text>
-      <text x="420" y="0">Apache-2.0</text>
+      <text x="234" y="0">·</text>
+      <text x="252" y="0">Rust 1.100+</text>
+      <text x="372" y="0">·</text>
+      <text x="390" y="0">Apache-2.0</text>
     </g>
   </g>
 
-  <!-- 右侧：分栏面板示意 -->
-  <g id="project-proof" transform="translate(720 48)">
-    <rect x="0" y="0" width="416" height="264" rx="12" fill="#0f1116" stroke="#23262f" stroke-width="1"/>
-    <rect x="0" y="0" width="416" height="28" rx="12" fill="#1c1f27"/>
-    <rect x="0" y="16" width="416" height="12" fill="#1c1f27"/>
-    <circle cx="18" cy="14" r="4.5" fill="#f87171"/>
-    <circle cx="34" cy="14" r="4.5" fill="#facc15"/>
-    <circle cx="50" cy="14" r="4.5" fill="#4ade80"/>
-    <g transform="translate(72 7)">
-      <rect x="0" y="0" width="118" height="20" rx="5" fill="#262a34"/>
-      <use href="#port-dot" x="8" y="6" width="10" height="10"/>
-      <text x="24" y="14" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#e6e9ef">prod-host</text>
-      <rect x="126" y="3" width="84" height="14" rx="4" fill="none" stroke="#2e333f"/>
-      <text x="136" y="14" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#6b7080">edge-ssh</text>
+  <!-- ================= RIGHT: CrabPort v0.2 Blocks + Sync Split window ================= -->
+  <g id="project-proof" transform="translate(652 36)">
+    <rect x="0" y="0" width="496" height="296" rx="12" fill="#0f1116" stroke="#23262f" stroke-width="1"/>
+    <rect x="0" y="0" width="496" height="30" rx="12" fill="#1c1f27"/>
+    <rect x="0" y="18" width="496" height="12" fill="#1c1f27"/>
+    <circle cx="18" cy="15" r="4.5" fill="#f87171"/>
+    <circle cx="34" cy="15" r="4.5" fill="#facc15"/>
+    <circle cx="50" cy="15" r="4.5" fill="#4ade80"/>
+    <g transform="translate(72 6)">
+      <rect x="0" y="0" width="60" height="19" rx="5" fill="none" stroke="#2e333f"/>
+      <text x="30" y="13" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10.5" fill="#6b7080">主页</text>
+      <rect x="68" y="0" width="108" height="19" rx="5" fill="#262a34"/>
+      <use href="#port-dot" x="75" y="5" width="9" height="9"/>
+      <text x="90" y="13" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#e6e9ef">prod-cluster</text>
+      <rect x="184" y="0" width="56" height="19" rx="5" fill="none" stroke="#2e333f"/>
+      <text x="212" y="13" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#6b7080">SFTP</text>
     </g>
 
-    <g transform="translate(14 44)">
-      <rect x="0" y="0" width="230" height="206" rx="8" fill="#14161c" stroke="#23262f" stroke-width="1"/>
-      <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#c1c5d0">
-        <text x="12" y="24" font-size="11" fill="#6b7080">Last login: 03:14 on ttys000</text>
-        <text x="12" y="52" fill="#4ade80" font-weight="600">$</text>
-        <text x="22" y="52" fill="#e6e9ef">echo "Hello CrabPort"</text>
-        <text x="12" y="74" fill="#22d3ee">Hello CrabPort</text>
-        <text x="12" y="104" fill="#4ade80" font-weight="600">$</text>
-        <rect x="22" y="92" width="9" height="14" fill="#c8cce4"/>
+    <g transform="translate(12 40)">
+      <rect width="232" height="218" rx="8" fill="#14161c" stroke="#6366f1" stroke-opacity="0.45"/>
+      <g transform="translate(10 10)">
+        <rect width="212" height="58" rx="6" fill="#1a1d26" stroke="#6366f1" stroke-opacity="0.5"/>
+        <rect x="0" y="0" width="2.5" height="58" rx="1.2" fill="#4ade80"/>
+        <use href="#sparkle" x="10" y="8" width="12" height="12"/>
+        <text x="26" y="18" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#e6e9ef">whoami</text>
+        <text x="166" y="18" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#4ade80">✓ 0</text>
+        <line x1="8" y1="26" x2="204" y2="26" stroke="#23262f"/>
+        <text x="12" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#c1c5d0">root</text>
+      </g>
+      <g transform="translate(10 76)">
+        <rect width="212" height="66" rx="6" fill="#1a1d26" stroke="#23262f"/>
+        <rect x="0" y="0" width="2.5" height="66" rx="1.2" fill="#4ade80"/>
+        <text x="10" y="18" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600" fill="#e6e9ef"><tspan fill="#6366f1">❯</tspan> ls /srv</text>
+        <text x="166" y="18" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#6b7080">14ms</text>
+        <line x1="8" y1="26" x2="204" y2="26" stroke="#23262f"/>
+        <text x="12" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#60a5fa" text-decoration="underline">nginx/</text>
+        <text x="64" y="44" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#c1c5d0">docker-compose.yml</text>
+        <text x="12" y="59" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10" fill="#6b7080">⌘+点击打开对应文件或目录</text>
+      </g>
+      <g transform="translate(10 156)">
+        <rect width="212" height="52" rx="6" fill="#0f1116" stroke="#facc15" stroke-opacity="0.75"/>
+        <text x="10" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#8b90a0">root@node-01 · ~/srv</text>
+        <line x1="0" y1="23" x2="212" y2="23" stroke="#23262f"/>
+        <text x="10" y="41" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#e6e9ef"><tspan fill="#facc15" font-weight="700">❯</tspan> echo "crabport 0.2"</text>
+        <rect x="168" y="31" width="6" height="12" fill="#e6e9ef"/>
       </g>
     </g>
 
-    <g transform="translate(254 44)">
-      <rect x="0" y="0" width="148" height="206" rx="8" fill="#0f1116" stroke="#23262f" stroke-width="1"/>
-      <text x="12" y="20" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="600" fill="#8b90a0" letter-spacing="1">SFTP · /srv</text>
-      <line x1="12" y1="28" x2="136" y2="28" stroke="#23262f"/>
-
-      <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">
-        <text x="12" y="46" fill="#818cf8">▸</text>
-        <text x="26" y="46" fill="#e6e9ef">relay/</text>
-
-        <text x="12" y="64" fill="#818cf8">▸</text>
-        <text x="26" y="64" fill="#e6e9ef">secrets/</text>
-
-        <use href="#port-dot" x="9" y="73" width="10" height="10"/>
-        <text x="26" y="82" fill="#c1c5d0">deploy.sh</text>
-
-        <use href="#port-dot" x="9" y="91" width="10" height="10"/>
-        <text x="26" y="100" fill="#c1c5d0">compose.yml</text>
-
-        <use href="#port-dot" x="9" y="109" width="10" height="10"/>
-        <text x="26" y="118" fill="#c1c5d0">nginx.conf</text>
-
-        <rect x="9" y="125" width="127" height="16" rx="3" fill="#262a34"/>
-        <use href="#port-dot" x="9" y="129" width="10" height="10"/>
-        <text x="26" y="138" fill="#e6e9ef" font-weight="600">metrics.csv</text>
-        <text x="116" y="138" fill="#4ade80" text-anchor="end">↓</text>
+    <g transform="translate(252 40)">
+      <rect width="232" height="218" rx="8" fill="#14161c" stroke="#23262f"/>
+      <g transform="translate(10 10)">
+        <rect width="212" height="132" rx="6" fill="#6366f1" fill-opacity="0.06" stroke="#6366f1" stroke-opacity="0.35"/>
+        <use href="#sparkle" x="10" y="10" width="13" height="13"/>
+        <text x="28" y="21" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="600" fill="#c084fc">多窗格 AI Agent</text>
+        <rect x="10" y="32" width="192" height="36" rx="5" fill="#0f1116" stroke="#4ade80" stroke-opacity="0.4"/>
+        <text x="18" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10.5" fill="#facc15">执行命令</text>
+        <text x="176" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#4ade80">✓</text>
+        <text x="18" y="62" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#8b90a0">whoami → root (node-01)</text>
+        <text x="12" y="88" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#c1c5d0">可同时读取同标签下所有分屏。</text>
+        <text x="12" y="105" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#8b90a0">同步输入已开启，草稿与命令</text>
+        <text x="12" y="121" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11" fill="#8b90a0">实时广播至多个终端窗格。</text>
       </g>
+      <g transform="translate(10 156)">
+        <rect width="212" height="52" rx="6" fill="#0f1116" stroke="#2e333f"/>
+        <text x="10" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#6b7080">ubuntu@node-02 · ~</text>
+        <line x1="0" y1="23" x2="212" y2="23" stroke="#23262f"/>
+        <text x="10" y="41" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#8b90a0"><tspan fill="#6b7080" font-weight="700">❯</tspan> echo "crabport 0.2"</text>
+      </g>
+    </g>
+
+    <g transform="translate(12 266)">
+      <circle cx="8" cy="10" r="3.5" fill="#4ade80"/>
+      <text x="18" y="14" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#8b90a0">15ms · CPU 2% · 12.7G/15.5G · Disk 74%</text>
+      <rect x="372" y="0" width="100" height="20" rx="5" fill="#facc15" fill-opacity="0.16" stroke="#facc15" stroke-opacity="0.55"/>
+      <text x="422" y="14" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10.5" font-weight="600" fill="#facc15">同步输入</text>
     </g>
   </g>
 </svg>

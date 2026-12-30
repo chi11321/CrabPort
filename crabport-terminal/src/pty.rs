@@ -69,8 +69,8 @@ use async_channel::{Sender as MpscSender, unbounded};
 use parking_lot::{Mutex, RwLock};
 
 use crate::terminal::{
-    BackendEvent, CpuStats, CrabPortMonitor, CrabPortTerminal, DiskStats, ExecCallback, ExecCancel,
-    ExecOutput, MemoryStats, NetworkStats, RemoteMetrics, RemoteStatus,
+    BackendEvent, CpuStats, CrabPortMonitor, CrabPortTerminal, DiskEntry, DiskStats, ExecCallback,
+    ExecCancel, ExecOutput, MemoryStats, NetworkStats, RemoteMetrics, RemoteStatus,
 };
 
 // ===========================================================================
@@ -189,19 +189,29 @@ fn default_shell() -> Option<(String, Vec<String>)> {
 }
 
 /// Return `Some(())` if `program` resolves on `PATH` (or is an absolute
-/// path that exists), `None` otherwise. On Windows we also try the
-/// PATHEXT extensions (`.EXE`, `.CMD`, …) when looking up a bare name.
+/// path that exists), `None` otherwise. On Windows we try the `PATHEXT`
+/// extensions (`.EXE`, `.CMD`, …) only when `program` has no extension of
+/// its own — appending `PATHEXT` to `"pwsh.exe"` would check non-existent
+/// names like `pwsh.exe.EXE` across every `PATH` directory.
 #[cfg(windows)]
 fn which_executable(program: &str) -> Option<()> {
     // Absolute / relative path with a separator → check the file directly.
     if program.contains('\\') || program.contains('/') {
         return std::path::Path::new(program).is_file().then_some(());
     }
-    // Bare program name → PATHEXT-aware PATH walk.
     let path = std::env::var("PATH").ok()?;
+    let has_ext = std::path::Path::new(program).extension().is_some();
+    if has_ext {
+        for dir in path.split(';').filter(|d| !d.is_empty()) {
+            if std::path::Path::new(dir).join(program).is_file() {
+                return Some(());
+            }
+        }
+        return None;
+    }
     let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE".to_string());
-    for ext in pathext.split(';') {
-        for dir in path.split(';') {
+    for dir in path.split(';').filter(|d| !d.is_empty()) {
+        for ext in pathext.split(';').filter(|e| !e.is_empty()) {
             let candidate = std::path::Path::new(dir).join(format!("{}{}", program, ext));
             if candidate.is_file() {
                 return Some(());
@@ -233,44 +243,102 @@ fn which_executable(program: &str) -> Option<()> {
 // exec, and split panes on an SSH tab already share the parent's monitor
 // state (see `SshBackend::new_channel_backend`).
 struct LocalMetricsCache {
-    /// Cached snapshot. Replaced atomically (via the lock) every refresh tick.
-    snapshot: RwLock<RemoteMetrics>,
-    /// Monotonic millis of the last refresh. Accessed via a mutex alongside
-    /// the refresh itself so only one thread refreshes at a time.
-    last_refresh_ms: AtomicU64,
-    /// Guard so only one thread performs the refresh; other threads just
-    /// read the existing snapshot. Implemented as a Mutex<bool> flag —
-    /// `try_lock` succeeds when no refresh is in progress.
-    refreshing: Mutex<bool>,
-    // sysinfo state is kept inside the cache so it retains its internal
-    // counters between refreshes (sysinfo computes CPU usage as a diff,
-    // so the first refresh after a fresh `System::new()` always returns 0).
-    sys: RwLock<sysinfo::System>,
-    networks: RwLock<sysinfo::Networks>,
-    disks: RwLock<sysinfo::Disks>,
-    /// Previous cumulative network bytes (for computing per-second rate).
-    prev_net_sent: AtomicU64,
-    prev_net_recv: AtomicU64,
+    /// Cached snapshot. Replaced atomically (via the lock) by the background
+    /// collector thread — callers on the UI thread never block on `sysinfo`.
+    snapshot: Arc<RwLock<RemoteMetrics>>,
+    /// Monotonic epoch millis of the last completed refresh.
+    last_refresh_ms: Arc<AtomicU64>,
+    /// Bounded 1-slot wakeup channel for the single background collector
+    /// thread. `try_send(())` coalesces bursts and never blocks the UI thread.
+    wake_tx: std::sync::mpsc::SyncSender<()>,
 }
 
 impl LocalMetricsCache {
     fn new() -> Self {
+        let snapshot = Arc::new(RwLock::new(RemoteMetrics::default()));
+        let last_refresh_ms = Arc::new(AtomicU64::new(0));
+        let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let snap_bg = Arc::clone(&snapshot);
+        let last_bg = Arc::clone(&last_refresh_ms);
+        let _ = std::thread::Builder::new()
+            .name("crabport-local-metrics".to_string())
+            .spawn(move || {
+                // Construct `sysinfo` collectors lazily on this background
+                // thread on the first wakeup. On Windows, enumerating network
+                // adapters, logical disks, and initial CPU performance
+                // counters can take 200–500 ms and MUST NOT run on the UI
+                // thread.
+                let mut sys: Option<sysinfo::System> = None;
+                let mut networks: Option<sysinfo::Networks> = None;
+                let mut disks: Option<sysinfo::Disks> = None;
+                let mut prev_net_sent: u64 = 0;
+                let mut prev_net_recv: u64 = 0;
+
+                while wake_rx.recv().is_ok() {
+                    let now = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    if now.saturating_sub(last_bg.load(AtomicOrdering::Relaxed)) < 1000 {
+                        continue;
+                    }
+
+                    let sys = sys.get_or_insert_with(sysinfo::System::new);
+                    let networks =
+                        networks.get_or_insert_with(sysinfo::Networks::new_with_refreshed_list);
+                    let disks = disks.get_or_insert_with(sysinfo::Disks::new_with_refreshed_list);
+
+                    sys.refresh_memory();
+                    sys.refresh_cpu_usage();
+                    networks.refresh(true);
+                    disks.refresh(true);
+
+                    let memory = MemoryStats {
+                        total: sys.total_memory(),
+                        used: sys.used_memory(),
+                    };
+                    let cpu = CpuStats {
+                        usage_pct: sys.global_cpu_usage(),
+                    };
+
+                    let mut bytes_sent: u64 = 0;
+                    let mut bytes_recv: u64 = 0;
+                    for (_name, network) in networks.iter() {
+                        bytes_sent += network.transmitted();
+                        bytes_recv += network.received();
+                    }
+                    let delta_sent = bytes_sent.saturating_sub(prev_net_sent);
+                    let delta_recv = bytes_recv.saturating_sub(prev_net_recv);
+                    prev_net_sent = bytes_sent;
+                    prev_net_recv = bytes_recv;
+                    let network = NetworkStats {
+                        bytes_sent: delta_sent,
+                        bytes_recv: delta_recv,
+                    };
+
+                    let disk = collect_disks(disks.list());
+
+                    *snap_bg.write() = RemoteMetrics {
+                        latency_ms: None,
+                        memory: Some(memory),
+                        network: Some(network),
+                        cpu: Some(cpu),
+                        disk,
+                    };
+                    last_bg.store(now, AtomicOrdering::Relaxed);
+                }
+            });
+
         Self {
-            snapshot: RwLock::new(RemoteMetrics::default()),
-            last_refresh_ms: AtomicU64::new(0),
-            refreshing: Mutex::new(false),
-            sys: RwLock::new(sysinfo::System::new()),
-            networks: RwLock::new(sysinfo::Networks::new_with_refreshed_list()),
-            disks: RwLock::new(sysinfo::Disks::new_with_refreshed_list()),
-            prev_net_sent: AtomicU64::new(0),
-            prev_net_recv: AtomicU64::new(0),
+            snapshot,
+            last_refresh_ms,
+            wake_tx,
         }
     }
 
-    /// Return the current metrics snapshot, refreshing it first if it's
-    /// older than 1 second. Only one thread performs the refresh; others
-    /// fall through to read the existing snapshot. This keeps the toolbar
-    /// responsive even when N panes all call `metrics()` in the same frame.
+    /// Return the latest cached metrics snapshot without blocking, nudging
+    /// the background collector thread if the snapshot is older than 1 second.
     fn metrics(&self) -> RemoteMetrics {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -278,73 +346,9 @@ impl LocalMetricsCache {
             .as_millis() as u64;
         let last = self.last_refresh_ms.load(AtomicOrdering::Relaxed);
         if now.saturating_sub(last) >= 1000 {
-            // Try to claim the refresh slot. If another thread is already
-            // refreshing, skip — we'll just read the slightly-stale snapshot.
-            if let Some(mut guard) = self.refreshing.try_lock() {
-                if !*guard {
-                    *guard = true;
-                    drop(guard);
-                    self.refresh(now);
-                    *self.refreshing.lock() = false;
-                }
-            }
+            let _ = self.wake_tx.try_send(());
         }
         self.snapshot.read().clone()
-    }
-
-    fn refresh(&self, now: u64) {
-        {
-            let mut sys = self.sys.write();
-            sys.refresh_memory();
-            sys.refresh_cpu_usage();
-        }
-        {
-            let mut networks = self.networks.write();
-            networks.refresh(true);
-        }
-        {
-            let mut disks = self.disks.write();
-            disks.refresh(true);
-        }
-
-        let sys = self.sys.read();
-        let memory = MemoryStats {
-            total: sys.total_memory(),
-            used: sys.used_memory(),
-        };
-        let cpu = CpuStats {
-            usage_pct: sys.global_cpu_usage(),
-        };
-        drop(sys);
-
-        let networks = self.networks.read();
-        let mut bytes_sent: u64 = 0;
-        let mut bytes_recv: u64 = 0;
-        for (_name, network) in networks.iter() {
-            bytes_sent += network.transmitted();
-            bytes_recv += network.received();
-        }
-        let prev_sent = self.prev_net_sent.swap(bytes_sent, AtomicOrdering::Relaxed);
-        let prev_recv = self.prev_net_recv.swap(bytes_recv, AtomicOrdering::Relaxed);
-        let network = NetworkStats {
-            bytes_sent: bytes_sent.saturating_sub(prev_sent),
-            bytes_recv: bytes_recv.saturating_sub(prev_recv),
-        };
-
-        let disk = {
-            let disks_guard = self.disks.read();
-            pick_primary_disk(disks_guard.list())
-        };
-
-        let mut cached = self.snapshot.write();
-        *cached = RemoteMetrics {
-            latency_ms: None,
-            memory: Some(memory),
-            network: Some(network),
-            cpu: Some(cpu),
-            disk,
-        };
-        self.last_refresh_ms.store(now, AtomicOrdering::Relaxed);
     }
 }
 
@@ -365,72 +369,214 @@ enum Command {
 }
 
 // ===========================================================================
-// Disk selection helper — pick the primary disk to surface in metrics
+// Disk collection helper — gather real volumes and aggregate totals
 // ===========================================================================
 
-/// Pick the disk whose usage we surface in [`RemoteMetrics::disk`]. The
-/// rule is intentionally simple — users typically only care about their
-/// "main" disk, and enumerating every mount would make the toolbar chip
-/// unreadable. Selection order:
-///
-/// 1. On Unix, the mount whose `mount_point` is the prefix of the user's
-///    home directory. This is the disk that actually matters for "is my
-///    home directory full". On Windows, we instead match the system drive
-///    (the root of `%SystemRoot%`, usually `C:\`).
-/// 2. Otherwise the disk with the largest `total_space` — a reasonable
-///    proxy for "primary disk" on hosts where (1) didn't match.
-/// 3. Returns `None` when `disks` is empty (e.g. on a chroot / container
-///    where sysinfo can't enumerate mounts).
-fn pick_primary_disk(disks: &[sysinfo::Disk]) -> Option<DiskStats> {
+struct RawLocalDisk {
+    mount_point: String,
+    name: String,
+    fs_type: String,
+    total: u64,
+    used: u64,
+}
+
+fn is_pseudo_fs_type(fs_type: &str) -> bool {
+    matches!(
+        fs_type.to_ascii_lowercase().as_str(),
+        "tmpfs"
+            | "devtmpfs"
+            | "devfs"
+            | "autofs"
+            | "proc"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "devpts"
+            | "overlay"
+            | "squashfs"
+            | "ramfs"
+            | "efivarfs"
+            | "tracefs"
+            | "debugfs"
+            | "securityfs"
+            | "mqueue"
+            | "hugetlbfs"
+            | "pstore"
+            | "bpf"
+            | "nsfs"
+            | "configfs"
+            | "fusectl"
+            | "rpc_pipefs"
+            | "nfsd"
+            | "fdescfs"
+            | "linprocfs"
+            | "linsysfs"
+            | "portal"
+            | "iso9660"
+            | "udf"
+            | "fuse.lxcfs"
+            | "fuse.portal"
+            | "fuse.gvfsd-fuse"
+            | "fuse.snapfuse"
+    )
+}
+
+fn is_system_or_noise_mount(mount_point: &str) -> bool {
+    let mp = mount_point.trim_end_matches('/');
+    let mp = if mp.is_empty() { "/" } else { mp };
+    mp == "/dev"
+        || mp.starts_with("/dev/")
+        || mp == "/proc"
+        || mp.starts_with("/proc/")
+        || mp == "/sys"
+        || mp.starts_with("/sys/")
+        || mp == "/run"
+        || mp.starts_with("/run/")
+        || mp.starts_with("/snap/")
+        || mp == "/boot/efi"
+        || mp == "/boot/firmware"
+        || mp.starts_with("/System/Volumes/")
+        || mp == "/Volumes/Recovery"
+        || mp.starts_with("/Volumes/.timemachine")
+        || mp == "/private/var/vm"
+        || mp.starts_with("/Library/Developer/CoreSimulator")
+        || mp.starts_with("/var/lib/docker/")
+        || mp.starts_with("/var/lib/containerd/")
+        || mp.starts_with("/var/lib/kubelet/")
+}
+
+fn is_primary_mount(mount_point: &str) -> bool {
+    #[cfg(unix)]
+    {
+        mount_point == "/"
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(sysroot) = std::env::var("SystemRoot") {
+            let sysroot = std::path::Path::new(&sysroot);
+            if let Some(sysroot_root) = sysroot.ancestors().last() {
+                let norm_root = sysroot_root.to_string_lossy().to_ascii_lowercase();
+                let norm_mp = mount_point
+                    .trim_start_matches(r"\\?\")
+                    .to_ascii_lowercase();
+                return norm_mp == norm_root;
+            }
+        }
+        mount_point
+            .trim_start_matches(r"\\?\")
+            .eq_ignore_ascii_case(r"C:\")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        mount_point == "/"
+    }
+}
+
+/// Normalize, filter, deduplicate, sort, and aggregate a list of raw local
+/// disk records into a [`DiskStats`] snapshot.
+fn aggregate_local_disks(raw: Vec<RawLocalDisk>) -> Option<DiskStats> {
+    let non_zero: Vec<RawLocalDisk> = raw.into_iter().filter(|d| d.total > 0).collect();
+    if non_zero.is_empty() {
+        return None;
+    }
+
+    let mut filtered: Vec<RawLocalDisk> = non_zero
+        .iter()
+        .filter(|d| !is_pseudo_fs_type(&d.fs_type) && !is_system_or_noise_mount(&d.mount_point))
+        .map(|d| RawLocalDisk {
+            mount_point: d.mount_point.clone(),
+            name: d.name.clone(),
+            fs_type: d.fs_type.clone(),
+            total: d.total,
+            used: d.used,
+        })
+        .collect();
+
+    // Fallback (e.g. Docker container where `/` is an overlayfs): keep the
+    // primary or largest unfiltered disk so the toolbar never loses its chip.
+    if filtered.is_empty() {
+        let pick = non_zero
+            .iter()
+            .find(|d| is_primary_mount(&d.mount_point))
+            .or_else(|| non_zero.iter().max_by_key(|d| d.total))?;
+        return DiskStats::from_entries(vec![DiskEntry {
+            mount_point: pick.mount_point.clone(),
+            name: pick.name.clone(),
+            total: pick.total,
+            used: pick.used,
+        }]);
+    }
+
+    // Sort primary mount first, then shorter mount paths before deeper ones
+    // when deduplicating shared block devices, then largest total first.
+    filtered.sort_by(|a, b| {
+        is_primary_mount(&b.mount_point)
+            .cmp(&is_primary_mount(&a.mount_point))
+            .then_with(|| a.mount_point.len().cmp(&b.mount_point.len()))
+            .then_with(|| b.total.cmp(&a.total))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+
+    // Deduplicate identical mount points and repeated `/dev/*` block devices
+    // (bind mounts / btrfs subvolumes) so shared storage is never double-counted.
+    let mut seen_mounts = std::collections::HashSet::new();
+    let mut seen_devices = std::collections::HashSet::new();
+    let mut entries: Vec<DiskEntry> = Vec::with_capacity(filtered.len());
+    for d in filtered {
+        if !seen_mounts.insert(d.mount_point.clone()) {
+            continue;
+        }
+        if d.name.starts_with("/dev/") && !seen_devices.insert(d.name.clone()) {
+            continue;
+        }
+        entries.push(DiskEntry {
+            mount_point: d.mount_point,
+            name: d.name,
+            total: d.total,
+            used: d.used,
+        });
+    }
+
+    // Final display order: primary mount first, then remaining disks by
+    // capacity descending, then mount point ascending.
+    entries.sort_by(|a, b| {
+        is_primary_mount(&b.mount_point)
+            .cmp(&is_primary_mount(&a.mount_point))
+            .then_with(|| b.total.cmp(&a.total))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+
+    DiskStats::from_entries(entries)
+}
+
+/// Collect all real local volumes from `sysinfo` and compute their aggregated
+/// usage alongside the per-volume breakdown for the toolbar disk popover.
+fn collect_disks(disks: &[sysinfo::Disk]) -> Option<DiskStats> {
     if disks.is_empty() {
         return None;
     }
-
-    // (1) Match by home / system drive.
-    let pick = disks.iter().find(|d| {
-        let mp = d.mount_point();
-        #[cfg(unix)]
-        {
-            if let Some(home) = std::env::var_os("HOME") {
-                let home = std::path::Path::new(&home);
-                return mp == home || home.starts_with(mp);
+    let raw = disks
+        .iter()
+        .map(|d| {
+            let total = d.total_space();
+            let used = total.saturating_sub(d.available_space());
+            let mount_point = d
+                .mount_point()
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string();
+            let name = d.name().to_string_lossy().to_string();
+            let fs_type = d.file_system().to_string_lossy().to_string();
+            RawLocalDisk {
+                mount_point,
+                name,
+                fs_type,
+                total,
+                used,
             }
-            false
-        }
-        #[cfg(windows)]
-        {
-            // On Windows the system drive is the root of %SystemRoot%
-            // (e.g. `C:\\`). sysinfo returns mount points as `\\\\?\\C:\\`
-            // or `C:\\`, so we compare the first non-prefix character.
-            if let Ok(sysroot) = std::env::var("SystemRoot") {
-                let sysroot = std::path::Path::new(&sysroot);
-                if let Some(sysroot_root) = sysroot.ancestors().nth(1) {
-                    return mp == sysroot_root;
-                }
-            }
-            false
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            false
-        }
-    });
-
-    // (2) Fallback to the largest disk.
-    let pick = pick.or_else(|| {
-        disks
-            .iter()
-            .max_by_key(|d| d.total_space())
-            .filter(|d| d.total_space() > 0)
-    });
-
-    let d = pick?;
-    let total = d.total_space();
-    if total == 0 {
-        return None;
-    }
-    let used = total.saturating_sub(d.available_space());
-    Some(DiskStats { total, used })
+        })
+        .collect();
+    aggregate_local_disks(raw)
 }
 
 // ===========================================================================
@@ -440,17 +586,160 @@ fn pick_primary_disk(disks: &[sysinfo::Disk]) -> Option<DiskStats> {
 pub struct PtyBackend {
     command_tx: MpscSender<Command>,
     event_tx: async_broadcast::Sender<BackendEvent>,
-    // `Arc<Mutex<Pty>>` — kept alive for the lifetime of the backend so
-    // the reader/writer/resize worker threads (which hold clones) can
-    // reach the underlying PTY. On Unix this is `alacritty_terminal::tty::Pty`
-    // (wrapping `openpty`+`fork`); on Windows it's the same type wrapping
-    // ConPTY. Both expose `file()`/`child()` (Unix) or `reader()`/`writer()`/`on_resize()`
-    // (Windows) through the traits `tty::EventedReadWrite` / `tty::EventedPty`.
+    // On Unix this is `Arc<Mutex<Pty>>` kept alive for the lifetime of the
+    // backend so the writer/resize task can reach the underlying PTY.
+    #[cfg(unix)]
     _pty: Arc<Mutex<Pty>>,
+    // On Windows we wrap `Pty` in `Option` inside `Arc<Mutex<_>>` so explicit
+    // teardown can take ownership, kill the Job Object / child process, and
+    // drop the ConPTY handle immediately even if the reader thread hasn't
+    // woken from its 5ms sleep yet. Without this, the reader thread held a
+    // strong `Arc<Mutex<Pty>>` waiting forever for `next_child_event()`,
+    // keeping PowerShell and its children alive after a tab closed.
+    #[cfg(windows)]
+    pty: Arc<Mutex<Option<Pty>>>,
+    #[cfg(windows)]
+    job: Arc<Mutex<Option<WindowsProcessJob>>>,
+    #[cfg(windows)]
+    closed: Arc<AtomicBool>,
     /// Inactive receiver that keeps the broadcast channel alive even when
     /// there are no active subscribers. Without holding one receiver the
     /// channel reports `Closed` to new subscribers immediately.
     _event_rx: async_broadcast::InactiveReceiver<BackendEvent>,
+}
+
+#[cfg(windows)]
+struct WindowsProcessJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// Win32 job object handles are kernel objects safe to pass across threads.
+#[cfg(windows)]
+unsafe impl Send for WindowsProcessJob {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsProcessJob {}
+
+#[cfg(windows)]
+impl WindowsProcessJob {
+    /// Create an anonymous Windows Job Object with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assign `child_handle` to it so
+    /// closing the terminal tab (or exiting/crashing CrabPort) atomically
+    /// terminates PowerShell and every descendant process it spawned.
+    fn attach(child_handle: windows_sys::Win32::Foundation::HANDLE) -> Option<Self> {
+        use std::{mem, ptr};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        if child_handle.is_null() {
+            return None;
+        }
+
+        unsafe {
+            let job = CreateJobObjectW(ptr::null(), ptr::null());
+            if job.is_null() {
+                tracing::warn!(
+                    "conpty: CreateJobObjectW failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                return None;
+            }
+
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                tracing::warn!(
+                    "conpty: SetInformationJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                CloseHandle(job);
+                return None;
+            }
+
+            if AssignProcessToJobObject(job, child_handle) == 0 {
+                tracing::warn!(
+                    "conpty: AssignProcessToJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                CloseHandle(job);
+                return None;
+            }
+
+            Some(Self { handle: job })
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_null() {
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsProcessJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn teardown_windows_pty(
+    closed: &Arc<AtomicBool>,
+    pty: &Arc<Mutex<Option<Pty>>>,
+    job: &Arc<Mutex<Option<WindowsProcessJob>>>,
+    event_tx: &async_broadcast::Sender<BackendEvent>,
+) {
+    // Idempotent: safe if invoked from both `close()` and `Drop`.
+    if closed.swap(true, AtomicOrdering::AcqRel) {
+        return;
+    }
+    let _ = event_tx.try_broadcast(BackendEvent::Closed);
+
+    let pty_arc = Arc::clone(pty);
+    let job_arc = Arc::clone(job);
+    // Run process termination and `ClosePseudoConsole` on a dedicated thread
+    // so closing a tab never blocks the UI thread or `smol`'s async pool.
+    let _ = std::thread::Builder::new()
+        .name("crabport-pty-teardown".to_string())
+        .spawn(move || {
+            let pty_owned = pty_arc.lock().take();
+
+            // Terminate the child process tree BEFORE dropping `Conpty` so
+            // `ClosePseudoConsole` returns immediately and no PowerShell or
+            // descendant processes are left behind.
+            if let Some(job_owned) = job_arc.lock().take() {
+                job_owned.terminate();
+                drop(job_owned);
+            } else if let Some(ref pty_ref) = pty_owned {
+                let handle = pty_ref.child_watcher().raw_handle();
+                if !handle.is_null() {
+                    unsafe {
+                        windows_sys::Win32::System::Threading::TerminateProcess(handle, 1);
+                    }
+                }
+            }
+
+            drop(pty_owned);
+        });
 }
 
 // ===========================================================================
@@ -473,6 +762,8 @@ struct FgProcessSnapshot {
     /// PID of the direct child (the shell we spawned). Used as a
     /// fallback when `tcgetpgrp` returns 0 (no fg pgid assigned yet).
     shell_pid: u32,
+    /// When the last full probe ran. See [`Self::probe_if_due`].
+    last_probe: Option<std::time::Instant>,
 }
 
 #[cfg(unix)]
@@ -494,7 +785,33 @@ impl FgProcessSnapshot {
             prev_cmd: None,
             pty_fd,
             shell_pid,
+            last_probe: None,
         }
+    }
+
+    /// Rate-limited [`Self::probe`] for the PTY reader loop.
+    ///
+    /// The reader calls this for every chunk it reads, but a full probe costs
+    /// a `tcgetpgrp` syscall plus a `libproc`/`/proc` lookup of the process's
+    /// cwd and argv. At an 8 KiB chunk size a `cat` of a large file easily
+    /// produces thousands of chunks per second, all of which would re-read
+    /// the same unchanged cwd and argv — on the reader thread, so the probing
+    /// also gates the PTY itself and caps throughput.
+    ///
+    /// The probe is therefore throttled to at most one per `MIN_INTERVAL`.
+    /// That still catches shell state changes (`cd`, starting a command),
+    /// because those are followed by output, and the tail of any pause always
+    /// lands on a probe eventually — the change simply becomes visible within
+    /// `MIN_INTERVAL` instead of instantly.
+    fn probe_if_due(&mut self) -> Option<(std::path::PathBuf, String)> {
+        const MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+        if let Some(last) = self.last_probe
+            && last.elapsed() < MIN_INTERVAL
+        {
+            return None;
+        }
+        self.last_probe = Some(std::time::Instant::now());
+        self.probe()
     }
 
     /// Probe the current foreground process. Returns `Some((cwd, cmdline))`
@@ -701,10 +1018,10 @@ impl PtyBackend {
 
                         Ok(n) => {
                             tracing::debug!("pty reader: {} bytes", n);
-                            let _ = smol::block_on(
-                                event_tx.broadcast(BackendEvent::Data(buf[..n].to_vec())),
-                            );
-                            if let Some((cwd, name)) = snapshot.probe() {
+                            let _ = smol::block_on(event_tx.broadcast(BackendEvent::Data(
+                                bytes::Bytes::copy_from_slice(&buf[..n]),
+                            )));
+                            if let Some((cwd, name)) = snapshot.probe_if_due() {
                                 tracing::debug!("process watcher: {} in {}", name, cwd.display());
                                 let _ = smol::block_on(event_tx.broadcast(
                                     BackendEvent::ProcessChanged {
@@ -919,7 +1236,11 @@ impl PtyBackend {
         // `conpty.dll` (Windows Terminal's improved ConPTY) and falls
         // back to the inbox Windows API. The returned `Pty` owns the
         // ConPTY handle + child process + reader/writer pipes.
-        let pty: Arc<Mutex<Pty>> = Arc::new(Mutex::new(tty::new(&options, window_size, 0)?));
+        let raw_pty = tty::new(&options, window_size, 0)?;
+        let job = WindowsProcessJob::attach(raw_pty.child_watcher().raw_handle());
+        let pty: Arc<Mutex<Option<Pty>>> = Arc::new(Mutex::new(Some(raw_pty)));
+        let job: Arc<Mutex<Option<WindowsProcessJob>>> = Arc::new(Mutex::new(job));
+        let closed = Arc::new(AtomicBool::new(false));
 
         // Broadcast channel for backend events.
         // (Reuses the caller-provided `event_tx` — see `new_with_event_tx`.)
@@ -934,42 +1255,51 @@ impl PtyBackend {
         // `ChildExitWatcher` via `RegisterWaitForSingleObject`) to detect
         // shell exit, then sleep briefly before retrying.
         //
-        // The 5ms back-off is a pragmatic trade-off: a shorter interval
-        // burns more CPU, a longer one adds latency. The proper fix would
-        // be to use alacritty's `EventLoop` (which polls via IOCP), but
-        // that consumes bytes into its own `Term`, breaking our
-        // `BackendEvent::Data` broadcast model. 200Hz idle polling is
-        // cheap and keeps the latency below human perception.
+        // `closed` + `Option<Pty>` ensure that closing a tab immediately
+        // stops this thread and tears down ConPTY + PowerShell instead of
+        // keeping `Arc<Mutex<Pty>>` alive forever waiting for natural exit.
         {
             let event_tx = event_tx.clone();
             let pty_for_reader = pty.clone();
+            let closed_for_reader = closed.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
-                loop {
+                while !closed_for_reader.load(AtomicOrdering::Acquire) {
                     let n = {
                         let mut guard = pty_for_reader.lock();
+                        let Some(pty_ref) = guard.as_mut() else {
+                            return;
+                        };
                         use alacritty_terminal::tty::EventedReadWrite;
                         use std::io::Read;
-                        match guard.reader().read(&mut buf) {
+                        match pty_ref.reader().read(&mut buf) {
                             Ok(n) => n,
                             Err(e) => {
-                                tracing::error!("conpty reader error: {}", e);
-                                let _ = smol::block_on(
-                                    event_tx.broadcast(BackendEvent::Error(e.to_string())),
-                                );
-                                let _ = smol::block_on(event_tx.broadcast(BackendEvent::Closed));
+                                if !closed_for_reader.load(AtomicOrdering::Acquire) {
+                                    tracing::error!("conpty reader error: {}", e);
+                                    let _ = smol::block_on(
+                                        event_tx.broadcast(BackendEvent::Error(e.to_string())),
+                                    );
+                                    let _ = smol::block_on(event_tx.broadcast(BackendEvent::Closed));
+                                }
                                 return;
                             }
                         }
                     };
                     if n == 0 {
+                        if closed_for_reader.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
                         // No data buffered right now. Check if the child
                         // has exited; if so, broadcast `Closed` and exit.
                         // Otherwise back off briefly.
                         let child_exited = {
                             let mut guard = pty_for_reader.lock();
+                            let Some(pty_ref) = guard.as_mut() else {
+                                return;
+                            };
                             use alacritty_terminal::tty::EventedPty;
-                            guard.next_child_event().is_some()
+                            pty_ref.next_child_event().is_some()
                         };
                         if child_exited {
                             tracing::info!("conpty reader: child exited");
@@ -981,7 +1311,9 @@ impl PtyBackend {
                     }
                     tracing::debug!("conpty reader: {} bytes", n);
                     let _ =
-                        smol::block_on(event_tx.broadcast(BackendEvent::Data(buf[..n].to_vec())));
+                        smol::block_on(event_tx.broadcast(BackendEvent::Data(
+                            bytes::Bytes::copy_from_slice(&buf[..n]),
+                        )));
                 }
             });
         }
@@ -989,28 +1321,40 @@ impl PtyBackend {
         // --- Command pump: writes + resizes + close → ConPTY ---
         let (command_tx, command_rx) = unbounded::<Command>();
         let pty_for_writer = pty.clone();
+        let job_for_writer = job.clone();
+        let closed_for_writer = closed.clone();
         let event_tx_for_writer = event_tx.clone();
         smol::spawn(async move {
             while let Ok(cmd) = command_rx.recv().await {
                 match cmd {
                     Command::Write(data) => {
                         let mut guard = pty_for_writer.lock();
-                        use alacritty_terminal::tty::EventedReadWrite;
-                        use std::io::Write;
-                        let _ = guard.writer().write_all(&data);
-                        let _ = guard.writer().flush();
+                        if let Some(pty_ref) = guard.as_mut() {
+                            use alacritty_terminal::tty::EventedReadWrite;
+                            use std::io::Write;
+                            let _ = pty_ref.writer().write_all(&data);
+                            let _ = pty_ref.writer().flush();
+                        }
                     }
                     Command::Resize(cols, rows) => {
-                        use alacritty_terminal::event::OnResize;
-                        pty_for_writer.lock().on_resize(WindowSize {
-                            num_lines: rows,
-                            num_cols: cols,
-                            cell_width: 0,
-                            cell_height: 0,
-                        });
+                        let mut guard = pty_for_writer.lock();
+                        if let Some(pty_ref) = guard.as_mut() {
+                            use alacritty_terminal::event::OnResize;
+                            pty_ref.on_resize(WindowSize {
+                                num_lines: rows,
+                                num_cols: cols,
+                                cell_width: 0,
+                                cell_height: 0,
+                            });
+                        }
                     }
                     Command::Close => {
-                        let _ = event_tx_for_writer.try_broadcast(BackendEvent::Closed);
+                        teardown_windows_pty(
+                            &closed_for_writer,
+                            &pty_for_writer,
+                            &job_for_writer,
+                            &event_tx_for_writer,
+                        );
                         break;
                     }
                 }
@@ -1019,7 +1363,9 @@ impl PtyBackend {
         .detach();
 
         Ok(Self {
-            _pty: pty,
+            pty,
+            job,
+            closed,
             command_tx,
             event_tx,
             _event_rx,
@@ -1168,6 +1514,8 @@ impl CrabPortTerminal for PtyBackend {
     }
 
     fn close(&self) {
+        #[cfg(windows)]
+        teardown_windows_pty(&self.closed, &self.pty, &self.job, &self.event_tx);
         let _ = self.command_tx.try_send(Command::Close);
     }
 
@@ -1238,14 +1586,13 @@ impl CrabPortMonitor for PtyBackend {
 
 impl Drop for PtyBackend {
     fn drop(&mut self) {
-        // Tell the writer task to shut down. `Command::Close` broadcasts
-        // `BackendEvent::Closed` and exits the writer task's loop. On Unix
-        // the reader thread then sees EOF on the cloned file descriptor
-        // (closed when the child exits) and exits on its own. On Windows
-        // the reader thread's `next_child_event()` poll picks up the exit
-        // and the loop terminates. The `Pty` itself is dropped when the
-        // last `Arc<Mutex<Pty>>` reference goes away — the writer task
-        // holds one clone, which is dropped when its loop exits.
+        // Ensure child teardown runs even if `close()` wasn't called
+        // explicitly before dropping the backend. On Windows this is
+        // idempotent via `self.closed.swap(true)` and runs ConPTY + Job Object
+        // teardown off-thread. On Unix `Command::Close` sends `SIGHUP` to the
+        // shell pid and exits the writer task.
+        #[cfg(windows)]
+        teardown_windows_pty(&self.closed, &self.pty, &self.job, &self.event_tx);
         let _ = self.command_tx.try_send(Command::Close);
     }
 }
@@ -1377,6 +1724,10 @@ struct PendingState {
     /// Whether the worker has finished (success or failure). Used by
     /// `status()` to distinguish "still starting" from "started".
     done: AtomicBool,
+    /// Set to `true` as soon as `PendingPtyBackend::close()` (or `Drop`) is
+    /// called so a shell that finishes spawning *after* the tab was closed is
+    /// terminated immediately instead of leaking as an orphan process.
+    closed: AtomicBool,
 }
 
 pub struct PendingPtyBackend {
@@ -1406,27 +1757,27 @@ impl PendingPtyBackend {
             command_tx,
             event_tx: event_tx.clone(),
             done: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         });
         let state_for_worker = state.clone();
 
         std::thread::spawn(move || {
+            if state_for_worker.closed.load(AtomicOrdering::SeqCst) {
+                state_for_worker.done.store(true, AtomicOrdering::SeqCst);
+                return;
+            }
             match PtyBackend::new_with_event_tx(cols, rows, cwd, state_for_worker.event_tx.clone())
             {
                 Ok(backend) => {
+                    if state_for_worker.closed.load(AtomicOrdering::SeqCst) {
+                        backend.close();
+                        drop(backend);
+                        state_for_worker.done.store(true, AtomicOrdering::SeqCst);
+                        return;
+                    }
                     // Bridge the buffered command queue onto the real
                     // backend's writer task by forwarding any pending
-                    // commands. `command_rx` is the receiver we created
-                    // above; the real backend created its own internal
-                    // `command_rx`, so we just drain ours into the live
-                    // sender. New commands after this point go straight
-                    // to the live backend via `state.command_tx` (which
-                    // is the same sender the real backend's writer is
-                    // NOT draining — see below).
-                    //
-                    // Actually, the real `PtyBackend` created its own
-                    // `command_rx` in `build()`, so our buffered
-                    // commands need to be re-sent to the real backend's
-                    // `command_tx`. We do that here.
+                    // commands.
                     let live_tx = backend.command_tx.clone();
                     while let Ok(cmd) = command_rx.try_recv() {
                         let _ = live_tx.try_send(cmd);
@@ -1434,7 +1785,15 @@ impl PendingPtyBackend {
                     // Install the live backend. After this point, all
                     // `write`/`resize`/`close` calls hit the real backend
                     // directly (see `PendingPtyBackend` impl).
-                    let _ = state_for_worker.backend.set(Arc::new(backend));
+                    let backend = Arc::new(backend);
+                    let _ = state_for_worker.backend.set(Arc::clone(&backend));
+                    // Close the store/load race window if `close()` ran right
+                    // before `backend.set(...)`.
+                    if state_for_worker.closed.load(AtomicOrdering::SeqCst) {
+                        backend.close();
+                        state_for_worker.done.store(true, AtomicOrdering::SeqCst);
+                        return;
+                    }
                     state_for_worker.done.store(true, AtomicOrdering::SeqCst);
                     // Signal readiness so the UI can stop the "Connecting"
                     // spinner immediately. Without this, the spinner pump
@@ -1490,12 +1849,13 @@ impl CrabPortTerminal for PendingPtyBackend {
     }
 
     fn close(&self) {
+        self.state.closed.store(true, AtomicOrdering::SeqCst);
         // If the real backend is up, tell it to close (which broadcasts
-        // `Closed` and tears down the child). Otherwise broadcast `Closed`
-        // ourselves so the session's reader loop terminates instead of
-        // waiting forever for the worker thread.
+        // `Closed` and tears down the child process tree). Otherwise
+        // broadcast `Closed` immediately; the worker thread checks `closed`
+        // and kills the child if construction completes afterward.
         if let Some(backend) = self.state.backend.get() {
-            let _ = backend.command_tx.try_send(Command::Close);
+            backend.close();
         } else {
             let _ = self.state.event_tx.try_broadcast(BackendEvent::Closed);
         }
@@ -1553,6 +1913,12 @@ impl CrabPortTerminal for PendingPtyBackend {
             Some(backend) => backend.exec_capture(command, timeout, cancel, done),
             None => capture_via_shell(command, timeout, cancel, done),
         }
+    }
+}
+
+impl Drop for PendingPtyBackend {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -1742,5 +2108,122 @@ mod tests {
         assert!(!out.timed_out);
         assert_eq!(out.exit_code, None);
         assert!(out.output.contains("started"), "{}", out.output);
+    }
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    fn raw(mount: &str, name: &str, fs: &str, total: u64, used: u64) -> RawLocalDisk {
+        RawLocalDisk {
+            mount_point: mount.to_string(),
+            name: name.to_string(),
+            fs_type: fs.to_string(),
+            total,
+            used,
+        }
+    }
+
+    #[test]
+    fn filters_macos_apfs_siblings_and_sums_real_volumes() {
+        let stats = aggregate_local_disks(vec![
+            raw("/", "Macintosh HD", "apfs", 500, 270),
+            raw("/System/Volumes/Data", "Data", "apfs", 500, 270),
+            raw("/System/Volumes/VM", "VM", "apfs", 500, 270),
+            raw("/Volumes/Recovery", "Recovery", "apfs", 500, 270),
+            raw("/Volumes/SN530", "SN530", "apfs", 1000, 200),
+            raw("/dev", "devfs", "devfs", 1, 1),
+        ])
+        .expect("aggregates");
+        assert_eq!(stats.disks.len(), 2);
+        assert_eq!(stats.disks[0].mount_point, "/");
+        assert_eq!(stats.disks[1].mount_point, "/Volumes/SN530");
+        assert_eq!(stats.total, 1500);
+        assert_eq!(stats.used, 470);
+    }
+
+    #[test]
+    fn dedups_repeated_block_devices_and_skips_virtual_fs() {
+        let stats = aggregate_local_disks(vec![
+            raw("/", "/dev/nvme0n1p2", "ext4", 200, 80),
+            raw("/home", "/dev/nvme0n1p2", "ext4", 200, 80),
+            raw("/run", "tmpfs", "tmpfs", 16, 1),
+            raw("/data", "/dev/sda1", "xfs", 800, 120),
+        ])
+        .expect("aggregates");
+        assert_eq!(stats.disks.len(), 2);
+        assert_eq!(stats.disks[0].mount_point, "/");
+        assert_eq!(stats.disks[1].mount_point, "/data");
+        assert_eq!(stats.total, 1000);
+        assert_eq!(stats.used, 200);
+    }
+
+    #[test]
+    fn overlay_only_environment_falls_back_to_root() {
+        let stats = aggregate_local_disks(vec![
+            raw("/", "overlay", "overlay", 300, 90),
+            raw("/dev", "tmpfs", "tmpfs", 10, 0),
+        ])
+        .expect("falls back");
+        assert_eq!(stats.disks.len(), 1);
+        assert_eq!(stats.disks[0].mount_point, "/");
+        assert_eq!(stats.total, 300);
+        assert_eq!(stats.used, 90);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Closing a local PTY tab on Windows must actually terminate the spawned
+    /// PowerShell child process (and its Job Object tree) instead of leaving
+    /// it running as an orphan.
+    #[test]
+    fn closing_pty_terminates_shell_process() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        let backend = PtyBackend::new(80, 24).expect("spawn local Windows PTY");
+        let pid = backend
+            .pty
+            .lock()
+            .as_ref()
+            .and_then(|p| p.child_watcher().pid())
+            .expect("child shell pid")
+            .get();
+
+        // Open our own handle to wait on the child PID independently of the
+        // ConPTY/ChildExitWatcher internals.
+        let proc_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(
+            !proc_handle.is_null(),
+            "failed to open spawned shell process pid={pid}"
+        );
+
+        backend.close();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            let wait = unsafe { WaitForSingleObject(proc_handle, 50) };
+            if wait == WAIT_OBJECT_0 {
+                exited = true;
+                break;
+            }
+        }
+
+        unsafe {
+            CloseHandle(proc_handle);
+        }
+
+        assert!(
+            exited,
+            "PowerShell process (pid={pid}) was still running 5s after PtyBackend::close()"
+        );
     }
 }

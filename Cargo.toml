@@ -2,6 +2,7 @@
 name = "CrabPort"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [package.metadata.bundle]
 name = "CrabPort"
@@ -34,14 +35,16 @@ info_plist_exts = ["Info.plist.ext"]
 [dependencies]
 crabport-ui = { path = "crabport-ui" }
 crabport-core = {path = "crabport-core"}
-gpui = { version = "0.2", default-features = false, features = ["font-kit"] }
-gpui-component = "0.5"
+gpui = { version = "0.3", default-features = false }
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+gpui-component = "1.1"
 
-[build-dependencies]
 # Embed `app-icon.ico` into the .exe so Windows shows our icon in the
 # taskbar / explorer / alt-tab switcher instead of the default Rust logo.
-# On non-Windows targets `build.rs` is a no-op and embed-resource is unused,
-# but it's cheap to keep in the build-dep list.
+# Scoped to Windows hosts: `build.rs` only calls it under
+# `cfg(target_os = "windows")`, so declaring it unconditionally trips the
+# `cargo::unused_dependencies` lint on macOS / Linux.
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
 
 [profile.release]
@@ -50,6 +53,21 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Profiling build: release-speed, but with symbols and line tables kept so a
+# system sampler (`sample`, Instruments, samply) can name our own functions.
+# The shipped release profile strips them, which turns every frame inside
+# CrabPort into a bare address — useless for finding a hotspot.
+#   cargo build --profile profiling
+#   scripts/profile.sh --build
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = 1
+# Thin LTO and parallel codegen: a profiling build is linked often enough that
+# the full-LTO wait is not worth it, and neither changes what the profile says.
+lto = "thin"
+codegen-units = 16
 
 [workspace]
 members = [
@@ -60,23 +78,33 @@ members = [
     "crabport-sftp",
     "crabport-ui",
     "crabport-terminal",
+    "crabport-blocks",
     "crabport-tunnel",
     "crabport-proxy",
     "crabport-telnet",
     "crabport-serial",
 ]
-# The vendored `gpui-component` copy is a dependency (via `[patch.crates-io]`
-# below), not a workspace member — excluding it keeps cargo from treating it
-# as one. See `vendor/gpui-component/PATCHES.md` for what we patch and why.
-exclude = ["vendor/gpui-component"]
 
-# Patched third-party crates. `gpui-component`'s text rendering has a
-# selection-painting path that is O(chars²) per frame, which stalls the AI
-# panel on long messages (see `vendor/gpui-component/PATCHES.md`); upstream
-# has no fix on the gpui 0.2 line, so we build our patched copy. Reverting =
-# delete the `vendor/` directory and this block.
+# Pull GPUI and its companion crates from the latest release (`v0.3.0`) of the
+# standalone `zed-industries/gpui` repository so both our crates and
+# `gpui-component` resolve to the exact same GPUI revision.
 [patch.crates-io]
-gpui-component = { path = "vendor/gpui-component" }
+gpui = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui-macros = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_platform_apple = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_platform_linux = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_platform_macos = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_platform_windows = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_renderer_d3d11 = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_renderer_wgpu = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_scheduler = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_shared_string = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_util = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_http_client = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_refineable = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_derive_refineable = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
+gpui_sum_tree = { git = "https://github.com/zed-industries/gpui", tag = "v0.3.0" }
 
 # Single source of truth for the project version. Every member crate
 # inherits this via `version.workspace = true` in its own `[package]` table,
@@ -85,5 +113,6 @@ gpui-component = { path = "vendor/gpui-component" }
 # we intentionally do NOT set `[package.metadata.bundle].version` so there
 # is nothing to keep in sync. Bumping a release only touches this one line.
 [workspace.package]
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
+rust-version = "1.100"

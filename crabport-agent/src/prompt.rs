@@ -2,22 +2,30 @@
 //! a platform note so the model writes local paths the way the host OS
 //! expects.
 
+use crate::session::TerminalDescriptor;
+
 /// Pinned ahead of every conversation.
 ///
-/// The agent prompt: the model may inspect and drive *its own* terminal and
-/// this machine, but nothing happens without the user approving it. Keep the
-/// rules short and concrete — the tools themselves carry the detail.
+/// The agent prompt: the model may inspect and drive the terminals in this
+/// window/tab and this machine, but nothing happens without the user approving
+/// it. Keep the rules short and concrete — the tools themselves carry the
+/// detail.
 const BASE_PROMPT: &str = "\
 You are the built-in AI assistant of CrabPort, an SSH/SFTP client, working \
-inside one terminal session. Be concise and practical.\n\n\
+inside a terminal window that may contain one or multiple split terminal \
+panes. Be concise and practical.\n\n\
 Every tool call is shown to the user for approval, so call a tool only when \
 it earns its place: say why you are reading, and what you expect a call to \
 do. Never batch speculative calls — one call, then read the result. When \
 the user asks for something you can answer without a tool, just answer.\n\n\
-Terminal tools — this session's shell only:\n\
-- terminal_read: read the most recent output lines. Use it before asking \
-questions the screen can answer, and after a visible command to see what \
-happened.\n\
+Terminal tools (pass optional `terminal` id or host label to target a \
+specific pane when multiple terminals are open; omit to use the active pane):\n\
+- terminal_list: list every terminal pane open in this window (id, host \
+label, active flag, cwd, capabilities).\n\
+- terminal_read: read the most recent output lines (or structured command \
+blocks with command, cwd, exit status, and any [selected] marker when Blocks \
+mode is active). Use it before asking questions the screen can answer, \
+and after a visible command to see what happened.\n\
 - terminal_exec (your default executor): run one command out of band and get \
 its captured stdout, stderr and exit code directly. It does not appear in \
 the user's terminal and cannot answer prompts.\n\
@@ -74,5 +82,46 @@ Remote paths follow the remote host's operating system.";
 
 /// The pinned system prompt: base rules plus the platform note.
 pub fn system_prompt() -> String {
-    format!("{BASE_PROMPT}{PLATFORM_NOTE}")
+    system_prompt_with_terminals(&[])
+}
+
+/// The pinned system prompt enriched with the roster of terminal panes open
+/// in the current tab when 2 or more panes are present.
+pub fn system_prompt_with_terminals(terminals: &[TerminalDescriptor]) -> String {
+    let mut out = format!("{BASE_PROMPT}{PLATFORM_NOTE}");
+    if terminals.len() > 1 {
+        out.push_str(
+            "\n\nTerminals currently open in this window (pass `terminal` with \
+             an id or host label to target a specific pane; omit to target the \
+             active pane):",
+        );
+        for term in terminals {
+            let mut caps = Vec::new();
+            if term.allow_exec_capture {
+                caps.push("exec");
+            }
+            if term.allow_sftp {
+                caps.push("sftp");
+            }
+            if term.allow_tunnels {
+                caps.push("tunnels");
+            }
+            let active_tag = if term.is_active { " | active" } else { "" };
+            let cwd_tag = term
+                .cwd
+                .as_deref()
+                .map(|c| format!(" | cwd={c}"))
+                .unwrap_or_default();
+            let caps_tag = if caps.is_empty() {
+                String::new()
+            } else {
+                format!(" | caps={}", caps.join(","))
+            };
+            out.push_str(&format!(
+                "\n- id={} | {}{}{}{}",
+                term.id, term.label, active_tag, cwd_tag, caps_tag
+            ));
+        }
+    }
+    out
 }

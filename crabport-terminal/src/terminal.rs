@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering},
 };
 
 use alacritty_terminal::{
@@ -47,7 +47,14 @@ impl SearchMatch {
 
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
-    Data(Vec<u8>),
+    /// Raw bytes from the terminal stream.
+    ///
+    /// `Bytes` rather than `Vec<u8>` so a chunk can be shared with every
+    /// subscriber by refcount instead of being copied per receiver, and so
+    /// backends that already hold a `Bytes` (or own a `Vec` they can hand
+    /// over) do not pay an extra copy. Backends whose buffer type cannot be
+    /// adopted (russh's `CryptoVec`) pay exactly one copy, same as before.
+    Data(bytes::Bytes),
     Closed,
     Error(String),
     /// A file transfer (download or upload) finished.
@@ -139,6 +146,10 @@ pub enum SftpTransferKind {
     /// Create a directory. Success is silent (the next directory refresh
     /// surfaces the new folder); failure shows "mkdir failed".
     Mkdir,
+    /// Directory navigation / listing (`canonicalize` + `read_dir`). Only
+    /// failures (e.g. permission denied on a restricted folder) surface a
+    /// toast notification.
+    Navigate,
 }
 
 /// A coarse stage in the gzip/tmp staging flow used by SFTP transfers.
@@ -288,6 +299,42 @@ pub trait CrabPortTerminal: Send + Sync {
     /// [`BackendEvent::SftpTransferFinished`] for the batch.
     fn sftp_upload_batch(&self, _items: &[(String, String)]) {}
 
+    /// Like [`Self::sftp_download`], but the transfer observes `control`:
+    /// the streaming loop pauses / aborts at the user's request and mirrors
+    /// byte progress + stage into the control so the transfer panel can
+    /// render this specific job.
+    ///
+    /// Backends without a cooperative transfer loop fall back to the plain
+    /// method (the control is simply ignored), which is correct for every
+    /// non-SSH backend since they have no SFTP transfers at all.
+    fn sftp_download_controlled(
+        &self,
+        remote_path: &str,
+        local_path: &str,
+        _control: std::sync::Arc<crabport_sftp::TransferControl>,
+    ) {
+        self.sftp_download(remote_path, local_path);
+    }
+
+    /// See [`Self::sftp_download_controlled`].
+    fn sftp_upload_controlled(
+        &self,
+        local_path: &str,
+        remote_path: &str,
+        _control: std::sync::Arc<crabport_sftp::TransferControl>,
+    ) {
+        self.sftp_upload(local_path, remote_path);
+    }
+
+    /// See [`Self::sftp_download_controlled`].
+    fn sftp_upload_batch_controlled(
+        &self,
+        _items: &[(String, String)],
+        _control: std::sync::Arc<crabport_sftp::TransferControl>,
+    ) {
+        self.sftp_upload_batch(_items);
+    }
+
     /// Create a directory on the remote host at `remote_path`. Parent
     /// directories must already exist (SFTP `mkdir` is not recursive).
     /// Completion is reported via [`BackendEvent::SftpTransferFinished`]
@@ -406,19 +453,60 @@ pub struct CpuStats {
     pub usage_pct: f32,
 }
 
-/// Disk utilization snapshot. `used` / `total` are bytes on the *primary*
-/// disk (the one the OS boots from on the local machine, or `/` on the
-/// remote). We intentionally do not surface every mount: a typical user
-/// only cares about "how full is my main drive", and enumerating every
-/// mount on a server with many volumes would make the chip unreadable
-/// and slow to query.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DiskStats {
+/// Per-volume / per-mount disk utilization entry surfaced in the toolbar disk
+/// popover.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskEntry {
+    /// Mount point (e.g. `"/"`, `"/Volumes/SN530"`, `"C:\\"`).
+    pub mount_point: String,
+    /// Underlying device or volume label (e.g. `"/dev/sda1"`, `"Macintosh HD"`).
+    pub name: String,
     pub total: u64,
     pub used: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Disk utilization snapshot.
+///
+/// `used` and `total` hold the aggregated (summed) usage across all real,
+/// deduplicated volumes so the toolbar chip displays the combined total by
+/// default. `disks` keeps the per-volume breakdown for the toolbar disk
+/// popover, wrapped in an `Arc` so cloning [`RemoteMetrics`] on every render
+/// frame is a cheap refcount bump.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskStats {
+    pub total: u64,
+    pub used: u64,
+    pub disks: Arc<Vec<DiskEntry>>,
+}
+
+impl DiskStats {
+    /// Build an aggregated [`DiskStats`] from an already-filtered, ordered list
+    /// of volumes. Returns `None` if `disks` is empty or the summed capacity
+    /// is zero.
+    pub fn from_entries(disks: Vec<DiskEntry>) -> Option<Self> {
+        let mut total: u64 = 0;
+        let mut used: u64 = 0;
+        for d in &disks {
+            total = total.saturating_add(d.total);
+            used = used.saturating_add(d.used);
+        }
+        if total == 0 || disks.is_empty() {
+            return None;
+        }
+        Some(Self {
+            total,
+            used,
+            disks: Arc::new(disks),
+        })
+    }
+
+    /// Look up a single volume by exact mount point.
+    pub fn find_mount(&self, mount_point: &str) -> Option<&DiskEntry> {
+        self.disks.iter().find(|d| d.mount_point == mount_point)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RemoteMetrics {
     pub latency_ms: Option<u32>,
     pub memory: Option<MemoryStats>,
@@ -627,6 +715,14 @@ mod tests {
         assert!(!session.dump_text(50).contains("\n\n"));
     }
 
+    #[test]
+    fn dump_text_skips_wide_char_spacers_for_cjk() {
+        let backend = std::sync::Arc::new(crate::pty::FailedPtyBackend::new("test".into()));
+        let session = super::TerminalSession::new(backend, 40, 5);
+        session.feed_escape("中文测试 hello\r\n".as_bytes());
+        assert_eq!(session.dump_text(10), "中文测试 hello");
+    }
+
     /// The AI agent's implicit execution mode goes through
     /// `TerminalSession::exec_capture`; a backend that can't run commands
     /// out of band must say so — and answer with exactly one outcome —
@@ -753,6 +849,28 @@ mod tests {
         assert!(!big.iter().any(|e| e == "new-3"));
         assert!(!big.iter().any(|e| e == "new-4"));
     }
+
+    #[test]
+    fn feed_escape_tracks_alt_screen_bracketed_paste_and_osc_133() {
+        let backend = std::sync::Arc::new(crate::pty::FailedPtyBackend::new("test".into()));
+        let session = super::TerminalSession::new(backend, 40, 10);
+        assert!(!session.alt_screen_active());
+        assert!(!session.bracketed_paste_mode());
+        assert_eq!(session.osc_last_exit_code(), None);
+
+        // Vim entering alt-screen + bracketed paste.
+        session.feed_escape(b"\x1b[?1049h\x1b[?2004h");
+        assert!(session.alt_screen_active());
+        assert!(session.bracketed_paste_mode());
+
+        // Exiting Vim + shell emitting OSC 133;D;2 (exit code 2) + OSC 133;A.
+        let seq_before = session.osc_prompt_seq();
+        session.feed_escape(b"\x1b[?2004l\x1b[?1049l\x1b]133;D;2\x07\x1b]133;A\x1b\\");
+        assert!(!session.alt_screen_active());
+        assert!(!session.bracketed_paste_mode());
+        assert_eq!(session.osc_last_exit_code(), Some(2));
+        assert_eq!(session.osc_prompt_seq(), seq_before + 2);
+    }
 }
 
 pub struct TerminalSession {
@@ -787,6 +905,24 @@ pub struct TerminalSession {
     /// disabled (plain byte input via the IME path). Non-zero bits track
     /// which progressive feature levels are active.
     kitty_keyboard: Arc<AtomicU8>,
+    /// Bumped every time bytes are fed into the terminal grid.
+    ///
+    /// Lets pollers (the AI agent waiting for a command's output to settle)
+    /// tell "the screen changed" from "the screen is identical" without
+    /// re-materializing the whole grid into a `String` on every tick — the
+    /// text extraction is 400 heap-allocated lines per poll.
+    grid_rev: Arc<AtomicU64>,
+    /// Lock-free mirror of `TermMode::ALT_SCREEN`, updated on every PTY chunk
+    /// so UI key contexts and Blocks mode auto-passthrough never stall on `term`.
+    alt_screen: Arc<AtomicBool>,
+    /// Lock-free mirror of `TermMode::BRACKETED_PASTE`, updated on every PTY
+    /// chunk so Paste wraps clipboard text cleanly for Vim/Neovim.
+    bracketed_paste: Arc<AtomicBool>,
+    /// Monotonically incremented whenever OSC 133 (`A` prompt start or `D`
+    /// command finished) is observed in the PTY output stream.
+    osc_prompt_seq: Arc<AtomicU64>,
+    /// Last exit status reported by `OSC 133;D;<code>` (`i32::MIN` = unknown).
+    osc_last_exit_code: Arc<AtomicI32>,
 }
 
 impl TerminalSession {
@@ -815,6 +951,11 @@ impl TerminalSession {
                 std::time::Instant::now() - std::time::Duration::from_secs(60),
             )),
             kitty_keyboard: Arc::new(AtomicU8::new(0)),
+            grid_rev: Arc::new(AtomicU64::new(0)),
+            alt_screen: Arc::new(AtomicBool::new(false)),
+            bracketed_paste: Arc::new(AtomicBool::new(false)),
+            osc_prompt_seq: Arc::new(AtomicU64::new(0)),
+            osc_last_exit_code: Arc::new(AtomicI32::new(i32::MIN)),
         }
     }
 
@@ -848,6 +989,11 @@ impl TerminalSession {
                 std::time::Instant::now() - std::time::Duration::from_secs(60),
             )),
             kitty_keyboard: Arc::new(AtomicU8::new(0)),
+            grid_rev: Arc::new(AtomicU64::new(0)),
+            alt_screen: Arc::new(AtomicBool::new(false)),
+            bracketed_paste: Arc::new(AtomicBool::new(false)),
+            osc_prompt_seq: Arc::new(AtomicU64::new(0)),
+            osc_last_exit_code: Arc::new(AtomicI32::new(i32::MIN)),
         }
     }
 
@@ -861,6 +1007,11 @@ impl TerminalSession {
         let wakeup_tx = self.wakeup_tx.clone();
         let command_history = self.command_history.clone();
         let kitty_state = self.kitty_keyboard.clone();
+        let grid_rev = self.grid_rev.clone();
+        let alt_screen = self.alt_screen.clone();
+        let bracketed_paste = self.bracketed_paste.clone();
+        let osc_prompt_seq = self.osc_prompt_seq.clone();
+        let osc_last_exit_code = self.osc_last_exit_code.clone();
 
         smol::spawn(async move {
             let mut parser = Processor::<StdSyncHandler>::new();
@@ -879,6 +1030,7 @@ impl TerminalSession {
                             // stream (which a multiplexer like tmux would forward
                             // to the pane and print as garbage).
                             Self::scan_kitty_negotiation(&data, &kitty_state);
+                            Self::scan_osc_133(&data, &osc_prompt_seq, &osc_last_exit_code);
                             // Batch-drain: hold the term lock once and advance all
                             // currently-queued chunks. Cuts lock churn and wakeup
                             // storms when the PTY floods (cat / top / build logs).
@@ -903,6 +1055,12 @@ impl TerminalSession {
                             loop {
                                 match rx.try_recv() {
                                     Ok(BackendEvent::Data(more)) => {
+                                        Self::scan_kitty_negotiation(&more, &kitty_state);
+                                        Self::scan_osc_133(
+                                            &more,
+                                            &osc_prompt_seq,
+                                            &osc_last_exit_code,
+                                        );
                                         parser.advance(&mut *terminal, &more);
                                         if kitty_state.load(Ordering::SeqCst) != 0
                                             && !terminal.mode().contains(TermMode::ALT_SCREEN)
@@ -944,7 +1102,15 @@ impl TerminalSession {
                                     Err(_) => break, // queue drained
                                 }
                             }
+                            let mode = *terminal.mode();
+                            alt_screen
+                                .store(mode.contains(TermMode::ALT_SCREEN), Ordering::Release);
+                            bracketed_paste.store(
+                                mode.contains(TermMode::BRACKETED_PASTE),
+                                Ordering::Release,
+                            );
                             drop(terminal);
+                            grid_rev.fetch_add(1, Ordering::Release);
                             let _ = wakeup_tx.try_broadcast(());
                         }
                         BackendEvent::Closed => {
@@ -1046,9 +1212,16 @@ impl TerminalSession {
     }
 
     pub fn feed_escape(&self, data: &[u8]) {
+        Self::scan_osc_133(data, &self.osc_prompt_seq, &self.osc_last_exit_code);
         let mut term = self.term.lock();
         let mut parser = Processor::<StdSyncHandler>::new();
         parser.advance(&mut *term, data);
+        let mode = *term.mode();
+        self.alt_screen
+            .store(mode.contains(TermMode::ALT_SCREEN), Ordering::Release);
+        self.bracketed_paste
+            .store(mode.contains(TermMode::BRACKETED_PASTE), Ordering::Release);
+        self.grid_rev.fetch_add(1, Ordering::Release);
     }
 
     /// Forward user keystrokes to the backend. We intentionally do **not**
@@ -1108,6 +1281,132 @@ impl TerminalSession {
     /// focus in/out events.
     pub fn kitty_keyboard_enabled(&self) -> bool {
         self.kitty_keyboard.load(Ordering::SeqCst) != 0
+    }
+
+    /// Lock-free check for whether the active program is in the alternate
+    /// screen buffer (`\x1b[?1049h` — Vim, Neovim, Less, Htop, Tmux, Nano).
+    pub fn alt_screen_active(&self) -> bool {
+        self.alt_screen.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check for whether the active program enabled xterm bracketed
+    /// paste mode (`\x1b[?2004h`).
+    pub fn bracketed_paste_mode(&self) -> bool {
+        self.bracketed_paste.load(Ordering::Acquire)
+    }
+
+    /// Sequence counter bumped whenever an `OSC 133;A` (prompt start) or
+    /// `OSC 133;D` (command finished) shell-integration marker arrives.
+    pub fn osc_prompt_seq(&self) -> u64 {
+        self.osc_prompt_seq.load(Ordering::Acquire)
+    }
+
+    /// Most recent exit status reported via `OSC 133;D;<code>`, if any.
+    pub fn osc_last_exit_code(&self) -> Option<i32> {
+        let v = self.osc_last_exit_code.load(Ordering::Acquire);
+        (v != i32::MIN).then_some(v)
+    }
+
+    /// Clear the cached OSC 133 exit code before launching a new command block.
+    pub fn clear_osc_exit_code(&self) {
+        self.osc_last_exit_code.store(i32::MIN, Ordering::Release);
+    }
+
+    /// Monotonic cursor row (`history_size + cursor.line`) for tracking command
+    /// block boundaries in Blocks mode.
+    pub fn monotonic_cursor_line(&self) -> i64 {
+        self.with_term(|term| {
+            let grid = term.grid();
+            grid.history_size() as i64 + grid.cursor.point.line.0 as i64
+        })
+    }
+
+    /// Explicitly record a command in history (used by Blocks mode's input
+    /// composer so submitted commands enter history immediately with exact text).
+    pub fn record_history_command(&self, raw_cmd: &str) {
+        let cmd = raw_cmd.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        let cmd = cmd.to_string();
+        let cb = {
+            let mut history = self.command_history.lock();
+            if history.front().is_some_and(|first| first == &cmd) {
+                return;
+            }
+            if let Some(pos) = history.iter().position(|c| c == &cmd) {
+                history.remove(pos);
+            }
+            if history.len() >= MAX_COMMAND_HISTORY {
+                history.pop_back();
+            }
+            history.push_front(cmd.clone());
+            self.on_command.lock().clone()
+        };
+        if let Some(cb) = cb {
+            cb(&cmd);
+        }
+    }
+
+    /// Scan PTY output for FinalTerm / iTerm2 / shell-integration `OSC 133`
+    /// integration markers (`\x1b]133;A\x07`, `\x1b]133;D;<code>\x07`, or ST
+    /// `\x1b\\`-terminated equivalents).
+    pub(crate) fn scan_osc_133(
+        data: &[u8],
+        prompt_seq: &AtomicU64,
+        last_exit_code: &AtomicI32,
+    ) {
+        let mut i = 0;
+        while i + 6 < data.len() {
+            if data[i] == 0x1b && data[i + 1] == b']' && data[i + 2..].starts_with(b"133;") {
+                let payload_start = i + 6;
+                let mut end = payload_start;
+                while end < data.len() {
+                    if data[end] == 0x07 {
+                        break;
+                    }
+                    if data[end] == 0x1b && end + 1 < data.len() && data[end + 1] == b'\\' {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end < data.len() {
+                    if let Ok(payload) = std::str::from_utf8(&data[payload_start..end]) {
+                        let mut parts = payload.split(';');
+                        match parts.next() {
+                            Some("D") => {
+                                if let Some(code_str) = parts.next()
+                                    && let Ok(code) = code_str.trim().parse::<i32>()
+                                {
+                                    last_exit_code.store(code, Ordering::Release);
+                                }
+                                prompt_seq.fetch_add(1, Ordering::Release);
+                            }
+                            Some("A") => {
+                                prompt_seq.fetch_add(1, Ordering::Release);
+                            }
+                            _ => {}
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Whether the running program has enabled DECCKM (`\x1b[?1h`), the
+    /// application-cursor-keys mode that vim/less/nano switch into. Arrow and
+    /// Home/End keys must then use the SS3 forms (`ESC O A`, `ESC O H`)
+    /// instead of the CSI forms.
+    ///
+    /// Reads through a try-lock: a keypress that lands while the PTY thread
+    /// holds the term lock encodes the normal CSI form rather than stalling
+    /// input.
+    pub fn app_cursor_mode(&self) -> bool {
+        self.try_with_term_mut(|term| term.mode().contains(TermMode::APP_CURSOR))
+            .unwrap_or(false)
     }
 
     /// Scan a chunk of *program output* for kitty-keyboard negotiation
@@ -1495,6 +1794,37 @@ impl TerminalSession {
         self.backend.sftp_upload_batch(items);
     }
 
+    /// Controlled variants — see [`CrabPortTerminal::sftp_download_controlled`].
+    pub fn sftp_download_controlled(
+        &self,
+        remote_path: &str,
+        local_path: &str,
+        control: std::sync::Arc<crabport_sftp::TransferControl>,
+    ) {
+        self.backend
+            .sftp_download_controlled(remote_path, local_path, control);
+    }
+
+    /// See [`Self::sftp_download_controlled`].
+    pub fn sftp_upload_controlled(
+        &self,
+        local_path: &str,
+        remote_path: &str,
+        control: std::sync::Arc<crabport_sftp::TransferControl>,
+    ) {
+        self.backend
+            .sftp_upload_controlled(local_path, remote_path, control);
+    }
+
+    /// See [`Self::sftp_download_controlled`].
+    pub fn sftp_upload_batch_controlled(
+        &self,
+        items: &[(String, String)],
+        control: std::sync::Arc<crabport_sftp::TransferControl>,
+    ) {
+        self.backend.sftp_upload_batch_controlled(items, control);
+    }
+
     /// Delete a remote file or directory.
     /// Completion is reported via the backend's event stream as
     /// `BackendEvent::SftpTransferFinished`.
@@ -1686,6 +2016,12 @@ impl TerminalSession {
     }
 
     // -----------------------------------------------------------------
+    /// Counter that changes whenever the grid was fed data. Pollers use it to
+    /// skip work while nothing has been written.
+    pub fn grid_revision(&self) -> u64 {
+        self.grid_rev.load(Ordering::Acquire)
+    }
+
     /// Plain-text dump of the terminal's last `max_lines` lines (scrollback
     /// plus the visible screen), for callers that need to *read* the session
     /// rather than render it — the AI agent's `terminal_read` tool, and any
@@ -1719,11 +2055,23 @@ impl TerminalSession {
         let lines: Vec<String> = (grid.topmost_line().0..=grid.bottommost_line().0)
             .map(|row| {
                 let line = &grid[Line(row)];
-                (0..=grid.last_column().0)
-                    .map(|column| line[Column(column)].c)
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
+                let mut s = String::new();
+                for column in 0..=grid.last_column().0 {
+                    let cell = &line[Column(column)];
+                    if cell.flags.intersects(
+                        alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER
+                            | alacritty_terminal::term::cell::Flags::LEADING_WIDE_CHAR_SPACER,
+                    ) {
+                        continue;
+                    }
+                    s.push(cell.c);
+                    if let Some(extra) = cell.zerowidth() {
+                        for &zw in extra {
+                            s.push(zw);
+                        }
+                    }
+                }
+                s.trim_end().to_string()
             })
             .collect();
         let end = lines

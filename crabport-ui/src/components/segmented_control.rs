@@ -1,7 +1,12 @@
 use crate::color::*;
-use crate::motion::{EASE_STANDARD, RADIUS_MD, RADIUS_SM, RADIUS_XS, duration_base, duration_slow};
+use crate::motion::{
+    EASE_STANDARD, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_base, duration_fast,
+    duration_slower,
+};
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::lerp_hsla;
+use gpui_animation::presence::Presence;
 use std::rc::Rc;
 
 pub struct Segment {
@@ -93,7 +98,7 @@ impl SegmentedControl {
 }
 
 impl RenderOnce for SegmentedControl {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let count = self.segments.len().max(1);
         let active = self.active.min(count - 1);
 
@@ -125,8 +130,8 @@ impl RenderOnce for SegmentedControl {
             let target = DefiniteLength::Fraction(i as f32 * seg_width);
             spacer = spacer.transition_when_else(
                 active == i,
-                duration_slow(),
-                EASE_STANDARD,
+                duration_slower(),
+                SPRING_TACTILE,
                 move |state| state.w(target),
                 |state| state,
             );
@@ -155,113 +160,147 @@ impl RenderOnce for SegmentedControl {
             .child(indicator);
 
         // ---------------------------------------------------------------------------
-        // Tab labels
+        // Per-tab hover backdrop (underneath `track`) + foreground labels (above)
+        //
+        // Separating the hover pill into a dedicated layer *below* `track`
+        // guarantees two things:
+        // 1. The active sliding indicator (`bg_base`) is NEVER covered or
+        //    muddied by a hover wash — even while sliding across a hovered tab.
+        // 2. Hovering an inactive tab smoothly eases a crisp `surface_active`
+        //    pill (clearly visible over both `surface_hover` and `bg_tab_bar`)
+        //    while driving both label and icon color via independent `Presence`
+        //    curves so clicking a hovered tab never stalls or drops animation.
         // ---------------------------------------------------------------------------
-        let tabs: Vec<AnyElement> = self
-            .segments
-            .into_iter()
-            .enumerate()
-            .map(|(i, seg)| {
-                let is_active = i == active;
-                let on_select = seg.on_select.clone();
+        let view_id = window.current_view();
+        let active_hsla: Hsla = rgb(text_primary() & 0x00FF_FFFF).into();
+        let inactive_hsla: Hsla = rgb(text_muted() & 0x00FF_FFFF).into();
+        let hover_fill_hsla: Hsla = rgb(surface_active() & 0x00FF_FFFF).into();
 
-                let tab_id: ElementId = ElementId::Name(format!("{}-tab-{}", self.id, i).into());
-                let icon_path = seg.icon.clone();
+        let mut hover_cells: Vec<AnyElement> = Vec::with_capacity(count);
+        let mut tabs: Vec<AnyElement> = Vec::with_capacity(count);
 
-                // Background-hover easing: default bg is fully transparent so
-                // the tab blends with the SegmentedControl's own bg. On hover
-                // we ease into a semi-transparent surface_hover() (alpha ~0.5)
-                // for a subtle wash rather than a solid block. Active state is
-                // signalled by the sliding indicator, not bg.
-                //
-                // text_color is also driven through `transition_when_else`
-                // (active → text_primary, inactive → text_muted) because
-                // `with_transition` caches the element's style state and
-                // replays `state.cur` on each render — a statically-set
-                // `.text_color(...)` would be overwritten by the cached value
-                // and never follow `is_active` changes after the first render.
-                let active_color = text_primary();
-                let inactive_color = text_muted();
-                let mut tab = div()
-                    .id(tab_id.clone())
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_1p5()
-                    .px_3()
-                    .py_1()
-                    .rounded(RADIUS_XS)
-                    .text_sm()
-                    .text_color(rgb(if is_active {
-                        active_color
-                    } else {
-                        inactive_color
-                    }))
-                    .bg(rgba(0x24273a00))
-                    .with_transition(tab_id)
-                    .transition_on_hover(duration_base(), EASE_STANDARD, move |hovered, state| {
-                        if *hovered {
-                            state.bg(rgba(0x24273a80))
+        for (i, seg) in self.segments.into_iter().enumerate() {
+            let is_active = i == active;
+            let on_select = seg.on_select;
+            let tab_id: ElementId = ElementId::Name(format!("{}-tab-{}", self.id, i).into());
+
+            let hover_key = ElementId::NamedChild(tab_id.clone().into(), "__seg_hovered".into());
+            let hover_state = window.use_keyed_state(hover_key, cx, |_, _| false);
+            let is_hovered = *hover_state.read(cx);
+
+            let hover_t = Presence::new(
+                ElementId::NamedChild(tab_id.clone().into(), "__seg_hover_bg".into()),
+                is_hovered && !is_active,
+                duration_fast(),
+                EASE_STANDARD,
+            )
+            .sample(window, cx)
+            .progress;
+
+            let emphasis_t = Presence::new(
+                ElementId::NamedChild(tab_id.clone().into(), "__seg_fg".into()),
+                is_active || is_hovered,
+                duration_base(),
+                EASE_STANDARD,
+            )
+            .sample(window, cx)
+            .progress;
+
+            let fg = lerp_hsla(inactive_hsla, active_hsla, emphasis_t);
+            let hover_bg = Hsla {
+                a: 0.9 * hover_t,
+                ..hover_fill_hsla
+            };
+
+            hover_cells.push(
+                div()
+                    .flex_none()
+                    .w(DefiniteLength::Fraction(seg_width))
+                    .h_full()
+                    .rounded(RADIUS_SM)
+                    .bg(hover_bg)
+                    .into_any_element(),
+            );
+
+            let mut tab = div()
+                .id(tab_id)
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .px_3()
+                .py_1()
+                .rounded(RADIUS_SM)
+                .text_sm()
+                .text_color(fg)
+                .cursor_pointer()
+                .on_hover(move |hovered, _w, cx| {
+                    let changed = hover_state.update(cx, |v, _| {
+                        if *v != *hovered {
+                            *v = *hovered;
+                            true
                         } else {
-                            state.bg(rgba(0x24273a00))
+                            false
                         }
-                    })
-                    .transition_when_else(
-                        is_active,
-                        duration_base(),
-                        EASE_STANDARD,
-                        move |state| state.text_color(rgb(active_color)),
-                        move |state| state.text_color(rgb(inactive_color)),
-                    );
+                    });
+                    if changed {
+                        cx.notify(view_id);
+                    }
+                });
 
-                // Optional icon. Color is static — svg doesn't implement
-                // `ParentElement` so it can't use gpui-animation's
-                // `with_transition` / `transition_when_else` yet.
-                if let Some(path) = icon_path {
-                    let icon_color = if is_active {
-                        text_primary()
-                    } else {
-                        text_muted()
-                    };
-                    tab = tab.child(
-                        svg()
-                            .path(path)
-                            .size_4()
-                            .flex_shrink_0()
-                            .text_color(rgb(icon_color)),
-                    );
-                }
+            if let Some(path) = seg.icon {
+                tab = tab.child(
+                    svg()
+                        .path(path)
+                        .size_4()
+                        .flex_shrink_0()
+                        .text_color(fg),
+                );
+            }
 
-                tab = tab.child(seg.label);
+            tab = tab.child(seg.label);
 
-                if let Some(cb) = on_select {
+            if let Some(cb) = on_select {
+                tabs.push(
                     tab.on_click(move |_e, w, cx| {
                         cb(w, cx);
                     })
-                    .into_any_element()
-                } else {
-                    tab.into_any_element()
-                }
-            })
-            .collect();
+                    .into_any_element(),
+                );
+            } else {
+                tabs.push(tab.into_any_element());
+            }
+        }
+
+        let hover_track = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_row()
+            .children(hover_cells);
 
         // ---------------------------------------------------------------------------
         // Root
         // ---------------------------------------------------------------------------
-        // inner is `relative` so the absolute track layer positions itself against
-        // it rather than a higher ancestor.
+        // inner is `relative` so the absolute track layers position themselves
+        // against it rather than a higher ancestor.
         let inner = div()
             .relative()
             .flex()
             .flex_row()
             .w_full()
+            .child(hover_track)
             .child(track)
             .children(tabs);
 
         let mut root = div()
             .id(self.id)
-            .bg(rgb(surface_active()))
+            // Softer than `surface_active`: the strip is chrome, not a control
+            // the user presses. The sliding `bg_base` indicator supplies the
+            // contrast for the selected tab.
+            .bg(rgb(surface_hover()))
             .rounded(RADIUS_MD)
             .p_0p5()
             .child(inner);

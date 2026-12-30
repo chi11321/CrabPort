@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-     width="1200" height="300" viewBox="0 0 1200 300"
+     width="1200" height="310" viewBox="0 0 1200 310"
      role="img" aria-labelledby="stack-title stack-desc">
-  <title id="stack-title">CrabPort 技术栈</title>
-  <desc id="stack-desc">语言 Rust 2024；UI 基于 GPUI，配 gpui-component 与 gpui-animation；协议 russh、russh-sftp、alacritty_terminal、serialport；数据 rusqlite (SQLite)、aes-gcm 加密，tokio 与 smol 异步运行时，rust-i18n 国际化。</desc>
+  <title id="stack-title">CrabPort v0.2 技术栈</title>
+  <desc id="stack-desc">语言 Rust 2024（MSRV 1.100+）；界面与动效 GPUI 0.3、gpui-component 1.1、gpui-animation 0.3.2；协议层 russh、russh-sftp、alacritty_terminal、serialport；引擎与数据 crabport-blocks、crabport-agent、rusqlite、aes-gcm、tokio、smol、rust-i18n。</desc>
 
-  <rect width="1200" height="300" rx="26" fill="#14161c"/>
-  <rect x="1" y="1" width="1198" height="298" rx="25" fill="none" stroke="#23262f" stroke-width="1"/>
+  <rect width="1200" height="310" rx="26" fill="#14161c"/>
+  <rect x="1" y="1" width="1198" height="308" rx="25" fill="none" stroke="#23262f" stroke-width="1"/>
 
   <defs>
     <symbol id="port-dot" viewBox="0 0 12 12">
@@ -17,58 +17,57 @@
   <text x="48" y="50"
         font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
         font-size="16" letter-spacing="3" fill="#6366f1" font-weight="600">
-    技术栈
+    TECH STACK
   </text>
-  <text x="48" y="82"
-        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', sans-serif"
+  <text x="48" y="84"
+        font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif"
         font-size="26" font-weight="600" fill="#e6e9ef">
-    用什么构建的
+    CrabPort v0.2 核心技术栈
   </text>
 
-  <!-- 列 1: 语言 -->
-  <g transform="translate(48 110)">
-    <rect width="264" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <text x="16" y="32" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2" fill="#8b90a0" font-weight="600">语言</text>
-    <line x1="16" y1="40" x2="248" y2="40" stroke="#23262f"/>
-    <text x="16" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#e6e9ef">Rust 2024 Edition</text>
-    <text x="16" y="88" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#6b7080">MSRV 1.91+</text>
-    <use href="#port-dot" x="228" y="120" width="10" height="10"/>
+  <g transform="translate(48 112)">
+    <rect width="264" height="156" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <text x="16" y="30" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" fill="#8b90a0" font-weight="600">语言与工程</text>
+    <line x1="16" y1="39" x2="248" y2="39" stroke="#23262f"/>
+    <text x="16" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" fill="#e6e9ef">Rust 2024 Edition</text>
+    <text x="16" y="92" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" fill="#818cf8">MSRV 1.100+</text>
+    <text x="16" y="116" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" fill="#6b7080">12 个模块化 Workspace Crate</text>
+    <use href="#port-dot" x="234" y="130" width="12" height="12"/>
   </g>
 
-  <!-- 列 2: UI -->
-  <g transform="translate(328 110)">
-    <rect width="264" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <text x="16" y="32" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2" fill="#8b90a0" font-weight="600">UI</text>
-    <line x1="16" y1="40" x2="248" y2="40" stroke="#23262f"/>
-    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#e6e9ef">
-      <text x="16" y="62">GPUI</text>
-      <text x="16" y="82">gpui-component</text>
-      <text x="16" y="102">gpui-animation</text>
+  <g transform="translate(328 112)">
+    <rect width="264" height="156" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <text x="16" y="30" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" fill="#8b90a0" font-weight="600">界面与动效</text>
+    <line x1="16" y1="39" x2="248" y2="39" stroke="#23262f"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" fill="#e6e9ef">
+      <text x="16" y="66">GPUI 0.3 (Metal/Vulkan/DX)</text>
+      <text x="16" y="90">gpui-component 1.1</text>
+      <text x="16" y="114">gpui-animation 0.3.2</text>
+      <text x="16" y="138" fill="#6b7080" font-size="12">弹簧 · FLIP · Presence</text>
     </g>
   </g>
 
-  <!-- 列 3: 协议 -->
-  <g transform="translate(608 110)">
-    <rect width="264" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <text x="16" y="32" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2" fill="#8b90a0" font-weight="600">协议</text>
-    <line x1="16" y1="40" x2="248" y2="40" stroke="#23262f"/>
-    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#e6e9ef">
-      <text x="16" y="62">russh · russh-sftp</text>
-      <text x="16" y="82">alacritty_terminal</text>
-      <text x="16" y="102">serialport</text>
+  <g transform="translate(608 112)">
+    <rect width="264" height="156" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <text x="16" y="30" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" fill="#8b90a0" font-weight="600">终端与协议</text>
+    <line x1="16" y1="39" x2="248" y2="39" stroke="#23262f"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" fill="#e6e9ef">
+      <text x="16" y="66">russh · russh-sftp</text>
+      <text x="16" y="90">alacritty_terminal</text>
+      <text x="16" y="114">serialport · RFC 854</text>
+      <text x="16" y="138" fill="#6b7080" font-size="12">SOCKS5 · HTTP CONNECT</text>
     </g>
   </g>
 
-  <!-- 列 4: 数据与运行时 -->
-  <g transform="translate(888 110)">
-    <rect width="264" height="150" rx="10" fill="#0f1116" stroke="#23262f"/>
-    <text x="16" y="32" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="2" fill="#8b90a0" font-weight="600">数据与运行时</text>
-    <line x1="16" y1="40" x2="248" y2="40" stroke="#23262f"/>
-    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#e6e9ef">
-      <text x="16" y="62">rusqlite (SQLite)</text>
-      <text x="16" y="82">aes-gcm 加密</text>
-      <text x="16" y="102">tokio · smol</text>
-      <text x="16" y="122">rust-i18n</text>
+  <g transform="translate(888 112)">
+    <rect width="264" height="156" rx="10" fill="#0f1116" stroke="#23262f"/>
+    <text x="16" y="30" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" fill="#8b90a0" font-weight="600">引擎与数据</text>
+    <line x1="16" y1="39" x2="248" y2="39" stroke="#23262f"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" fill="#e6e9ef">
+      <text x="16" y="66">crabport-blocks · agent</text>
+      <text x="16" y="90">rusqlite · aes-gcm</text>
+      <text x="16" y="114">tokio · smol · rust-i18n</text>
+      <text x="16" y="138" fill="#6b7080" font-size="12">多源自动择优静默更新</text>
     </g>
   </g>
 </svg>

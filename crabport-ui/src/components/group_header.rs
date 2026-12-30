@@ -16,13 +16,45 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::Presence;
 use gpui_component::input::InputState;
 use rust_i18n::t;
 use std::rc::Rc;
 
 use crate::color::*;
 use crate::components::input::StyledInput;
-use crate::motion::{EASE_LINEAR, RADIUS_MD, RADIUS_SM, duration_fast, duration_moderate};
+use crate::motion::{
+    EASE_FLUID, EASE_LINEAR, RADIUS_MD, RADIUS_SM, duration_drawer, duration_fast, duration_slower,
+};
+
+/// Disclosure chevron driven by [`Presence`] so its 90° rotation stays
+/// synchronized with [`crate::components::list_row::collapsible_group_body`],
+/// reverses cleanly mid-flight, and never plays a spurious rotation on initial
+/// mount.
+#[derive(IntoElement)]
+struct AnimatedChevron {
+    id: ElementId,
+    expanded: bool,
+}
+
+impl RenderOnce for AnimatedChevron {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let duration = if self.expanded {
+            duration_drawer()
+        } else {
+            duration_slower()
+        };
+        let sample = Presence::new(self.id, self.expanded, duration, EASE_FLUID)
+            .sample(window, cx);
+        // Collapsed (`0.0`): -90° (points right). Expanded (`1.0`): 0° (points down).
+        let angle = -(1.0 - sample.progress) * std::f32::consts::FRAC_PI_2;
+        svg()
+            .path("icons/chevron-down.svg")
+            .size_3()
+            .text_color(rgb(text_muted()))
+            .with_transformation(Transformation::rotate(radians(angle)))
+    }
+}
 
 /// Render a collapsible group header.
 ///
@@ -68,10 +100,7 @@ pub fn group_header(
     let name: SharedString = name.into();
     let header_id = ElementId::Name(format!("{}-group-{}", id_prefix, group_id).into());
     let gid = group_id;
-    // Chevron animation ID encodes the collapsed state so toggling
-    // creates a fresh AnimationState and the rotation re-runs.
-    let chevron_anim_id =
-        ElementId::Name(format!("{}-group-chevron-{}-{}", id_prefix, gid, is_collapsed).into());
+    let chevron_id = ElementId::Name(format!("{}-group-chevron-{}", id_prefix, gid).into());
 
     div()
         .id(header_id.clone())
@@ -79,10 +108,11 @@ pub fn group_header(
         .flex_row()
         .items_center()
         .gap_2()
-        .px_3()
-        .py_1()
+        .px_2()
+        .py_1p5()
         .mt_2()
         .rounded(RADIUS_MD)
+        .cursor_pointer()
         // Pre-set the rest background so the transition registry has a
         // concrete `Some(bg)` to interpolate *from* on hover-in. Without
         // this the initial `to.bg` is `None` and the hover-in animation
@@ -112,29 +142,14 @@ pub fn group_header(
                 el.bg(rgb(bg_base()))
             }
         })
-        // Chevron: animates 90° rotation on collapse/expand. Hidden while
-        // renaming so the input has room and the row reads as an editor.
+        // Chevron: animates 90° rotation in sync with the group body's
+        // expand/collapse easing. Hidden while renaming so the input has
+        // room and the row reads as an editor.
         .when(!is_renaming, |el| {
-            el.child(
-                svg()
-                    .path("icons/chevron-down.svg")
-                    .size_3()
-                    .text_color(rgb(text_muted()))
-                    .with_animation(
-                        chevron_anim_id,
-                        Animation::new(duration_moderate()).with_easing(ease_in_out),
-                        move |this, delta| {
-                            // Collapsed: 0 -> -90° (points right).
-                            // Open: -90° -> 0° (points down).
-                            let angle = if is_collapsed {
-                                -delta * std::f32::consts::FRAC_PI_2
-                            } else {
-                                -(1.0 - delta) * std::f32::consts::FRAC_PI_2
-                            };
-                            this.with_transformation(Transformation::rotate(radians(angle)))
-                        },
-                    ),
-            )
+            el.child(AnimatedChevron {
+                id: chevron_id,
+                expanded: !is_collapsed,
+            })
         })
         // Icon: star for the virtual Favorites group, folder for real
         // groups. Hidden while renaming.
@@ -175,16 +190,22 @@ pub fn group_header(
         .when(!is_renaming, |el| {
             el.child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(text_primary()))
                     .child(name),
             )
         })
-        // Member count — hidden while renaming.
+        // Member count pill — hidden while renaming.
         .when(!is_renaming, |el| {
             el.child(
                 div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
                     .text_xs()
                     .text_color(rgb(text_muted()))
                     .child(t!("groups.member_count", count = member_count).to_string()),

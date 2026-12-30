@@ -9,13 +9,14 @@ use crabport_core::credential::GroupKind;
 
 use crate::app::CrabportApp;
 use crate::color::*;
-use crate::components::button::Button;
 use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
 use crate::components::dialog::AlertController;
-use crate::components::list_row::{favorite_star, interactive_row};
-use crate::motion::RADIUS_SM;
+use crate::components::list_row::{
+    card_action_button, favorite_star, interactive_card, mono_font,
+};
+use crate::motion::{RADIUS_MD, RADIUS_SM};
 use crate::views::collection::{GroupedListView, render_grouped_list};
 use crate::views::group_rename::{GroupRenameState, GroupRenameView};
 
@@ -102,7 +103,7 @@ pub struct SessionsView {
     // External data pushed in before each render.
     hosts: Vec<ConnectionHost>,
     form_state: Option<ConnectionFormState>,
-    app: Entity<CrabportApp>,
+    app: WeakEntity<CrabportApp>,
     // Global context menu host, used for the right-click menu on each row.
     context_menu: Option<Entity<ContextMenuController>>,
     // Global alert dialog host, used for the delete-confirmation prompt.
@@ -127,7 +128,7 @@ pub struct SessionsView {
 }
 
 impl SessionsView {
-    pub fn new(app: Entity<CrabportApp>) -> Self {
+    pub fn new(app: WeakEntity<CrabportApp>) -> Self {
         Self {
             hovered_host_id: None,
             context_menu_host_id: None,
@@ -195,8 +196,8 @@ impl GroupRenameView for SessionsView {
         &mut self.group_rename
     }
 
-    fn app_entity(&self) -> &Entity<CrabportApp> {
-        &self.app
+    fn app_entity(&self) -> Option<Entity<CrabportApp>> {
+        self.app.upgrade()
     }
 }
 
@@ -207,12 +208,15 @@ impl GroupedListView for SessionsView {
     const MENU_NS: &'static str = "hosts";
     const GROUP_KIND: GroupKind = GroupKind::Host;
     const ROW_HEIGHT: f32 = 62.0;
+    const CARD_MIN_WIDTH: f32 = 240.0;
+    const CARD_MAX_WIDTH: f32 = 360.0;
     const SKIP_EMPTY_GROUPS: bool = false;
     const WRAP_SECTIONS: bool = false;
     const TITLE_KEY: &'static str = "sidebar.sessions";
     const NEW_BUTTON_ID: &'static str = "hosts-new-btn";
     const NEW_BUTTON_KEY: &'static str = "sessions.new_button";
     const EMPTY_KEY: &'static str = "sessions.empty";
+    const FORM_DIALOG_ID: &'static str = "conn-form-dialog";
 
     fn items(&self) -> &[ConnectionHost] {
         &self.hosts
@@ -225,6 +229,11 @@ impl GroupedListView for SessionsView {
     }
     fn item_favorite(item: &ConnectionHost) -> bool {
         item.favorite
+    }
+    fn cmp_ungrouped(a: &ConnectionHost, b: &ConnectionHost) -> std::cmp::Ordering {
+        b.last_login
+            .cmp(&a.last_login)
+            .then_with(|| a.id.cmp(&b.id))
     }
 
     fn context_menu_handle(&self) -> Option<Entity<ContextMenuController>> {
@@ -240,17 +249,22 @@ impl GroupedListView for SessionsView {
     fn render_header_actions(&self, _cx: &mut Context<Self>) -> Vec<AnyElement> {
         let on_import = self.on_import.clone();
         vec![
-            Button::new("hosts-import-ssh-btn")
-                .icon("icons/download.svg")
-                .w_auto()
-                .px_2()
-                .child(t!("sessions.import_ssh").to_string())
-                .on_click(move |_event, window, cx| {
+            crate::views::collection::header_action_button(
+                "hosts-import-ssh-btn",
+                "icons/download.svg",
+                t!("sessions.import_ssh").to_string(),
+                crate::views::collection::HeaderButtonKind::Secondary,
+                move |_event, window, cx| {
                     if let Some(callback) = on_import.as_ref() {
                         callback(window, cx);
                     }
-                })
-                .into_any_element(),
+                },
+            )
+            .pop_origin_to(
+                "ssh-import-dialog",
+                gpui_animation::preset::pop::PopTarget::Center,
+            )
+            .into_any_element(),
         ]
     }
 
@@ -276,6 +290,9 @@ impl GroupedListView for SessionsView {
         let on_edit = self.on_edit.clone();
         let on_clone = self.on_clone.clone();
         let on_remove = self.on_remove.clone();
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
         host_row(
             host,
             is_favorite_copy,
@@ -284,7 +301,7 @@ impl GroupedListView for SessionsView {
             cx.entity().downgrade(),
             self.context_menu.clone(),
             self.alert_controller.clone(),
-            self.app.clone(),
+            app,
             self.on_connect.clone(),
             self.on_sftp_connect.clone(),
             move |w, cx| {
@@ -307,9 +324,10 @@ impl GroupedListView for SessionsView {
     }
 
     fn render_overlay(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        let app = self.app.upgrade()?;
         self.form_state
             .as_ref()
-            .map(|state| ConnectionFormView::new(state, self.app.clone()).into_any_element())
+            .map(|state| ConnectionFormView::new(state, app).into_any_element())
     }
 }
 
@@ -361,60 +379,19 @@ fn host_row(
 
     let on_connect_for_dblclick = on_connect.clone();
 
-    // Kind badge label + accent color. Serial uses "R" (serial port)
-    // rather than "S" so it doesn't collide with SSH at a single glance.
-    let (kind_letter, kind_color) = match host.kind {
-        ConnectionKind::SSH => ("S", kind_ssh_color()),
-        ConnectionKind::Telnet => ("T", kind_telnet_color()),
-        ConnectionKind::Serial => ("R", kind_serial_color()),
+    // Protocol icon, label, and accent tint.
+    let (kind_icon, kind_label, kind_color) = match host.kind {
+        ConnectionKind::SSH => ("icons/square-terminal.svg", "SSH", kind_ssh_color()),
+        ConnectionKind::Telnet => ("icons/server.svg", "Telnet", kind_telnet_color()),
+        ConnectionKind::Serial => ("icons/cpu.svg", "Serial", kind_serial_color()),
     };
 
-    // Host info (kind badge + name + address)
-    let info = div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .min_w_0()
-        .flex_1()
-        // Kind badge (single letter, color-coded)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_5()
-                .rounded(RADIUS_SM)
-                .bg(rgba((kind_color << 8) | 0x22))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(kind_color))
-                .child(kind_letter.to_string()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(text_primary()))
-                        .child(host.name.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .child(format!("{}@{}:{}", host.username, host.host, host.port)),
-                ),
-        )
-        .into_any_element();
+    let on_edit_rc = Rc::new(on_edit);
 
     let star = favorite_star(
         "host",
         host_id,
+        is_favorite_copy,
         host_favorite,
         is_highlighted || host_favorite,
         {
@@ -428,9 +405,137 @@ fn host_row(
     )
     .into_any_element();
 
-    interactive_row(
+    let edit_quick_btn = card_action_button(
+        ElementId::Name(
+            format!(
+                "host-edit-{}{}",
+                host_id,
+                if is_favorite_copy { "-fav" } else { "" }
+            )
+            .into(),
+        ),
+        "icons/square-pen.svg",
+        is_highlighted,
+        term_blue(),
+        Some("conn-form-dialog"),
+        {
+            let on_edit = on_edit_rc.clone();
+            move |w, cx| on_edit(w, cx)
+        },
+    )
+    .into_any_element();
+
+    let sftp_quick_btn: Option<AnyElement> = (host_kind == ConnectionKind::SSH).then(|| {
+        let on_sftp = on_sftp_connect.clone();
+        card_action_button(
+            ElementId::Name(
+                format!(
+                    "host-sftp-{}{}",
+                    host_id,
+                    if is_favorite_copy { "-fav" } else { "" }
+                )
+                .into(),
+            ),
+            "icons/folder.svg",
+            is_highlighted,
+            term_cyan(),
+            None,
+            move |w, cx| {
+                if let Some(ref cb) = on_sftp {
+                    cb(host_id, w, cx);
+                }
+            },
+        )
+        .into_any_element()
+    });
+
+    let address_text = match host.kind {
+        ConnectionKind::Serial => host.host.clone(),
+        _ if host.username.is_empty() => format!("{}:{}", host.host, host.port),
+        _ => format!("{}@{}:{}", host.username, host.host, host.port),
+    };
+
+    // Termius-style card top row: protocol icon tile + host title & kind tag + actions.
+    let header_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2p5()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size_8()
+                .rounded(RADIUS_MD)
+                .bg(rgba((kind_color << 8) | 0x16))
+                .border_1()
+                .border_color(rgba((kind_color << 8) | 0x30))
+                .child(svg().path(kind_icon).size_4().text_color(rgb(kind_color))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(text_primary()))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(host.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(kind_color))
+                        .opacity(0.85)
+                        .child(kind_label),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .flex_shrink_0()
+                .children(sftp_quick_btn)
+                .child(edit_quick_btn)
+                .child(star),
+        )
+        .into_any_element();
+
+    // Recessed monospace endpoint strip.
+    let endpoint_row = div()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded(RADIUS_SM)
+        .bg(rgb(bg_base()))
+        .border_1()
+        .border_color(rgb(border()))
+        .font_family(mono_font())
+        .text_xs()
+        .text_color(rgb(text_muted()))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
+        .child(address_text)
+        .into_any_element();
+
+    interactive_card(
         row_id,
         is_highlighted,
+        kind_color,
         entity.clone(),
         (host_id, is_favorite_copy),
         |view| &mut view.hovered_host_id,
@@ -445,7 +550,7 @@ fn host_row(
             // only), Favorite, Edit, Delete. Also record which row
             // triggered the menu so it stays highlighted while it's open.
             .on_mouse_down(MouseButton::Right, {
-                let on_edit = Rc::new(on_edit);
+                let on_edit = on_edit_rc;
                 let on_clone = Rc::new(on_clone);
                 let on_remove = Rc::new(on_remove);
                 move |event, _w, cx| {
@@ -520,6 +625,10 @@ fn host_row(
                         items.push(ContextMenuItem::new(t!("hosts.edit").to_string(), {
                             let on_edit = on_edit.clone();
                             move |w, cx| {
+                                gpui_animation::preset::pop::record_pop_origin(
+                                    "conn-form-dialog",
+                                    pos,
+                                );
                                 on_edit(w, cx);
                             }
                         }));
@@ -529,6 +638,11 @@ fn host_row(
                         items.push(ContextMenuItem::new(t!("hosts.clone").to_string(), {
                             let on_clone = on_clone.clone();
                             move |w, cx| {
+                                gpui_animation::preset::pop::record_pop_origin_to(
+                                    "conn-form-dialog",
+                                    pos,
+                                    gpui_animation::preset::pop::PopTarget::Center,
+                                );
                                 on_clone(w, cx);
                             }
                         }));
@@ -571,6 +685,6 @@ fn host_row(
                 }
             })
         },
-        vec![info, star],
+        vec![header_row, endpoint_row],
     )
 }

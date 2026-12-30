@@ -2,10 +2,11 @@
 name = "crabport-ssh"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 crabport-terminal = { path = "../crabport-terminal" }
-crabport-sftp = { version = "0.1.0", path = "../crabport-sftp" }
+crabport-sftp = { path = "../crabport-sftp" }
 crabport-core = { path = "../crabport-core" }
 crabport-proxy = { path = "../crabport-proxy" }
 crabport-tunnel = { path = "../crabport-tunnel" }
@@ -13,6 +14,8 @@ russh = "0.45"
 secrecy = "0.10"
 zeroize = "1"
 async-broadcast = "0.7"
+# `BackendEvent::Data` payload type (see crabport-terminal).
+bytes = "1"
 async-channel = "2.5"
 tokio = { version = "1", features = ["rt", "net", "macros", "io-util", "time"] }
 async-trait = "0.1"

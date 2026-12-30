@@ -527,8 +527,14 @@ impl SshBackend {
                     msg = channel.wait() => {
                         match msg {
                             Some(ChannelMsg::Data { data }) => {
+                                // russh hands out its own `CryptoVec`, which
+                                // cannot be adopted by `Bytes`; copy it into
+                                // one shared buffer here (the broadcast clones
+                                // per subscriber are then refcount bumps).
                                 let _ = event_tx2
-                                    .broadcast(BackendEvent::Data(data.to_vec()))
+                                    .broadcast(BackendEvent::Data(
+                                        bytes::Bytes::copy_from_slice(&data),
+                                    ))
                                     .await;
                             }
                             Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
@@ -731,8 +737,14 @@ impl SshBackend {
                     msg = channel.wait() => {
                         match msg {
                             Some(ChannelMsg::Data { data }) => {
+                                // russh hands out its own `CryptoVec`, which
+                                // cannot be adopted by `Bytes`; copy it into
+                                // one shared buffer here (the broadcast clones
+                                // per subscriber are then refcount bumps).
                                 let _ = event_tx2
-                                    .broadcast(BackendEvent::Data(data.to_vec()))
+                                    .broadcast(BackendEvent::Data(
+                                        bytes::Bytes::copy_from_slice(&data),
+                                    ))
                                     .await;
                             }
                             Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
@@ -816,6 +828,7 @@ impl SshBackend {
             handle: self.handle.clone(),
             sftp_session: self.sftp_session.clone(),
             event_tx: Some(self.event_tx.clone()),
+            control: None,
         };
         crate::transfer::sftp_download_impl(&backend, remote_path, local_path).await
     }
@@ -830,6 +843,7 @@ impl SshBackend {
             handle: self.handle.clone(),
             sftp_session: self.sftp_session.clone(),
             event_tx: Some(self.event_tx.clone()),
+            control: None,
         };
         crate::transfer::sftp_upload_impl(&backend, local_path, remote_path).await
     }
@@ -861,6 +875,23 @@ impl SshBackend {
         let join = TOKIO.spawn(future);
         let abort = join.abort_handle();
         self.transfer_tasks.lock().push(abort);
+    }
+
+    /// Build the borrowed transfer handle for one SFTP operation.
+    ///
+    /// `control` carries the user's pause/cancel intent plus the live
+    /// byte/stage mirror; `None` for operations the UI doesn't expose controls
+    /// for (delete / rename / mkdir / edit), which have no streaming loop.
+    pub(crate) fn sftp_transfer_handle(
+        &self,
+        control: Option<Arc<crabport_sftp::TransferControl>>,
+    ) -> crate::transfer::SftpTransferHandle {
+        crate::transfer::SftpTransferHandle {
+            handle: self.handle.clone(),
+            sftp_session: self.sftp_session.clone(),
+            event_tx: Some(self.event_tx.clone()),
+            control,
+        }
     }
 }
 

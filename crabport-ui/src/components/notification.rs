@@ -39,7 +39,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 
 use crate::color::*;
-use crate::motion::{EASE_OUT, RADIUS_MD, RADIUS_XS};
+use crate::motion::{RADIUS_MD, RADIUS_XS, SPRING_POPOVER};
 
 // ---------------------------------------------------------------------------
 // NotificationLevel
@@ -207,7 +207,7 @@ const DEFAULT_DURATION: Duration = Duration::from_secs(4);
 
 /// How long the dismiss animation runs before the entry is dropped. Should
 /// match the `transition_when_else` duration used in `render_notification`.
-const NOTIFICATION_DISMISS_MS: u64 = 300;
+const NOTIFICATION_DISMISS_MS: u64 = 160;
 
 // ---------------------------------------------------------------------------
 // NotificationController — global host
@@ -301,6 +301,27 @@ impl NotificationController {
             })
             .detach();
         }
+    }
+
+    /// Update an existing open toast with the same non-empty `id` in place
+    /// (preserving its entrance state without flickering), or show it as a new
+    /// toast if no matching open entry exists.
+    pub fn upsert(&mut self, notification: Notification, cx: &mut Context<Self>) {
+        if !notification.id.is_empty()
+            && let Some(entry) = self
+                .entries
+                .iter_mut()
+                .rev()
+                .find(|e| e.open && e.notification.id == notification.id)
+        {
+            entry.notification = notification;
+            // Clear cached height so the card resizes smoothly if the updated
+            // message wraps to a different line count.
+            entry.measured_height.set(0.0);
+            cx.notify();
+            return;
+        }
+        self.show(notification, cx);
     }
 
     /// Begin the dismiss animation for the toast matching `slot` (the
@@ -548,7 +569,7 @@ fn render_notification_card(
         .transition_when_else(
             open,
             Duration::from_millis(NOTIFICATION_DISMISS_MS),
-            EASE_OUT,
+            SPRING_POPOVER,
             // Pin the measured height while open so the dismiss leg has a
             // definite start value to interpolate from (auto → 0 would snap).
             move |el| {

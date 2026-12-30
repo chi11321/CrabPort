@@ -1,10 +1,11 @@
 use crate::color::*;
 use crate::motion::{
-    EASE_STANDARD, RADIUS_MD, RADIUS_XS, duration_fast, duration_moderate, duration_slow,
+    EASE_STANDARD, RADIUS_MD, RADIUS_XS, SPRING_POPOVER, duration_fast, duration_moderate,
+    duration_slower,
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
-use gpui_component::scroll::ScrollableElement;
+use crate::components::scroll::ScrollView;
 use rust_i18n::t;
 use std::cell::Cell;
 use std::f32::consts::PI;
@@ -295,24 +296,40 @@ impl RenderOnce for Dropdown {
                 },
             );
 
+        let trigger_border = if is_open {
+            input_border_focused()
+        } else {
+            input_border()
+        };
         let trigger = div()
-            .id(trigger_id)
+            .id(trigger_id.clone())
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
+            .gap_2()
             .w_full()
-            .when_else(compact, |el| el.h_6(), |el| el.h_9())
-            .px_3()
+            .when_else(compact, |el| el.h_6().px_2(), |el| el.h_8().px_3())
             .rounded(RADIUS_MD)
             .bg(rgb(if disabled {
                 input_bg_disabled()
             } else {
-                bg_base()
+                input_bg()
             }))
             .border_1()
-            .border_color(rgb(border()))
+            .border_color(rgb(trigger_border))
+            .when(!disabled, |el| el.cursor_pointer())
             .when(disabled, |el| el.opacity(0.5))
+            .with_transition(trigger_id)
+            .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+                if disabled || is_open {
+                    el
+                } else if *hovered {
+                    el.border_color(rgb(input_border_hover()))
+                } else {
+                    el.border_color(rgb(input_border()))
+                }
+            })
             .child(
                 div()
                     .flex_1()
@@ -588,8 +605,8 @@ impl RenderOnce for Dropdown {
             .with_transition(menu_id)
             .transition_when_else(
                 is_open,
-                duration_slow(),
-                EASE_STANDARD,
+                duration_slower(),
+                SPRING_POPOVER,
                 move |state| state.h(menu_h).opacity(1.),
                 move |state| state.h(px(0.)).opacity(0.),
             )
@@ -600,11 +617,9 @@ impl RenderOnce for Dropdown {
             .when_some(search_el, |el, s| el.child(s))
             // Scrollable item body. Only this region scrolls.
             .child(
-                div()
-                    .id(ElementId::Name(format!("{id_str}-scroll").into()))
+                ScrollView::new(ElementId::Name(format!("{id_str}-scroll").into()))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
                     .child(
                         div()
                             .flex()

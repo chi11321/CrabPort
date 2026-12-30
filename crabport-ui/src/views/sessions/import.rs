@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_animation::animation::TransitionExt;
 use gpui_component::input::InputState;
-use gpui_component::scroll::ScrollableElement as _;
+use crate::components::scroll::ScrollView;
 use rust_i18n::t;
 
 use crabport_core::credential::{HostEntry, HostKind};
@@ -19,11 +20,14 @@ use crabport_ssh::{PrivateKeyFileStatus, inspect_private_key_file, validate_priv
 use crate::app::CrabportApp;
 use crate::color::*;
 use crate::components::button::Button;
-use crate::components::form::{form_dialog, form_title};
+use crate::components::form::pop_form_dialog;
 use crate::components::input::StyledPasswordInput;
-use crate::components::overlay::render_overlay;
-use crate::components::switch::Switch;
-use crate::motion::RADIUS_SM;
+use crate::components::list_row::mono_font;
+use crate::components::segmented_control::{Segment, SegmentedControl};
+use crate::motion::{
+    EASE_LINEAR, EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPRING_TACTILE, duration_base,
+    duration_fast, duration_moderate,
+};
 
 /// Result passed from the validated preview to the transactional importer.
 pub struct SshImportOutput {
@@ -133,6 +137,15 @@ pub struct SshImportPassphrase {
     pub error: Option<SharedString>,
 }
 
+/// Filter tab for the left-hand host list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ImportFilter {
+    #[default]
+    All,
+    Ready,
+    Blocked,
+}
+
 /// Mutable state for the OpenSSH import preview overlay.
 #[derive(Clone)]
 pub struct SshImportState {
@@ -148,6 +161,10 @@ pub struct SshImportState {
     pub skipped_patterns: Vec<String>,
     /// Dialog-level validation error.
     pub error: Option<SharedString>,
+    /// Currently inspected row index in the master-detail view.
+    pub focused_index: usize,
+    /// Active list filter (`All` / `Ready` / `Blocked`).
+    pub filter: ImportFilter,
     /// Saved hosts used for conflict and existing jump-chain resolution.
     existing_hosts: Vec<HostEntry>,
 }
@@ -271,10 +288,44 @@ impl SshImportState {
             passphrases,
             skipped_patterns: scan.skipped_patterns,
             error: None,
+            focused_index: 0,
+            filter: ImportFilter::All,
             existing_hosts,
         };
         state.recompute_dependencies();
+        state.focused_index = state
+            .rows
+            .iter()
+            .position(|r| r.can_select())
+            .unwrap_or(0);
         state
+    }
+
+    /// Update the active list filter and snap `focused_index` to a visible row.
+    pub fn set_filter(&mut self, filter: ImportFilter) {
+        self.filter = filter;
+        let visible = self.visible_indices();
+        if !visible.contains(&self.focused_index)
+            && let Some(&first) = visible.first()
+        {
+            self.focused_index = first;
+        }
+    }
+
+    /// Indices into `self.rows` matching the active [`Self::filter`].
+    fn visible_indices(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let keep = match self.filter {
+                    ImportFilter::All => true,
+                    ImportFilter::Ready => !row.has_blocker(),
+                    ImportFilter::Blocked => row.has_blocker(),
+                };
+                keep.then_some(i)
+            })
+            .collect()
     }
 
     /// Toggle one candidate, treating a selected name conflict as an update.
@@ -682,314 +733,901 @@ impl SshImportView {
 }
 
 impl RenderOnce for SshImportView {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let open = self.state.open;
         let app = self.app.clone();
-        render_overlay(
-            ElementId::Name("ssh-import-overlay".into()),
-            self.state.open,
-            Some(std::rc::Rc::new(move |_window, cx| {
-                app.update(cx, |app, cx| app.close_ssh_import(cx));
-            })),
-            render_dialog(self.state, self.app),
-        )
+        let viewport = Bounds::new(point(px(0.0), px(0.0)), window.viewport_size());
+        let overlay_id = ElementId::Name("ssh-import-overlay".into());
+
+        // Mounted on `app-root` (full window), so `viewport` matches the
+        // overlay's own coordinate space on frame 1 with zero offset drift.
+        div()
+            .id(overlay_id.clone())
+            .absolute()
+            .size_full()
+            .top_0()
+            .left_0()
+            .bg(rgba(0x00000000))
+            .when(open, |el| {
+                el.occlude().on_click(move |_e, _w, cx| {
+                    app.update(cx, |app, cx| app.close_ssh_import(cx));
+                })
+            })
+            .with_transition(overlay_id)
+            .transition_when_else(
+                open,
+                duration_base(),
+                EASE_LINEAR,
+                |el| el.bg(rgba(0x0000002E)),
+                |el| el.bg(rgba(0x00000000)),
+            )
+            .child(render_dialog(self.state, self.app, viewport))
     }
 }
 
-/// Render the fixed header, scrollable preview, and transaction footer.
-fn render_dialog(state: SshImportState, app: Entity<CrabportApp>) -> impl IntoElement {
-    let selected_count = state.selected_count();
-    let total_count = state.rows.len();
-    let can_submit = state.can_submit();
-    let config_path = state.config_path.to_string_lossy().into_owned();
-
-    form_dialog("ssh-import-dialog", state.open, 760.0, |dialog| {
-        dialog.max_h(px(680.0)).overflow_hidden()
-    })
-    .child(
-        div()
-            .px_6()
-            .pt_6()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(form_title(t!("ssh_import.title").to_string()))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(text_muted()))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(config_path),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div().text_sm().text_color(rgb(text_muted())).child(
-                            t!(
-                                "ssh_import.selection_summary",
-                                selected = selected_count,
-                                total = total_count
-                            )
-                            .to_string(),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("ssh-import-select-all")
-                                    .icon("icons/circle-check.svg")
-                                    .w_auto()
-                                    .px_2()
-                                    .child(t!("ssh_import.select_all").to_string())
-                                    .on_click({
-                                        let app = app.clone();
-                                        move |_event, _window, cx| {
-                                            app.update(cx, |app, cx| {
-                                                if let Some(state) = app.ssh_import.as_mut() {
-                                                    state.select_all_new();
-                                                    cx.notify();
-                                                }
-                                            });
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("ssh-import-clear")
-                                    .w_auto()
-                                    .px_2()
-                                    .child(t!("ssh_import.clear").to_string())
-                                    .on_click({
-                                        let app = app.clone();
-                                        move |_event, _window, cx| {
-                                            app.update(cx, |app, cx| {
-                                                if let Some(state) = app.ssh_import.as_mut() {
-                                                    state.clear_selection();
-                                                    cx.notify();
-                                                }
-                                            });
-                                        }
-                                    }),
-                            ),
-                    ),
-            ),
-    )
-    .child(div().h_px().bg(rgb(border())).mx_6())
-    .child(
-        div()
-            .id("ssh-import-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .child(
-                div()
-                    .px_6()
-                    .py_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .children(
-                        state
-                            .rows
-                            .iter()
-                            .enumerate()
-                            .map(|(index, row)| render_candidate_row(index, row, app.clone())),
-                    )
-                    .children(render_passphrase_fields(&state))
-                    .when(!state.skipped_patterns.is_empty(), |element| {
-                        element.child(
-                            div().text_xs().text_color(rgb(text_muted())).child(
-                                t!(
-                                    "ssh_import.skipped_patterns",
-                                    count = state.skipped_patterns.len()
-                                )
-                                .to_string(),
-                            ),
-                        )
-                    })
-                    .when_some(state.error.clone(), |element, error| {
-                        element.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_sm()
-                                .text_color(rgb(term_red()))
-                                .child(svg().path("icons/circle-alert.svg").size_4().flex_none())
-                                .child(error),
-                        )
-                    }),
-            ),
-    )
-    .child(div().h_px().bg(rgb(border())).mx_6())
-    .child(
-        div()
-            .px_6()
-            .pb_6()
-            .flex()
-            .justify_end()
-            .gap_3()
-            .child(
-                Button::new("ssh-import-cancel")
-                    .centered(true)
-                    .child(t!("ssh_import.cancel").to_string())
-                    .on_click({
-                        let app = app.clone();
-                        move |_event, _window, cx| {
-                            app.update(cx, |app, cx| app.close_ssh_import(cx));
-                        }
-                    }),
-            )
-            .child(
-                Button::new("ssh-import-confirm")
-                    .primary()
-                    .centered(true)
-                    .disabled(!can_submit)
-                    .child(t!("ssh_import.import").to_string())
-                    .on_click(move |_event, window, cx| {
-                        app.update(cx, |app, cx| app.perform_ssh_import(window, cx));
-                    }),
-            ),
-    )
+/// Shorten paths under the user's home directory (`~/.ssh/...`) so file paths
+/// stay readable inside compact dialog rows without losing the filename.
+fn display_path(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rel.display());
+    }
+    path.to_string_lossy().into_owned()
 }
 
-/// Render one candidate with selection, connection details, and diagnostics.
-fn render_candidate_row(
-    index: usize,
-    row: &SshImportPreviewRow,
-    app: Entity<CrabportApp>,
-) -> AnyElement {
-    let status = if row.has_blocker() {
-        t!("ssh_import.status_blocked").to_string()
-    } else if !row.selected {
-        t!("ssh_import.status_skip").to_string()
-    } else if row.existing_host_id.is_some() {
-        t!("ssh_import.status_update").to_string()
+/// Compact 16×16 animated checkbox: smooth fill/border cross-fade paired with
+/// a tactile spring pop-in/out on the checkmark icon.
+fn row_checkbox(index: usize, checked: bool, disabled: bool) -> impl IntoElement {
+    let is_on = checked && !disabled;
+    let box_id = ElementId::Name(format!("ssh-import-cb-box-{index}").into());
+    let mark_id = ElementId::Name(format!("ssh-import-cb-mark-{index}").into());
+
+    let rest_bg = if disabled {
+        input_bg_disabled()
     } else {
-        t!("ssh_import.status_create").to_string()
+        input_bg()
     };
-    let status_color = if row.has_blocker() {
-        term_red()
-    } else if !row.selected {
-        text_muted()
-    } else if row.existing_host_id.is_some() {
-        term_yellow()
-    } else {
-        term_green()
-    };
-    let address = format!(
-        "{}@{}:{}",
-        row.candidate.username, row.candidate.host, row.candidate.port
-    );
-    let key_path = row
-        .candidate
-        .identity_file()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| t!("ssh_import.no_key").to_string());
-    let jump = row
-        .candidate
-        .proxy_jump
-        .is_empty()
-        .then(|| t!("ssh_import.direct").to_string())
-        .unwrap_or_else(|| row.candidate.proxy_jump.join(" -> "));
-    let diagnostics = row_diagnostics(row);
+    let on_bg = btn_primary_bg();
+    let rest_border = input_border();
+
+    let mark = div()
+        .id(mark_id.clone())
+        .relative()
+        .size(if is_on { px(11.0) } else { px(4.0) })
+        .opacity(if is_on { 1.0 } else { 0.0 })
+        .top(if is_on { px(0.0) } else { px(1.5) })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            svg()
+                .path("icons/check.svg")
+                .size_full()
+                .text_color(rgb(0xffffff)),
+        )
+        .with_transition(mark_id)
+        .transition_when_else(
+            is_on,
+            duration_moderate(),
+            SPRING_TACTILE,
+            |el| el.size(px(11.0)).opacity(1.0).translate_y(px(0.0)),
+            |el| el.size(px(4.0)).opacity(0.0).translate_y(px(1.5)),
+        );
 
     div()
-        .id(ElementId::Name(
-            format!("ssh-import-candidate-{index}").into(),
-        ))
-        .flex()
-        .items_start()
-        .gap_3()
-        .p_3()
+        .id(box_id.clone())
+        .size(px(16.0))
+        .flex_shrink_0()
         .rounded(RADIUS_SM)
         .border_1()
-        .border_color(rgb(border()))
-        .bg(rgb(surface_active()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(if is_on { on_bg } else { rest_bg }))
+        .border_color(rgb(if is_on { on_bg } else { rest_border }))
+        .when(disabled, |d| d.opacity(0.4))
+        .with_transition(box_id)
+        .transition_when_else(
+            is_on,
+            duration_fast(),
+            EASE_STANDARD,
+            move |el| el.bg(rgb(on_bg)).border_color(rgb(on_bg)),
+            move |el| el.bg(rgb(rest_bg)).border_color(rgb(rest_border)),
+        )
+        .child(mark)
+}
+
+/// One aligned property row inside the right-hand Connection Inspector card.
+fn spec_row(label: String, value: impl IntoElement, divider_top: bool) -> Div {
+    div()
+        .w_full()
+        .px_4()
+        .py_3()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .when(divider_top, |el| el.border_t_1().border_color(rgb(border())))
         .child(
-            Switch::new(ElementId::Name(format!("ssh-import-switch-{index}").into()))
-                .checked(row.selected)
-                .disabled(!row.can_select())
-                .on_change(move |selected, _window, cx| {
-                    app.update(cx, |app, cx| {
-                        if let Some(state) = app.ssh_import.as_mut() {
-                            state.set_selected(index, *selected);
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(rgb(text_muted()))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .justify_end()
+                .child(value),
+        )
+}
+
+/// Render the Master-Detail OpenSSH Import Sheet (pop-origin from Import button to center).
+fn render_dialog(
+    state: SshImportState,
+    app: Entity<CrabportApp>,
+    viewport: Bounds<Pixels>,
+) -> impl IntoElement {
+    let selected_count = state.selected_count();
+    let total_count = state.rows.len();
+    let ready_count = state.rows.iter().filter(|r| !r.has_blocker()).count();
+    let blocked_count = total_count.saturating_sub(ready_count);
+    let can_submit = state.can_submit();
+    let config_path = display_path(&state.config_path);
+    let visible_indices = state.visible_indices();
+    let focused_row = state
+        .rows
+        .get(state.focused_index)
+        .map(|row| (state.focused_index, row));
+
+    let import_btn_label = if selected_count > 0 {
+        format!("{} ({})", t!("ssh_import.import"), selected_count)
+    } else {
+        t!("ssh_import.import").to_string()
+    };
+
+    let active_filter_idx = match state.filter {
+        ImportFilter::All => 0,
+        ImportFilter::Ready => 1,
+        ImportFilter::Blocked => 2,
+    };
+
+    let filter_control = {
+        let app_all = app.clone();
+        let app_ready = app.clone();
+        let app_blocked = app.clone();
+        SegmentedControl::new("ssh-import-filter")
+            .active(active_filter_idx)
+            .segment(
+                Segment::new(t!("ssh_import.filter_all").to_string()).on_select(move |_w, cx| {
+                    app_all.update(cx, |app, cx| {
+                        if let Some(s) = app.ssh_import.as_mut() {
+                            s.set_filter(ImportFilter::All);
                             cx.notify();
                         }
                     });
                 }),
+            )
+            .segment(
+                Segment::new(t!("ssh_import.filter_ready").to_string()).on_select(move |_w, cx| {
+                    app_ready.update(cx, |app, cx| {
+                        if let Some(s) = app.ssh_import.as_mut() {
+                            s.set_filter(ImportFilter::Ready);
+                            cx.notify();
+                        }
+                    });
+                }),
+            )
+            .segment(
+                Segment::new(t!("ssh_import.filter_blocked").to_string()).on_select(
+                    move |_w, cx| {
+                        app_blocked.update(cx, |app, cx| {
+                            if let Some(s) = app.ssh_import.as_mut() {
+                                s.set_filter(ImportFilter::Blocked);
+                                cx.notify();
+                            }
+                        });
+                    },
+                ),
+            )
+    };
+
+    pop_form_dialog(
+        "ssh-import-dialog",
+        state.open,
+        viewport,
+        size(px(720.0), px(496.0)),
+        |dialog| {
+            dialog
+                .gap_0()
+                .rounded(px(12.0))
+                .border_color(rgb(border()))
+                .overflow_hidden()
+        },
+    )
+    // --- Header: spacious title + quiet path + optional filter ---
+    .child(
+        div()
+            .px_6()
+            .py_4()
+            .border_b_1()
+            .border_color(rgb(border()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(text_primary()))
+                            .child(t!("ssh_import.title").to_string()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(mono_font())
+                            .text_xs()
+                            .text_color(rgb(text_muted()))
+                            .child(config_path),
+                    ),
+            )
+            .when(blocked_count > 0 && ready_count > 0, |el| {
+                el.child(div().flex_shrink_0().w(px(210.0)).child(filter_control))
+            }),
+    )
+    // --- Master-Detail split body ---
+    .child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            // Left Master pane: airy, uncluttered host list
+            .child(
+                div()
+                    .w(px(256.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .border_r_1()
+                    .border_color(rgb(border()))
+                    .flex()
+                    .flex_col()
+                    // Quiet count + compact bulk toggles (plenty of breathing room)
+                    .child(
+                        div()
+                            .px_3p5()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(border()))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family(mono_font())
+                                    .text_xs()
+                                    .text_color(rgb(text_muted()))
+                                    .child(format!("{selected_count} / {total_count}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("ssh-import-select-all")
+                                            .ghost()
+                                            .w_auto()
+                                            .h_6()
+                                            .px_2()
+                                            .text_xs()
+                                            .child(t!("ssh_import.select_all_short").to_string())
+                                            .on_click({
+                                                let app = app.clone();
+                                                move |_event, _window, cx| {
+                                                    app.update(cx, |app, cx| {
+                                                        if let Some(state) =
+                                                            app.ssh_import.as_mut()
+                                                        {
+                                                            state.select_all_new();
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("ssh-import-clear")
+                                            .ghost()
+                                            .w_auto()
+                                            .h_6()
+                                            .px_2()
+                                            .text_xs()
+                                            .child(t!("ssh_import.clear_short").to_string())
+                                            .on_click({
+                                                let app = app.clone();
+                                                move |_event, _window, cx| {
+                                                    app.update(cx, |app, cx| {
+                                                        if let Some(state) =
+                                                            app.ssh_import.as_mut()
+                                                        {
+                                                            state.clear_selection();
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }
+                                            }),
+                                    ),
+                            ),
+                    )
+                    // Scrollable host rows
+                    .child(
+                        ScrollView::new("ssh-import-list-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .content_style(|d| d.p_2p5().flex().flex_col().gap_1())
+                            .when_else(
+                                visible_indices.is_empty(),
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .py_10()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .text_color(rgb(text_muted()))
+                                            .child(t!("ssh_import.empty_filter").to_string()),
+                                    )
+                                },
+                                |el| {
+                                    el.children(visible_indices.into_iter().map(|index| {
+                                        let row = &state.rows[index];
+                                        let is_focused = index == state.focused_index;
+                                        render_master_row(index, row, is_focused, app.clone())
+                                    }))
+                                },
+                            ),
+                    ),
+            )
+            // Right Detail pane: uncluttered Connection Inspector + Passphrases
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(rgb(bg_tab_bar()))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        ScrollView::new("ssh-import-detail-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .content_style(|d| d.px_6().py_5().flex().flex_col().gap_5())
+                            .when_some(focused_row, |el, (idx, row)| {
+                                el.child(render_inspector(idx, row, app.clone()))
+                            })
+                            .when_some(render_passphrase_section(&state), |el, section| {
+                                el.child(section)
+                            }),
+                    ),
+            ),
+    )
+    // --- Footer: summary or error on left + cancel / import on right ---
+    .child(
+        div()
+            .px_6()
+            .py_3p5()
+            .border_t_1()
+            .border_color(rgb(border()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when_else(
+                        state.error.is_some(),
+                        |el| {
+                            let error = state.error.clone().unwrap_or_default();
+                            el.flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(rgb(term_red()))
+                                .child(
+                                    svg()
+                                        .path("icons/circle-alert.svg")
+                                        .size_3p5()
+                                        .flex_shrink_0(),
+                                )
+                                .child(div().min_w_0().truncate().child(error))
+                        },
+                        |el| {
+                            let summary = if state.skipped_patterns.is_empty() {
+                                t!(
+                                    "ssh_import.selection_summary",
+                                    selected = selected_count,
+                                    total = total_count
+                                )
+                                .to_string()
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    t!(
+                                        "ssh_import.selection_summary",
+                                        selected = selected_count,
+                                        total = total_count
+                                    ),
+                                    t!(
+                                        "ssh_import.skipped_patterns",
+                                        count = state.skipped_patterns.len()
+                                    )
+                                )
+                            };
+                            el.text_xs()
+                                .text_color(rgb(text_muted()))
+                                .truncate()
+                                .child(summary)
+                        },
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("ssh-import-cancel")
+                            .centered(true)
+                            .w_auto()
+                            .min_w(px(72.0))
+                            .px_3p5()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(t!("ssh_import.cancel").to_string())
+                            .on_click({
+                                let app = app.clone();
+                                move |_event, _window, cx| {
+                                    app.update(cx, |app, cx| app.close_ssh_import(cx));
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("ssh-import-confirm")
+                            .primary()
+                            .centered(true)
+                            .w_auto()
+                            .min_w(px(92.0))
+                            .px_4()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .disabled(!can_submit)
+                            .child(import_btn_label)
+                            .on_click(move |_event, window, cx| {
+                                app.update(cx, |app, cx| app.perform_ssh_import(window, cx));
+                            }),
+                    ),
+            ),
+    )
+}
+
+/// Airy, minimal host entry in the left master list (checkbox + alias + quiet status mark).
+fn render_master_row(
+    index: usize,
+    row: &SshImportPreviewRow,
+    is_focused: bool,
+    app: Entity<CrabportApp>,
+) -> AnyElement {
+    let blocked = row.has_blocker();
+    let selected = row.selected;
+    let can_select = row.can_select();
+
+    let app_focus = app.clone();
+    let app_toggle = app;
+
+    let trailing: Option<AnyElement> = if blocked {
+        Some(
+            svg()
+                .path("icons/circle-alert.svg")
+                .size_3p5()
+                .flex_shrink_0()
+                .text_color(rgb(term_red()))
+                .opacity(0.8)
+                .into_any_element(),
+        )
+    } else if selected {
+        let dot_color = if row.existing_host_id.is_some() {
+            term_yellow()
+        } else {
+            term_green()
+        };
+        Some(
+            div()
+                .size(px(6.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(dot_color))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    div()
+        .id(ElementId::Name(
+            format!("ssh-import-master-{index}").into(),
+        ))
+        .w_full()
+        .px_2p5()
+        .py_2()
+        .rounded(RADIUS_MD)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2p5()
+        .cursor_pointer()
+        .when_else(
+            is_focused,
+            |el| el.bg(rgb(surface_active())),
+            |el| el.hover(|s| s.bg(rgb(surface_hover()))),
+        )
+        .on_click(move |_e, _w, cx| {
+            app_focus.update(cx, |app, cx| {
+                if let Some(state) = app.ssh_import.as_mut() {
+                    state.focused_index = index;
+                    cx.notify();
+                }
+            });
+        })
+        .child(
+            div()
+                .id(ElementId::Name(format!("ssh-import-check-{index}").into()))
+                .p(px(2.0))
+                .flex_shrink_0()
+                .when(can_select, |el| {
+                    el.cursor_pointer().on_click(move |_e, _w, cx| {
+                        cx.stop_propagation();
+                        app_toggle.update(cx, |app, cx| {
+                            if let Some(state) = app.ssh_import.as_mut() {
+                                state.focused_index = index;
+                                state.set_selected(index, !selected);
+                                cx.notify();
+                            }
+                        });
+                    })
+                })
+                .child(row_checkbox(index, selected, !can_select)),
         )
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .min_w_0()
                 .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .font_weight(if is_focused {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(rgb(if blocked {
+                    text_muted()
+                } else {
+                    text_primary()
+                }))
+                .child(row.candidate.name.clone()),
+        )
+        .when_some(trailing, |el, mark| el.child(mark))
+        .into_any_element()
+}
+
+/// Focused, uncluttered property inspector for the currently selected host.
+fn render_inspector(
+    index: usize,
+    row: &SshImportPreviewRow,
+    app: Entity<CrabportApp>,
+) -> impl IntoElement {
+    let blocked = row.has_blocker();
+    let selected = row.selected;
+    let can_select = row.can_select();
+
+    let address = format!(
+        "{}@{}:{}",
+        row.candidate.username, row.candidate.host, row.candidate.port
+    );
+    let key_text = row
+        .candidate
+        .identity_file()
+        .map(display_path)
+        .unwrap_or_else(|| t!("ssh_import.no_key").to_string());
+    let has_jump = !row.candidate.proxy_jump.is_empty();
+    let mut action_desc = if blocked {
+        t!("ssh_import.action_blocked_desc").to_string()
+    } else if !selected {
+        t!("ssh_import.action_skip_desc").to_string()
+    } else if row.existing_host_id.is_some() {
+        t!("ssh_import.action_update_desc").to_string()
+    } else {
+        t!("ssh_import.action_create_desc").to_string()
+    };
+    if row.dependency {
+        action_desc.push_str(&format!(" · {}", t!("ssh_import.dependency")));
+    }
+
+    let (blockers, notices) = split_row_diagnostics(row);
+
+    let route_el = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .justify_end()
+        .gap_1()
+        .children(row.candidate.proxy_jump.iter().enumerate().map(|(i, hop)| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .when(i > 0, |el| {
+                    el.child(div().text_xs().text_color(rgb(text_muted())).child("→"))
+                })
+                .child(
+                    div()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(RADIUS_SM)
+                        .bg(rgb(bg_base()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .font_family(mono_font())
+                        .text_xs()
+                        .text_color(rgb(text_primary()))
+                        .child(hop.clone()),
+                )
+        }));
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Hero: host alias + monospace endpoint directly underneath + quick toggle
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_3()
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_2()
+                        .flex_col()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
                         .child(
                             div()
-                                .text_sm()
+                                .truncate()
+                                .text_lg()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(text_primary()))
                                 .child(row.candidate.name.clone()),
                         )
-                        .child(div().text_xs().text_color(rgb(status_color)).child(status))
-                        .when(row.dependency, |element| {
-                            element.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(term_blue()))
-                                    .child(t!("ssh_import.dependency").to_string()),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(mono_font())
+                                .text_xs()
+                                .text_color(rgb(text_muted()))
+                                .child(address),
+                        ),
                 )
-                .child(div().text_xs().text_color(rgb(text_muted())).child(address))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(format!("{} · {}", key_path, jump)),
-                )
-                .children(diagnostics.into_iter().map(|diagnostic| {
+                .when(can_select, |el| {
+                    el.child(
+                        Button::new("ssh-import-inspector-toggle")
+                            .w_auto()
+                            .h_7()
+                            .px_3()
+                            .text_xs()
+                            .child(if selected {
+                                t!("ssh_import.status_skip").to_string()
+                            } else if row.existing_host_id.is_some() {
+                                t!("ssh_import.status_update").to_string()
+                            } else {
+                                t!("ssh_import.status_create").to_string()
+                            })
+                            .on_click(move |_e, _w, cx| {
+                                app.update(cx, |app, cx| {
+                                    if let Some(state) = app.ssh_import.as_mut() {
+                                        state.set_selected(index, !selected);
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    )
+                }),
+        )
+        // Essential properties card (2–3 rows only)
+        .child(
+            div()
+                .w_full()
+                .rounded(RADIUS_LG)
+                .bg(rgb(surface_hover()))
+                .border_1()
+                .border_color(rgb(border()))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(spec_row(
+                    t!("ssh_import.field_identity").to_string(),
                     div()
                         .flex()
-                        .items_start()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(rgb(term_red()))
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
                         .child(
                             svg()
-                                .path("icons/circle-alert.svg")
+                                .path("icons/key.svg")
                                 .size_3()
-                                .mt(px(2.0))
-                                .flex_none(),
+                                .flex_shrink_0()
+                                .text_color(rgb(if row.key_state
+                                    == ImportKeyState::PassphraseRequired
+                                {
+                                    term_yellow()
+                                } else {
+                                    text_muted()
+                                })),
                         )
-                        .child(diagnostic)
-                })),
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(mono_font())
+                                .text_xs()
+                                .text_color(rgb(text_primary()))
+                                .child(key_text),
+                        ),
+                    false,
+                ))
+                .when(has_jump, |el| {
+                    el.child(spec_row(
+                        t!("ssh_import.field_route").to_string(),
+                        route_el,
+                        true,
+                    ))
+                })
+                .child(spec_row(
+                    t!("ssh_import.field_action").to_string(),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .when(blocked || selected, |el| {
+                            let dot = if blocked {
+                                term_red()
+                            } else if row.existing_host_id.is_some() {
+                                term_yellow()
+                            } else {
+                                term_green()
+                            };
+                            el.child(div().size(px(6.0)).rounded_full().bg(rgb(dot)))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(if blocked {
+                                    term_red()
+                                } else {
+                                    text_primary()
+                                }))
+                                .child(action_desc),
+                        ),
+                    true,
+                )),
         )
-        .into_any_element()
+        // Blocking diagnostics (only when present)
+        .when(!blockers.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .p_3p5()
+                    .rounded(RADIUS_LG)
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(blockers.into_iter().map(|msg| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(rgb(term_red()))
+                            .child(
+                                svg()
+                                    .path("icons/circle-alert.svg")
+                                    .size_3p5()
+                                    .mt(px(1.0))
+                                    .flex_none(),
+                            )
+                            .child(div().min_w_0().whitespace_normal().child(msg))
+                    })),
+            )
+        })
+        // Non-blocking notices (only when present)
+        .when(!notices.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .p_3p5()
+                    .rounded(RADIUS_LG)
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(notices.into_iter().map(|msg| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(rgb(text_muted()))
+                            .child(
+                                svg()
+                                    .path("icons/info.svg")
+                                    .size_3p5()
+                                    .mt(px(1.0))
+                                    .flex_none(),
+                            )
+                            .child(div().min_w_0().whitespace_normal().child(msg))
+                    })),
+            )
+        })
 }
 
-/// Render unique password-phrase fields used by selected encrypted keys.
-fn render_passphrase_fields(state: &SshImportState) -> Vec<AnyElement> {
+/// Render unique password-phrase fields used by selected encrypted keys inside
+/// a quiet neutral card in the right pane.
+fn render_passphrase_section(state: &SshImportState) -> Option<AnyElement> {
     let selected_paths: HashSet<PathBuf> = state
         .rows
         .iter()
         .filter(|row| row.selected && row.key_state == ImportKeyState::PassphraseRequired)
         .filter_map(|row| row.candidate.identity_file().map(Path::to_path_buf))
         .collect();
-    state
+    let fields: Vec<AnyElement> = state
         .passphrases
         .iter()
         .enumerate()
@@ -1001,31 +1639,62 @@ fn render_passphrase_fields(state: &SshImportState) -> Vec<AnyElement> {
                 .gap_1()
                 .child(
                     div()
+                        .truncate()
+                        .font_family(mono_font())
                         .text_xs()
                         .text_color(rgb(text_muted()))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(phrase.path.to_string_lossy().into_owned()),
+                        .child(display_path(&phrase.path)),
                 )
                 .child(
                     StyledPasswordInput::new(
                         format!("ssh-import-passphrase-{index}"),
                         phrase.input.clone(),
                     )
-                    .label(t!("ssh_import.passphrase").to_string())
                     .when_some(phrase.error.clone(), |input, error| input.error(error)),
                 )
                 .into_any_element()
         })
-        .collect()
+        .collect();
+
+    if fields.is_empty() {
+        return None;
+    }
+
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .px_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(text_primary()))
+                    .child(t!("ssh_import.passphrase").to_string()),
+            )
+            .child(
+                div()
+                    .p_3p5()
+                    .rounded(RADIUS_LG)
+                    .bg(rgb(surface_hover()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .children(fields),
+            )
+            .into_any_element(),
+    )
 }
 
-/// Convert structured core and preview issues into localized display text.
-fn row_diagnostics(row: &SshImportPreviewRow) -> Vec<String> {
-    let mut diagnostics: Vec<String> = row.candidate.blockers.iter().map(blocker_text).collect();
-    diagnostics.extend(row.issues.iter().map(issue_text));
-    diagnostics.extend(row.candidate.notices.iter().map(notice_text));
-    diagnostics
+/// Split row diagnostics into blocking errors vs non-blocking informational notices.
+fn split_row_diagnostics(row: &SshImportPreviewRow) -> (Vec<String>, Vec<String>) {
+    let mut blockers: Vec<String> = row.candidate.blockers.iter().map(blocker_text).collect();
+    blockers.extend(row.issues.iter().map(issue_text));
+    let notices: Vec<String> = row.candidate.notices.iter().map(notice_text).collect();
+    (blockers, notices)
 }
 
 /// Localize one scanner blocker.
