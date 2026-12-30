@@ -887,6 +887,15 @@ pub struct TerminalSession {
     /// clones this `Arc` from its source pane via
     /// [`TerminalSession::new_with_shared_history`].
     command_history: Arc<Mutex<VecDeque<String>>>,
+    /// Verbatim shell history loaded from the shell's own history file
+    /// (`~/.zsh_history`, `~/.bash_history`, `fish_history`, PSReadLine),
+    /// most-recent-first, never polluted by CrabPort's SQLite DB or LRU
+    /// shuffling.
+    shell_file_history: Arc<Mutex<Vec<String>>>,
+    /// Commands executed inside THIS live terminal session (most-recent-first),
+    /// layered directly on top of `shell_file_history` so Blocks mode Up/Down
+    /// navigation matches pressing Up/Down in the real terminal shell.
+    session_shell_commands: Arc<Mutex<VecDeque<String>>>,
     /// Optional callback invoked whenever a new command is captured by
     /// [`Self::snapshot_command_from_grid`] (the Enter-byte-triggered grid
     /// read-back — see [`Self::write`]). The UI layer (TerminalView) uses
@@ -943,6 +952,8 @@ impl TerminalSession {
             started: AtomicBool::new(false),
             _wakeup_rx,
             command_history: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_COMMAND_HISTORY))),
+            shell_file_history: Arc::new(Mutex::new(Vec::new())),
+            session_shell_commands: Arc::new(Mutex::new(VecDeque::with_capacity(128))),
             on_command: Arc::new(Mutex::new(None)),
             // Pre-date by a minute so the very first Enter always passes the
             // throttle gate (and so a connect-time refresh firing just
@@ -984,6 +995,8 @@ impl TerminalSession {
             started: AtomicBool::new(false),
             _wakeup_rx,
             command_history,
+            shell_file_history: Arc::new(Mutex::new(Vec::new())),
+            session_shell_commands: Arc::new(Mutex::new(VecDeque::with_capacity(128))),
             on_command: Arc::new(Mutex::new(None)),
             last_history_refresh: Arc::new(parking_lot::Mutex::new(
                 std::time::Instant::now() - std::time::Duration::from_secs(60),
@@ -1006,6 +1019,7 @@ impl TerminalSession {
         let term = self.term.clone();
         let wakeup_tx = self.wakeup_tx.clone();
         let command_history = self.command_history.clone();
+        let shell_file_history = self.shell_file_history.clone();
         let kitty_state = self.kitty_keyboard.clone();
         let grid_rev = self.grid_rev.clone();
         let alt_screen = self.alt_screen.clone();
@@ -1142,21 +1156,7 @@ impl TerminalSession {
                         // already at the file's front and at the deque's
                         // front, so the entry is just promoted.
                         BackendEvent::HistoryLoaded(cmds) => {
-                            // `cmds` is delivered **newest-first** (the
-                            // backends `reverse()` the file before
-                            // broadcasting). We must preserve that order:
-                            // entries already in memory are skipped (no
-                            // `remove + push_front`, which would flip the
-                            // whole list and shove the freshest command to
-                            // the tail — where the cap below would evict
-                            // it), and file-only entries are appended at the
-                            // tail so the deque stays oldest-at-back.
-                            //
-                            // Example: file = [ls(newest), pwd, cd], memory
-                            // = [git status] (snapshot of a just-Enter'd
-                            // command bash hasn't flushed yet) → after merge
-                            // deque = [git status, ls, pwd, cd], i.e. the
-                            // newest first, nothing lost.
+                            *shell_file_history.lock() = cmds.clone();
                             let mut history = command_history.lock();
                             merge_history_entries(&mut history, &cmds);
                             drop(history);
@@ -1329,6 +1329,15 @@ impl TerminalSession {
             return;
         }
         let cmd = cmd.to_string();
+        {
+            let mut sess = self.session_shell_commands.lock();
+            if sess.front().is_none_or(|first| first != &cmd) {
+                if sess.len() >= 256 {
+                    sess.pop_back();
+                }
+                sess.push_front(cmd.clone());
+            }
+        }
         let cb = {
             let mut history = self.command_history.lock();
             if history.front().is_some_and(|first| first == &cmd) {
@@ -1549,6 +1558,35 @@ impl TerminalSession {
         self.command_history.lock().iter().cloned().collect()
     }
 
+    /// Shell-accurate command history (most-recent-first) for Blocks mode
+    /// Up/Down navigation: starts with commands executed in this live session,
+    /// followed by the shell's own history file (`~/.zsh_history` /
+    /// `~/.bash_history` / `fish_history` / PSReadLine) in exact chronological
+    /// reverse order (skipping only adjacent duplicates, matching shell
+    /// `HIST_IGNORE_DUPS` behavior). Falls back to [`Self::command_history`]
+    /// only when neither source has entries (e.g. Telnet/Serial).
+    pub fn shell_history(&self) -> Vec<String> {
+        let sess = self.session_shell_commands.lock();
+        let file = self.shell_file_history.lock();
+        if sess.is_empty() && file.is_empty() {
+            drop(file);
+            drop(sess);
+            return self.command_history();
+        }
+        let mut out: Vec<String> = Vec::with_capacity(sess.len() + file.len());
+        for cmd in sess.iter() {
+            if out.last().is_none_or(|prev| prev != cmd) {
+                out.push(cmd.clone());
+            }
+        }
+        for cmd in file.iter() {
+            if out.last().is_none_or(|prev| prev != cmd) {
+                out.push(cmd.clone());
+            }
+        }
+        out
+    }
+
     /// Direct mutable access to the underlying history deque. Used by the
     /// UI layer to pre-seed the in-memory buffer with persisted history on
     /// session creation. Returns a guard; caller assigns the whole deque.
@@ -1652,6 +1690,15 @@ impl TerminalSession {
         // LRU dedup + cap, mirroring the old `capture_command` behaviour so
         // the in-memory deque stays consistent with the Store-side dedup.
         let cmd = stripped.to_string();
+        {
+            let mut sess = self.session_shell_commands.lock();
+            if sess.front().is_none_or(|first| first != &cmd) {
+                if sess.len() >= 256 {
+                    sess.pop_back();
+                }
+                sess.push_front(cmd.clone());
+            }
+        }
         let cb = {
             let mut history = self.command_history.lock();
             if let Some(first) = history.front() {

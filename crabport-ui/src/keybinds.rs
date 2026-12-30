@@ -25,6 +25,16 @@ use crabport_core::config;
 // Catalog entry
 // ---------------------------------------------------------------------------
 
+/// Grouping of keybinds in the Settings → Keybinds tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeybindCategory {
+    /// App-wide & classic terminal shortcuts registered with GPUI's global keymap.
+    General,
+    /// Shortcuts active inside the Blocks Mode composer, dispatched directly by
+    /// the Blocks composer key capture so they never collide with normal inputs.
+    Blocks,
+}
+
 /// One configurable keybind entry.
 pub struct CatalogEntry {
     /// Stable identifier stored in `config.toml` under `[keybinds.bindings]`.
@@ -35,12 +45,15 @@ pub struct CatalogEntry {
     pub default_keystroke: &'static str,
     /// Optional GPUI key context (e.g. `"CrabPortTerminal"`). `None` = global.
     pub context: Option<&'static str>,
+    /// Settings UI category (`General` vs `Blocks`).
+    pub category: KeybindCategory,
     /// Whether this binding is shown in the Settings → Keybinds tab.
     /// `false` for system shortcuts (Quit, Hide, Minimize, etc.) that are
     /// still registered but not user-configurable.
     pub configurable: bool,
-    /// Build a `KeyBinding` for the given keystroke string. The closure
-    /// captures the action type at compile time.
+    /// Build a `KeyBinding` for the given keystroke string. Returns `None` for
+    /// locally captured bindings (such as Blocks composer shortcuts) that should
+    /// not be registered in GPUI's global keymap.
     pub build: fn(&str, &App) -> Option<KeyBinding>,
 }
 
@@ -75,6 +88,7 @@ macro_rules! entries {
                 label_key: concat!("window.settings.keybinds.action_", $id),
                 default_keystroke: $default,
                 context: $ctx,
+                category: KeybindCategory::General,
                 configurable: $configurable,
                 build: |ks, cx| {
                     let ctx_pred = $ctx.map(|c: &str| {
@@ -85,6 +99,25 @@ macro_rules! entries {
             }
         ),+]
     };
+}
+
+/// Helper for Blocks-mode composer shortcuts (customizable in Settings →
+/// Keybinds, persisted under `[keybinds.bindings]`, and matched directly in
+/// the Blocks composer without polluting GPUI's global keymap).
+fn blocks_entry(
+    action_id: &'static str,
+    label_key: &'static str,
+    default_keystroke: &'static str,
+) -> CatalogEntry {
+    CatalogEntry {
+        action_id,
+        label_key,
+        default_keystroke,
+        context: Some("BlocksComposer"),
+        category: KeybindCategory::Blocks,
+        configurable: true,
+        build: |_ks, _cx| None,
+    }
 }
 
 /// GPUI key context for bindings scoped to a focused terminal.
@@ -111,7 +144,7 @@ const TERM_NO_ALT: Option<&str> = if cfg!(target_os = "macos") {
 /// Returned as a `Vec` because the default keystrokes are platform-
 /// conditional (cfg!) which can't be used in a `const`/`static` context.
 pub fn catalog() -> Vec<CatalogEntry> {
-    entries!(
+    let mut list = entries!(
         // ---- App-level (configurable) ----
         "toggle_command" => crate::app::ToggleCommand, GLOBAL_NO_ALT, plat("cmd-k", "ctrl-k"), true;
         "toggle_block_mode" => crate::app::ToggleBlockMode, GLOBAL_NO_ALT, plat("cmd-shift-b", "ctrl-shift-b"), true;
@@ -136,7 +169,116 @@ pub fn catalog() -> Vec<CatalogEntry> {
         // Empty on other platforms: Ctrl+W is 0x17 (delete word) and must
         // reach the shell.
         "close_pane" => crate::app::ClosePane, TERM, plat("cmd-w", ""), true;
-    )
+    );
+
+    // ---- Blocks Mode shortcuts (configurable, locally matched in Blocks composer) ----
+    list.extend([
+        blocks_entry(
+            "blocks_complete",
+            "window.settings.blocks.shortcut_complete",
+            "tab",
+        ),
+        blocks_entry(
+            "blocks_select_prev",
+            "window.settings.blocks.shortcut_prev_block",
+            "alt-up",
+        ),
+        blocks_entry(
+            "blocks_select_next",
+            "window.settings.blocks.shortcut_next_block",
+            "alt-down",
+        ),
+        blocks_entry(
+            "blocks_toggle_block",
+            "window.settings.blocks.shortcut_toggle_block",
+            "alt-enter",
+        ),
+        blocks_entry(
+            "blocks_rerun_block",
+            "window.settings.blocks.shortcut_rerun_block",
+            "alt-r",
+        ),
+        blocks_entry(
+            "blocks_copy_block",
+            "window.settings.blocks.shortcut_copy_block",
+            "alt-c",
+        ),
+        blocks_entry(
+            "blocks_clear",
+            "window.settings.blocks.shortcut_clear",
+            "ctrl-l",
+        ),
+    ]);
+    list
+}
+
+/// Pre-resolved Blocks Mode shortcuts parsed into [`gpui::Keystroke`]s so
+/// `capture_key_down` can match them in O(1) without locking config on every key.
+#[derive(Clone, Debug)]
+pub struct BlocksKeybinds {
+    pub complete: Option<gpui::Keystroke>,
+    pub select_prev: Option<gpui::Keystroke>,
+    pub select_next: Option<gpui::Keystroke>,
+    pub toggle_block: Option<gpui::Keystroke>,
+    pub rerun_block: Option<gpui::Keystroke>,
+    pub copy_block: Option<gpui::Keystroke>,
+    pub clear: Option<gpui::Keystroke>,
+}
+
+impl BlocksKeybinds {
+    /// True when the completion shortcut is bound to plain `tab` (used to decide
+    /// whether `Textarea`'s `IndentInline` action should trigger completion).
+    pub fn complete_is_plain_tab(&self) -> bool {
+        self.complete.as_ref().is_some_and(|ks| {
+            ks.key.as_str() == "tab"
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+                && !ks.modifiers.platform
+                && !ks.modifiers.function
+        })
+    }
+
+    /// True when `event_ks` matches the optional parsed binding `target`.
+    pub fn matches(target: &Option<gpui::Keystroke>, event_ks: &gpui::Keystroke) -> bool {
+        let Some(t) = target else {
+            return false;
+        };
+        t.key.eq_ignore_ascii_case(&event_ks.key)
+            && t.modifiers.control == event_ks.modifiers.control
+            && t.modifiers.alt == event_ks.modifiers.alt
+            && t.modifiers.shift == event_ks.modifiers.shift
+            && t.modifiers.platform == event_ks.modifiers.platform
+            && t.modifiers.function == event_ks.modifiers.function
+    }
+}
+
+/// Resolve the current user-configured Blocks Mode keybinds in a single
+/// zero-copy config read.
+pub fn resolve_blocks_keybinds() -> BlocksKeybinds {
+    let parse_one = |bindings: &BTreeMap<String, String>, id: &str, default: &str| {
+        let raw = match bindings.get(id) {
+            Some(v) => v.as_str(),
+            None => default,
+        };
+        if raw.is_empty() {
+            None
+        } else {
+            parse_keystroke(raw).ok()
+        }
+    };
+    config::with(|cfg| {
+        let b = &cfg.keybinds.bindings;
+        BlocksKeybinds {
+            complete: parse_one(b, "blocks_complete", "tab"),
+            select_prev: parse_one(b, "blocks_select_prev", "alt-up"),
+            select_next: parse_one(b, "blocks_select_next", "alt-down"),
+            toggle_block: parse_one(b, "blocks_toggle_block", "alt-enter"),
+            rerun_block: parse_one(b, "blocks_rerun_block", "alt-r"),
+            copy_block: parse_one(b, "blocks_copy_block", "alt-c"),
+            clear: parse_one(b, "blocks_clear", "ctrl-l"),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -144,14 +286,14 @@ pub fn catalog() -> Vec<CatalogEntry> {
 // ---------------------------------------------------------------------------
 
 /// Resolve the keystroke for a catalog entry, checking config overrides
-/// first, then falling back to the default.
+/// first, then falling back to the default. An explicit empty override (`""`)
+/// disables the binding instead of falling back to the default.
 pub fn resolve_keystroke(entry: &CatalogEntry) -> String {
     let cfg = config::snapshot();
-    cfg.keybinds
-        .get(entry.action_id)
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| entry.default_keystroke.to_string())
+    match cfg.keybinds.get(entry.action_id) {
+        Some(override_ks) => override_ks.to_string(),
+        None => entry.default_keystroke.to_string(),
+    }
 }
 
 /// Resolve all catalog entries into (entry, keystroke) pairs.
@@ -275,11 +417,28 @@ pub fn normalize_recorded_keystroke(event: &gpui::KeyDownEvent) -> Option<String
     parse_keystroke(&keystroke).ok().map(|_| keystroke)
 }
 
-/// Check if a keystroke conflicts with any other action's binding.
+/// Check if a keystroke conflicts with any other action's binding in an
+/// overlapping scope (`General` conflicts with `General` and `Blocks` except
+/// non-configurable terminal tab bindings; `Blocks` conflicts with `Blocks` and
+/// app-level `General` shortcuts).
 /// Returns `Some((action_id, label_key))` if there is a conflict.
 pub fn find_conflict(current_action_id: &str, new_keystroke: &str) -> Option<(String, String)> {
-    for rb in resolve_all() {
+    let all = resolve_all();
+    let current_cat = all
+        .iter()
+        .find(|rb| rb.entry.action_id == current_action_id)
+        .map(|rb| rb.entry.category)
+        .unwrap_or(KeybindCategory::General);
+
+    for rb in &all {
         if rb.entry.action_id == current_action_id {
+            continue;
+        }
+        // `terminal_tab` / `terminal_shift_tab` are classic PTY-only Tab
+        // bindings and never collide with Blocks composer shortcuts.
+        if current_cat == KeybindCategory::Blocks
+            && matches!(rb.entry.action_id, "terminal_tab" | "terminal_shift_tab")
+        {
             continue;
         }
         if !rb.keystroke.is_empty() && rb.keystroke == new_keystroke {

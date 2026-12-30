@@ -257,34 +257,6 @@ pub fn render_content(
             if let Some(tab) = active_tab {
                 let tab_id = tab.id;
                 // Clone the terminal entity so the on_drop handler can
-                // Read the focused pane's (or single tab's) search state so
-                // the floating search bar works in both single and split panes
-                // and exposes the Blocks line-filter toggle when in Blocks mode.
-                let search_view = split_trees
-                    .get(&tab_id)
-                    .and_then(|tree| pane_views.get(&tree.active_pane))
-                    .cloned()
-                    .or_else(|| terminal_views.get(&tab_id).cloned());
-                let (
-                    search_visible,
-                    search_state,
-                    search_active,
-                    search_total,
-                    search_blocks_mode,
-                    search_filter_active,
-                ) = match &search_view {
-                    Some(entity) => entity.read_with(cx, |view, _cx| {
-                        (
-                            view.search_visible(),
-                            view.search_state().cloned(),
-                            view.search_active(),
-                            view.search_match_count(),
-                            view.is_blocks_ui_active(),
-                            view.blocks_search_filter(),
-                        )
-                    }),
-                    None => (false, None, None, 0, false, false),
-                };
                 // trigger a download when the user drags an SFTP file row
                 // onto the terminal area.
                 let term_entity_for_drop = terminal_views.get(&tab_id).cloned();
@@ -299,7 +271,6 @@ pub fn render_content(
                         tree: tree.clone(),
                         multi_pane,
                         sync_input: multi_pane && tree.sync_input,
-                        search_visible,
                         pane_views: pane_views.clone(),
                         tooltip: ctx.tooltip.clone(),
                         split_resizes: ctx.split_resizes.clone(),
@@ -381,60 +352,6 @@ pub fn render_content(
                             on_drop_cb(drag, cx);
                         })
                     })
-                    .when_some(search_state, |el, state| {
-                        let search_target = search_view.clone();
-                        let filter_toggle = search_blocks_mode.then(|| {
-                            let target = search_target.clone();
-                            crate::views::terminal::search::SearchFilterToggle {
-                                active: search_filter_active,
-                                tooltip: Some(ctx.tooltip.clone()),
-                                on_toggle: Rc::new(move |_w, cx| {
-                                    if let Some(view) = &target {
-                                        view.update(cx, |v, cx| {
-                                            v.toggle_blocks_search_filter(cx);
-                                        });
-                                    }
-                                }),
-                            }
-                        });
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_2()
-                                .right_2()
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .occlude()
-                                .child(crate::views::terminal::search::render_search_bar(
-                                    &state,
-                                    search_visible,
-                                    search_active,
-                                    search_total,
-                                    filter_toggle,
-                                    {
-                                        let target = search_target.clone();
-                                        move |dir, _w, cx| {
-                                            if let Some(view) = &target {
-                                                view.update(cx, |v, cx| {
-                                                    v.advance_match(*dir, cx);
-                                                });
-                                            }
-                                        }
-                                    },
-                                    {
-                                        let target = search_target;
-                                        move |w, cx| {
-                                            if let Some(view) = &target {
-                                                view.update(cx, |v, cx| {
-                                                    v.close_search(w, cx);
-                                                });
-                                            }
-                                        }
-                                    },
-                                )),
-                        )
-                    })
                     .into_any_element()
             } else {
                 div()
@@ -514,32 +431,18 @@ pub fn render_content(
         ),
     };
 
-    // Whether the active tab is a remote session. Used by the readiness gate
-    // below to tell a remote handshake still in flight apart from a local PTY
-    // whose worker thread is still starting.
-    let is_remote = active_tab.map(|t| t.is_remote).unwrap_or(false);
+    // Derive remoteness from the *active pane* (not `tab.is_remote`, which can
+    // disagree once remote and local panes are merged into one split tab).
+    let pane_is_remote = sftp_term
+        .as_ref()
+        .map(|entity| entity.read_with(cx, |view, _| !view.remote_host().is_empty()))
+        .unwrap_or_else(|| active_tab.map(|t| t.is_remote).unwrap_or(false));
 
-    // Only expand the right-hand panel once the session is fully connected:
-    // remote (SSH / Telnet) backends cycle through `Connecting` ->
-    // `Connected` (or `Disconnected`), and expanding early would shift the
-    // layout while the handshake is still in flight.
-    //
-    // A *local* PTY is different: it reports `RemoteStatus::Local` once its
-    // backend exists, but `PendingPtyBackend` reports `Connecting` for the
-    // few frames its worker thread spends building the child. Treating that
-    // as "not ready" dragged an already-open panel toward `w_0` the moment a
-    // new terminal tab or split appeared, then re-expanded it when the PTY
-    // landed — visible as the tail of the slide-in animation replaying. Local
-    // tabs are therefore considered ready even while `Connecting` (only a
-    // hard `Disconnected` hides the panel).
-    //
-    // The user can still toggle the panel closed via the toolbar button even
-    // when the session is ready — `panel_open` (defaulting to true) is
-    // AND-ed with the readiness check so the panel never appears mid-connect.
-    // For remote sessions, wait until the connection overlay starts dissolving
-    // (after its brief "✓ Connected" beat) so the right panel glides open in
-    // lockstep with the fade-out instead of slamming in while the overlay is
-    // still opaque and jerking the centered status sideways.
+    // Only defer auto-expand while a remote pane is actively in its initial
+    // handshake / connection overlay dissolve. Local panes, connected panes,
+    // and disconnected panes (e.g. an SSH socket dropped during macOS sleep)
+    // still allow opening the side panel so AI / History / Snippets / Tunnels
+    // remain reachable after reopening from background.
     let overlay_ready = sftp_term
         .as_ref()
         .map(|entity| entity.read_with(cx, |view, _| view.is_overlay_fading_or_hidden()))
@@ -549,8 +452,8 @@ pub fn render_content(
         && match status {
             RemoteStatus::Connected => overlay_ready,
             RemoteStatus::Local => true,
-            RemoteStatus::Connecting => !is_remote,
-            RemoteStatus::Disconnected => false,
+            RemoteStatus::Connecting => !pane_is_remote,
+            RemoteStatus::Disconnected => overlay_ready,
         };
 
     // Read SFTP state from the active TerminalView's backend and push it
@@ -1098,7 +1001,7 @@ pub fn render_content(
                                 ctx.tooltip.clone(),
                                 move |_w, cx| {
                                     handle_panel.update(cx, |app, cx| {
-                                        app.toggle_right_panel(active_tab_id, cx);
+                                        app.toggle_right_panel(active_tab_id, panel_show, cx);
                                     });
                                 },
                             ))
@@ -1266,7 +1169,6 @@ struct SplitContainer {
     tree: crate::views::terminal::split::SplitTree,
     multi_pane: bool,
     sync_input: bool,
-    search_visible: bool,
     pane_views: HashMap<u64, Entity<TerminalView>>,
     tooltip: Entity<crate::components::tooltip::TooltipController>,
     split_resizes: Entity<crate::app::context::SplitResizeStore>,
@@ -1449,7 +1351,6 @@ impl RenderOnce for SplitContainer {
                     self.tree.active_pane,
                     self.multi_pane,
                     self.sync_input,
-                    self.search_visible,
                     true,
                     self.tab_id,
                     &self.pane_views,
@@ -1495,7 +1396,6 @@ impl RenderOnce for SplitContainer {
             self.tree.active_pane,
             self.multi_pane,
             self.sync_input,
-            self.search_visible,
             self.tab_id,
             self.tree.layout_gen,
             &self.pane_views,
@@ -1525,7 +1425,6 @@ fn render_split_node(
     active_pane: u64,
     multi_pane: bool,
     sync_input: bool,
-    search_visible: bool,
     tab_id: u64,
     layout_gen: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
@@ -1543,7 +1442,6 @@ fn render_split_node(
             active_pane,
             multi_pane,
             sync_input,
-            search_visible,
             false,
             tab_id,
             pane_views,
@@ -1613,7 +1511,6 @@ fn render_split_node(
                 active_pane,
                 multi_pane,
                 sync_input,
-                search_visible,
                 tab_id,
                 layout_gen,
                 pane_views,
@@ -1631,7 +1528,6 @@ fn render_split_node(
                 active_pane,
                 multi_pane,
                 sync_input,
-                search_visible,
                 tab_id,
                 layout_gen,
                 pane_views,
@@ -1688,7 +1584,6 @@ fn render_split_child(
     active_pane: u64,
     multi_pane: bool,
     sync_input: bool,
-    search_visible: bool,
     tab_id: u64,
     layout_gen: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
@@ -1705,7 +1600,6 @@ fn render_split_child(
             active_pane,
             multi_pane,
             sync_input,
-            search_visible,
             false,
             tab_id,
             pane_views,
@@ -1723,7 +1617,6 @@ fn render_split_child(
                 active_pane,
                 multi_pane,
                 sync_input,
-                search_visible,
                 tab_id,
                 layout_gen,
                 pane_views,
@@ -2144,7 +2037,6 @@ struct SplitPaneFrame {
     is_active: bool,
     multi_pane: bool,
     sync_input: bool,
-    search_visible: bool,
     /// True while `SplitContainer` is running its temporary FLIP layout glide.
     /// Suppresses `PaneFloatingPill` until the steady-state split tree mounts,
     /// preventing the pill from playing once on the temporary FLIP wrapper and
@@ -2465,6 +2357,10 @@ impl RenderOnce for SplitPaneFrame {
                 .view
                 .as_ref()
                 .is_some_and(|v| !v.read(cx).alt_screen_active());
+        let pane_top_search_visible = self
+            .view
+            .as_ref()
+            .is_some_and(|v| v.read(cx).pane_top_search_visible());
 
         let raw_host_label = if self.multi_pane {
             self.view.as_ref().map(|v| {
@@ -2596,7 +2492,7 @@ impl RenderOnce for SplitPaneFrame {
                     visible: self.multi_pane
                         && !cx.has_active_drag()
                         && is_hovered
-                        && !(self.is_active && self.search_visible),
+                        && !pane_top_search_visible,
                     tooltip: self.tooltip,
                     handle: self.handle,
                 })
@@ -2613,7 +2509,6 @@ fn render_pane(
     active_pane: u64,
     multi_pane: bool,
     sync_input: bool,
-    search_visible: bool,
     layout_animating: bool,
     tab_id: u64,
     pane_views: &HashMap<u64, Entity<TerminalView>>,
@@ -2627,7 +2522,6 @@ fn render_pane(
         is_active: pane_id == active_pane,
         multi_pane,
         sync_input,
-        search_visible,
         layout_animating,
         view: pane_views.get(&pane_id).cloned(),
         tooltip: tooltip.clone(),

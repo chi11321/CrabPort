@@ -1871,12 +1871,14 @@ impl CrabportApp {
         });
     }
 
-    /// Re-wire all live terminal pane callbacks onto this freshly created
-    /// `CrabportApp` instance after restoring from macOS background parking,
-    /// and resume their UI repaint pumps.
+    /// Re-wire all live terminal pane callbacks and parked AI panels onto this
+    /// freshly created `CrabportApp` instance after restoring from macOS
+    /// background parking, and resume their UI repaint pumps.
     pub(crate) fn rebind_restored_terminals(&mut self, cx: &mut Context<Self>) {
         let mut entries: Vec<(u64, u64, Entity<TerminalView>, bool)> = Vec::new();
+        let mut active_panes: Vec<(u64, u64)> = Vec::new();
         for (&tab_id, tree) in &self.split_trees {
+            active_panes.push((tab_id, tree.active_pane));
             let ids = tree.pane_ids();
             let is_single = ids.len() == 1;
             for pane_id in ids {
@@ -1884,6 +1886,12 @@ impl CrabportApp {
                     entries.push((tab_id, pane_id, view.clone(), is_single));
                 }
             }
+        }
+
+        // Ensure `terminal_views[tab_id]` is always aligned with each split
+        // tree's active pane after restore (in case a pane exited while parked).
+        for (tab_id, active_pane) in active_panes {
+            self.sync_active_pane_view(tab_id, active_pane);
         }
 
         for (tab_id, pane_id, view, is_single) in entries {
@@ -1897,6 +1905,34 @@ impl CrabportApp {
                 self.wire_sftp_transfer_toasts(&view, cx);
             }
             self.register_pane_focus_callback(&view, cx);
+        }
+
+        // Rebind every parked `AiPanel` to the new `CrabportApp` handle and
+        // spawn a fresh registry-command drain task (the old app entity was
+        // dropped when the macOS window closed to background).
+        let ai_entries: Vec<(u64, Entity<crate::views::panel::ai::AiPanel>)> = self
+            .ai_panels
+            .iter()
+            .map(|(&tab_id, panel)| (tab_id, panel.clone()))
+            .collect();
+        for (_tab_id, panel) in ai_entries {
+            let (registry_commands, command_rx) = async_channel::unbounded();
+            let app = cx.entity().downgrade();
+            let app_for_session = app.clone();
+            cx.spawn(async move |_this, cx| {
+                use crate::views::panel::ai::RegistryCommand;
+                while let Ok(command) = command_rx.recv().await {
+                    let _ = app.update(cx, |app, cx| match command {
+                        RegistryCommand::Open { config_id, tab_id } => {
+                            app.start_tunnel_borrowed(config_id, tab_id, cx)
+                        }
+                        RegistryCommand::Close(config_id) => app.stop_tunnel(config_id, cx),
+                        RegistryCommand::Delete(config_id) => app.remove_tunnel(config_id, cx),
+                    });
+                }
+            })
+            .detach();
+            panel.update(cx, |p, _| p.rebind_app(app_for_session, registry_commands));
         }
     }
 
@@ -2007,15 +2043,11 @@ impl CrabportApp {
     /// to the configured default (`appearance.terminal.expand_panel_on_connect`).
     /// Once toggled, the per-tab value wins so the user's explicit choice
     /// sticks for that tab regardless of the global setting.
-    pub fn toggle_right_panel(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let default_open =
-            crabport_core::config::with(|cfg| cfg.appearance.terminal.expand_panel_on_connect);
-        let current = self
-            .panel_open
-            .get(&tab_id)
-            .copied()
-            .unwrap_or(default_open);
-        self.panel_open.insert(tab_id, !current);
+    pub fn toggle_right_panel(&mut self, tab_id: u64, currently_shown: bool, cx: &mut Context<Self>) {
+        // Drive the new state from what the user actually sees (`currently_shown`)
+        // so a single click on an inactive-looking button always opens the panel
+        // even if an earlier transient gate hid it while `panel_open` was true.
+        self.panel_open.insert(tab_id, !currently_shown);
         cx.notify();
     }
 }

@@ -14,7 +14,10 @@ use alacritty_terminal::{
 use crabport_terminal::terminal::TerminalSession;
 
 use crate::bridge::PendingExternalBlock;
-use crate::prompt::{extract_cwd_from_prompt, line_matches_echoed_command, row_looks_like_prompt};
+use crate::prompt::{
+    extract_command_after_prompt, extract_cwd_from_prompt, line_matches_echoed_command,
+    row_looks_like_prompt,
+};
 use crate::types::{BlockKind, BlockLine, BlockSpan, BlockStatus, CommandBlock};
 
 /// Maximum retained command blocks per terminal pane.
@@ -678,6 +681,92 @@ fn read_cursor_and_prev_line_plain(session: &TerminalSession) -> Option<(String,
         };
         (cur, prev)
     })
+}
+
+/// Inspect the live terminal grid at the cursor's logical line and extract any
+/// unexecuted command typed after the shell prompt.
+///
+/// Handles soft-wrapped multi-row commands (`Flags::WRAPLINE`) and ignores
+/// dim / muted autosuggestion ghost text painted after the cursor (such as
+/// `zsh-autosuggestions`, `fish`, or PSReadLine predictions).
+pub fn extract_unexecuted_prompt_command(session: &TerminalSession) -> Option<String> {
+    if session.alt_screen_active() {
+        return None;
+    }
+    let logical_line = session.with_term(|term| {
+        let grid = term.grid();
+        let cursor_line = grid.cursor.point.line;
+        let cursor_col = grid.cursor.point.column.0;
+        let topmost = grid.topmost_line().0;
+        let bottommost = grid.bottommost_line().0;
+        let cols = grid.columns();
+        if cols == 0 {
+            return String::new();
+        }
+
+        // Walk upward across wrapped lines to find the start of this logical prompt line.
+        let mut start_row = cursor_line.0;
+        while start_row > topmost {
+            let prev = &grid[Line(start_row - 1)];
+            if prev[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                start_row -= 1;
+            } else {
+                break;
+            }
+        }
+
+        // Walk downward across wrapped lines from `cursor_line`.
+        let mut end_row = cursor_line.0;
+        while end_row < bottommost {
+            let row = &grid[Line(end_row)];
+            if row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                end_row += 1;
+            } else {
+                break;
+            }
+        }
+
+        let is_ghost_cell = |cell: &alacritty_terminal::term::cell::Cell| -> bool {
+            cell.flags.contains(Flags::DIM)
+                || matches!(
+                    cell.fg,
+                    Color::Named(NamedColor::BrightBlack | NamedColor::DimForeground)
+                        | Color::Indexed(8)
+                        | Color::Indexed(238..=248)
+                )
+        };
+
+        let mut out = String::with_capacity(((end_row - start_row + 1) as usize) * cols);
+        for r in start_row..=end_row {
+            let row = &grid[Line(r)];
+            let mut row_str = String::with_capacity(cols);
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                // Stop when ghost/autosuggestion text begins at or after the cursor.
+                if (r > cursor_line.0 || (r == cursor_line.0 && c >= cursor_col))
+                    && cell.c != ' '
+                    && is_ghost_cell(cell)
+                {
+                    break;
+                }
+                row_str.push(cell.c);
+            }
+            if r < end_row {
+                out.push_str(&row_str);
+            } else {
+                out.push_str(row_str.trim_end());
+            }
+        }
+        out
+    });
+
+    extract_command_after_prompt(&logical_line)
 }
 
 fn snapshot_styled_block_lines(

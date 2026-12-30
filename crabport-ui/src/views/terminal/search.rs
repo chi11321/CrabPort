@@ -57,9 +57,11 @@ pub struct SearchFilterToggle {
 /// arrows or presses Enter / Shift+Enter. `on_close` is called on
 /// Escape or the close button.
 pub fn render_search_bar<
+    P: Into<SharedString>,
     D: Fn(&SearchDirection, &mut Window, &mut App) + 'static,
     C: Fn(&mut Window, &mut App) + 'static,
 >(
+    id_prefix: P,
     state: &Entity<InputState>,
     visible: bool,
     active: Option<usize>,
@@ -67,7 +69,8 @@ pub fn render_search_bar<
     filter: Option<SearchFilterToggle>,
     on_direction: D,
     on_close: C,
-) -> impl IntoElement + use<D, C> {
+) -> impl IntoElement + use<P, D, C> {
+    let prefix: SharedString = id_prefix.into();
     let on_direction = Rc::new(on_direction);
     let on_close = Rc::new(on_close);
 
@@ -85,12 +88,16 @@ pub fn render_search_bar<
         .gap_1()
         .pl_2()
         .pr_1()
-        .mr_2()
         .rounded(RADIUS_MD)
         .bg(rgb(input_bg_focused()))
         .border_1()
         .border_color(rgb(input_border_focused()))
         .shadow_sm()
+        // Stop clicks inside the search bar from bubbling to parent panes or
+        // Blocks output cards (which would steal focus or start text selection).
+        .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
+            cx.stop_propagation();
+        })
         // Search icon prefix.
         .child(
             svg()
@@ -101,10 +108,15 @@ pub fn render_search_bar<
         // Query input.
         .child(
             div().flex_1().min_w(px(120.0)).child(
-                Input::new(state)
-                    .appearance(false)
-                    .bordered(false)
-                    .with_size(Size::XSmall),
+                crate::clipboard::attach_input_paste(
+                    Input::new(state)
+                        .appearance(false)
+                        .bordered(false)
+                        .with_size(Size::XSmall),
+                    state.clone(),
+                    crate::clipboard::PasteContext::SingleLineInput,
+                    None,
+                ),
             ),
         )
         // Match counter.
@@ -143,7 +155,7 @@ pub fn render_search_bar<
             };
             el.child(
                 div()
-                    .id("search-filter-toggle")
+                    .id(ElementId::Name(format!("{prefix}-filter-toggle").into()))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -184,7 +196,7 @@ pub fn render_search_bar<
         // Prev button.
         .child(
             div()
-                .id("search-prev")
+                .id(ElementId::Name(format!("{prefix}-prev").into()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -212,7 +224,7 @@ pub fn render_search_bar<
         // Next button.
         .child(
             div()
-                .id("search-next")
+                .id(ElementId::Name(format!("{prefix}-next").into()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -236,7 +248,7 @@ pub fn render_search_bar<
         // Close button.
         .child(
             div()
-                .id("search-close")
+                .id(ElementId::Name(format!("{prefix}-close").into()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -309,7 +321,7 @@ pub fn render_search_bar<
     // `transition_when_else` then animates *from* that base toward the
     // open state, giving the first toggle its animation.
     div()
-        .id("terminal-search-row")
+        .id(ElementId::Name(format!("{prefix}-row").into()))
         .flex()
         .flex_col()
         .items_end()
@@ -318,7 +330,7 @@ pub fn render_search_bar<
         .h(px(0.0))
         .opacity(0.0)
         .when(visible, |el| el.occlude())
-        .with_transition("terminal-search-row-height")
+        .with_transition(ElementId::Name(format!("{prefix}-row-height").into()))
         .transition_when_else(
             visible,
             duration_slow(),
