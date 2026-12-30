@@ -22,8 +22,9 @@ use crate::types::{BlockKind, BlockLine, BlockSpan, BlockStatus, CommandBlock};
 
 /// Maximum retained command blocks per terminal pane.
 pub const MAX_BLOCKS: usize = 100;
-/// Maximum lines captured per block (guards against runaway `cat` floods).
-pub const MAX_LINES_PER_BLOCK: usize = 2000;
+/// Maximum lines captured per block (guards against runaway `yes` floods while
+/// allowing full capture across the terminal scrollback buffer).
+pub const MAX_LINES_PER_BLOCK: usize = 50_000;
 /// Idle settle window before heuristic prompt detection marks a block complete.
 const PROMPT_SETTLE_IDLE: Duration = Duration::from_millis(140);
 /// Minimum elapsed time before silent commands (e.g. `cd`, `mkdir`) can settle.
@@ -93,14 +94,14 @@ impl BlockEngine {
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
     }
 
-    /// True if the latest block is still executing.
+    /// True if the latest PTY-managed block is still executing.
     pub fn has_running_block(&self) -> bool {
         self.blocks
             .last()
-            .is_some_and(|b| b.status == BlockStatus::Running)
+            .is_some_and(|b| b.pty_managed && b.status == BlockStatus::Running)
     }
 
-    /// True when a running block is inside its short prompt-settle / silent
+    /// True when a running PTY-managed block is inside its short prompt-settle / silent
     /// command window and needs another animation frame to check settle timing.
     /// Once a long-running command (e.g. `sleep 60`, `tail -f`) is quietly
     /// waiting for PTY output, this returns `false` so the UI stays at 0% idle
@@ -109,7 +110,7 @@ impl BlockEngine {
         let Some(block) = self.blocks.last() else {
             return false;
         };
-        if block.status != BlockStatus::Running {
+        if !block.pty_managed || block.status != BlockStatus::Running {
             return false;
         }
         if block.last_prompt_returned || block.saw_alt_screen {
@@ -122,8 +123,8 @@ impl BlockEngine {
                 < SILENT_CMD_SETTLE_MIN + Duration::from_millis(80)
     }
 
-    /// Append a synthetic completed block (used by slash commands such as
-    /// `/agent` before/alongside live streaming integration).
+    /// Append a synthetic block (used by slash commands such as inline
+    /// `/agent` conversation blocks whose body is managed outside the PTY grid).
     pub fn push_synthetic_block(
         &mut self,
         kind: BlockKind,
@@ -142,11 +143,12 @@ impl BlockEngine {
             command,
             cwd,
             started_at: now,
-            finished_at: Some(now),
+            finished_at: (status != BlockStatus::Running).then_some(now),
             status,
             lines,
             output_rev: 1,
             collapsed: false,
+            pty_managed: false,
             start_abs_line: 0,
             start_osc_seq: 0,
             last_seen_grid_rev: 0,
@@ -166,6 +168,26 @@ impl BlockEngine {
         self.pending_scroll_bottom = true;
         self.bump_snapshot_rev();
         id
+    }
+
+    /// Update the status (and completion timestamp) of a synthetic block such
+    /// as an inline `/agent` session block.
+    pub fn update_synthetic_block_status(&mut self, block_id: u64, status: BlockStatus) -> bool {
+        let Some(block) = self
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == block_id && !b.pty_managed)
+        else {
+            return false;
+        };
+        if block.status == status {
+            return false;
+        }
+        block.status = status;
+        block.finished_at = (status != BlockStatus::Running).then(Instant::now);
+        block.output_rev = block.output_rev.wrapping_add(1);
+        self.bump_snapshot_rev();
+        true
     }
 
     /// Commands executed in this session (oldest → newest), used to rank
@@ -205,10 +227,10 @@ impl BlockEngine {
         let lower = cmd.to_ascii_lowercase();
         let is_clear = lower == "clear" || lower == "cls" || lower == "clear-host";
 
-        // Finalize any still-running prior block before launching a new one.
+        // Finalize any still-running prior PTY block before launching a new one.
         let now = Instant::now();
         if let Some(prev) = self.blocks.last_mut() {
-            if prev.status == BlockStatus::Running {
+            if prev.pty_managed && prev.status == BlockStatus::Running {
                 prev.status = BlockStatus::Done;
                 prev.finished_at = Some(now);
             }
@@ -247,6 +269,7 @@ impl BlockEngine {
                 lines: Vec::new(),
                 output_rev: 0,
                 collapsed: false,
+                pty_managed: true,
                 start_abs_line,
                 start_osc_seq,
                 last_seen_grid_rev: grid_rev,
@@ -315,6 +338,7 @@ impl BlockEngine {
                 continue;
             }
             if let Some(prev) = self.blocks.last_mut()
+                && prev.pty_managed
                 && prev.status == BlockStatus::Running
             {
                 prev.status = BlockStatus::Done;
@@ -338,6 +362,7 @@ impl BlockEngine {
                 lines: Vec::new(),
                 output_rev: 0,
                 collapsed: false,
+                pty_managed: true,
                 start_abs_line: ext.start_abs_line,
                 start_osc_seq: ext.start_osc_seq,
                 last_seen_grid_rev: ext.grid_rev,
@@ -442,7 +467,7 @@ impl BlockEngine {
         let Some(block) = self.blocks.last_mut() else {
             return false;
         };
-        if block.status != BlockStatus::Running {
+        if !block.pty_managed || block.status != BlockStatus::Running {
             return false;
         }
 
@@ -981,5 +1006,37 @@ mod tests {
 
         let block = engine.blocks.last().expect("block exists");
         assert_eq!(block.plain_output(), "hi");
+    }
+
+    #[test]
+    fn synthetic_agent_block_is_not_overwritten_by_pty_sync_and_updates_status() {
+        let backend = Arc::new(crabport_terminal::pty::FailedPtyBackend::new("test".into()));
+        let session = Arc::new(TerminalSession::new(backend, 80, 24));
+        session.feed_escape(b"user@box:~$ ");
+
+        let mut engine = BlockEngine::new();
+        let id = engine.push_synthetic_block(
+            BlockKind::Agent,
+            "/agent check disk usage".to_string(),
+            "~".to_string(),
+            Vec::new(),
+            BlockStatus::Running,
+            MAX_BLOCKS,
+        );
+        assert!(!engine.has_running_block());
+        assert!(!engine.needs_settle_poll());
+
+        session.feed_escape(b"some unrelated terminal output\r\n");
+        let keep_polling =
+            engine.sync_from_session(&session, 0x000000, BlockEnginePrefs::default(), |_| {
+                0xFFFFFF
+            });
+        assert!(!keep_polling);
+        assert_eq!(engine.blocks.last().unwrap().status, BlockStatus::Running);
+        assert!(engine.blocks.last().unwrap().lines.is_empty());
+
+        assert!(engine.update_synthetic_block_status(id, BlockStatus::Success));
+        assert_eq!(engine.blocks.last().unwrap().status, BlockStatus::Success);
+        assert!(engine.blocks.last().unwrap().finished_at.is_some());
     }
 }

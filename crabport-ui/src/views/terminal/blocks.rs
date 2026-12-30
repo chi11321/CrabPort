@@ -6,7 +6,7 @@
 //! ANSI output, tooltips, and declarative animations.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -30,15 +30,18 @@ use gpui_animation::presence::Presence;
 use gpui_animation::preset::reveal::Reveal;
 use gpui_animation::track::{MotionScalar, lerp_hsla};
 use gpui_component::input::{
-    Enter, Escape, IndentInline, InputEvent, MoveDown, MoveRight, MoveUp, Search, Textarea,
-    TextareaState,
+    Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveRight, MoveUp, Search,
+    Textarea, TextareaState,
 };
 use gpui_component::{Sizable, Size};
 use rust_i18n::t;
 
 use crate::color::*;
+use crate::components::dropdown::Dropdown;
 use crate::components::scroll::ScrollView;
+use crate::components::tabs::{TabPane, Tabs};
 use crate::components::tooltip::TooltipController;
+use crate::views::panel::ai::{cached_model_catalog, picker_prefix};
 use crate::motion::{
     EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPRING_POPOVER, duration_base,
     duration_fast, duration_moderate, duration_popover, duration_slower,
@@ -46,8 +49,13 @@ use crate::motion::{
 use crate::views::terminal::color::ansi_color_to_rgb;
 use crate::views::terminal::fonts::{font_family, palette};
 
-/// Maximum lines rendered inside one expanded block card in the UI.
-const MAX_RENDERED_LINES_PER_BLOCK: usize = 300;
+/// Blocks exceeding this line count switch to outer-scroll-driven virtualized
+/// line-slice rendering so arbitrary multi-thousand-line outputs stay 120fps
+/// without hiding or truncating lines.
+const VIRTUAL_LINE_THRESHOLD: usize = 120;
+/// Line-window quantization step so small pixel scrolls reuse the cached
+/// `StyledText`, ANSI highlight runs, and link scan results.
+const VIRTUAL_LINE_CHUNK: usize = 32;
 const BLOCKS_TOP_PAD_SINGLE: f32 = 12.0;
 const BLOCKS_TOP_PAD_MULTI: f32 = 34.0;
 const BLOCKS_TOP_PAD_SEARCH: f32 = 42.0;
@@ -68,6 +76,10 @@ const MIN_SEARCH_OUTPUT_H: f32 = 60.0;
 pub struct BlockSearchHit {
     pub block_id: u64,
     pub line_idx: usize,
+    /// 0-based line index within the block's currently displayed lines
+    /// (matches `line_idx` when not filtering, or the filtered row index when
+    /// `filter_only` is enabled).
+    pub display_line_idx: usize,
     /// 0-based occurrence index inside the rendered output text of `block_id`.
     pub occ_in_block: usize,
 }
@@ -153,11 +165,8 @@ fn line_matches_query(line: &BlockLine, query: &str) -> bool {
 
 /// Compute all search hits across `blocks` for `query`.
 ///
-/// - When `filter_only` is `true`, scans **all** `block.lines` (keeping up to
-///   `MAX_RENDERED_LINES_PER_BLOCK` matching lines per block, matching what the
-///   filtered UI renders).
-/// - When `filter_only` is `false`, scans each block's rendered `visible_lines`
-///   window (`MAX_RENDERED_LINES_PER_BLOCK` trailing lines).
+/// Scans **every** captured line in each block without truncation — both in
+/// full-output mode and in filter-only mode.
 pub fn compute_block_search_hits(
     blocks: &[CommandBlock],
     query: &str,
@@ -177,29 +186,27 @@ pub fn compute_block_search_hits(
                 if ranges.is_empty() {
                     continue;
                 }
-                if matched_lines >= MAX_RENDERED_LINES_PER_BLOCK {
-                    break;
-                }
+                let display_line_idx = matched_lines;
                 matched_lines += 1;
                 for _ in ranges {
                     hits.push(BlockSearchHit {
                         block_id: block.id,
                         line_idx,
+                        display_line_idx,
                         occ_in_block,
                     });
                     occ_in_block += 1;
                 }
             }
         } else {
-            let total = block.lines.len();
-            let start = total.saturating_sub(MAX_RENDERED_LINES_PER_BLOCK);
-            for (rel_idx, line) in block.lines[start..].iter().enumerate() {
+            for (line_idx, line) in block.lines.iter().enumerate() {
                 let plain = line.plain_text();
                 let ranges = find_case_insensitive_ranges(&plain, query);
                 for _ in ranges {
                     hits.push(BlockSearchHit {
                         block_id: block.id,
-                        line_idx: start + rel_idx,
+                        line_idx,
+                        display_line_idx: line_idx,
                         occ_in_block,
                     });
                     occ_in_block += 1;
@@ -210,10 +217,104 @@ pub fn compute_block_search_hits(
     hits
 }
 
+/// Estimate terminal display columns of one `BlockLine` (wide/CJK codepoints
+/// count as 2 columns, combining/control chars as 0, others as 1) so line
+/// wrapping height estimates stay accurate for virtualized scrolling.
+fn estimate_line_display_cols(line: &BlockLine) -> usize {
+    let mut cols = 0usize;
+    for span in &line.spans {
+        for ch in span.text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let cp = ch as u32;
+            let wide = matches!(
+                cp,
+                0x1100..=0x115F
+                    | 0x2E80..=0x303E
+                    | 0x3041..=0x33FF
+                    | 0x3400..=0x4DBF
+                    | 0x4E00..=0xA4CF
+                    | 0xAC00..=0xD7A3
+                    | 0xF900..=0xFAFF
+                    | 0xFE10..=0xFE6F
+                    | 0xFF01..=0xFF60
+                    | 0xFFE0..=0xFFE6
+                    | 0x1F300..=0x1FAFF
+                    | 0x20000..=0x3FFFF
+            );
+            cols += if wide { 2 } else { 1 };
+        }
+    }
+    cols.max(1)
+}
+
+/// Build cumulative visual Y offsets (length `lines.len() + 1`) for virtualized
+/// line-slice rendering of a tall command block.
+fn build_line_y_offsets(lines: &[&BlockLine], wrap_cols: usize, line_h: f32) -> Vec<f32> {
+    let wrap_cols = wrap_cols.max(16);
+    let mut offsets = Vec::with_capacity(lines.len() + 1);
+    let mut y = 0.0f32;
+    offsets.push(0.0);
+    for line in lines {
+        let visual_rows = estimate_line_display_cols(line).div_ceil(wrap_cols).max(1);
+        y += visual_rows as f32 * line_h;
+        offsets.push(y);
+    }
+    offsets
+}
+
+/// Compute the quantized `[vis_start..vis_end)` line slice overlapping
+/// `[rel_top, rel_bottom]` inside a virtualized block whose cumulative line Y
+/// offsets are `y_offsets`. Optionally keeps `pinned_range` mounted (e.g.
+/// while the user is actively dragging a text selection).
+fn compute_virtual_line_window(
+    y_offsets: &[f32],
+    rel_top: f32,
+    rel_bottom: f32,
+    pinned_range: Option<Range<usize>>,
+) -> Range<usize> {
+    let total_lines = y_offsets.len().saturating_sub(1);
+    if total_lines == 0 {
+        return 0..0;
+    }
+    if total_lines <= VIRTUAL_LINE_THRESHOLD {
+        return 0..total_lines;
+    }
+    // First line whose bottom edge (`y_offsets[i + 1]`) reaches `rel_top`.
+    let raw_start = y_offsets[1..]
+        .partition_point(|&bottom| bottom < rel_top)
+        .min(total_lines - 1);
+    // First line whose top edge (`y_offsets[i]`) exceeds `rel_bottom`.
+    let raw_end = y_offsets[..total_lines]
+        .partition_point(|&top| top <= rel_bottom)
+        .clamp(raw_start + 1, total_lines);
+
+    let mut vis_start = (raw_start / VIRTUAL_LINE_CHUNK) * VIRTUAL_LINE_CHUNK;
+    let mut vis_end = raw_end
+        .div_ceil(VIRTUAL_LINE_CHUNK)
+        .saturating_mul(VIRTUAL_LINE_CHUNK)
+        .min(total_lines);
+
+    if let Some(pin) = pinned_range {
+        let pin_start = pin.start.min(total_lines.saturating_sub(1));
+        let pin_end = pin.end.clamp(pin_start + 1, total_lines);
+        vis_start = vis_start.min(pin_start);
+        vis_end = vis_end.max(pin_end);
+    }
+    if vis_start >= vis_end {
+        vis_start = vis_end.saturating_sub(1);
+    }
+    vis_start..vis_end
+}
+
 /// Active mouse text selection inside a single Blocks command block's output.
 #[derive(Clone, Debug)]
 pub struct BlockOutputSelection {
     pub block_id: u64,
+    /// Display line slice (`vis_start..vis_end`) from which `text` was built,
+    /// so virtualized scroll updates never misalign byte offsets.
+    pub line_range: Range<usize>,
     pub anchor: usize,
     pub head: usize,
     pub dragging: bool,
@@ -250,6 +351,7 @@ impl BlockOutputSelection {
 pub enum BlockOutputSelEvent {
     Begin {
         block_id: u64,
+        line_range: Range<usize>,
         anchor: usize,
         head: usize,
         dragging: bool,
@@ -273,17 +375,28 @@ pub struct HoveredOutputLink {
 }
 
 /// Cached rendered output text, ANSI base highlight runs, and detected links
-/// for one command block so steady-state repaint frames skip indent-space
-/// conversion, highlight building, and filesystem link scans completely.
+/// for one command block's active line slice so steady-state repaint frames
+/// skip indent-space conversion, highlight building, and filesystem link scans.
 struct CachedBlockOutput {
     output_rev: u64,
-    truncated_count: usize,
+    vis_start: usize,
+    vis_end: usize,
     is_local: bool,
     base_cwd: String,
     filter_key: String,
     full_text: SharedString,
     base_runs: Vec<(Range<usize>, HighlightStyle)>,
     links: Arc<Vec<OutputLink>>,
+}
+
+/// Cached per-line cumulative Y offsets for one tall command block so viewport
+/// virtualization and jump-to-search-line stay O(log N) per frame.
+struct CachedLineLayout {
+    output_rev: u64,
+    filter_key: String,
+    wrap_cols: usize,
+    line_h_tenths: u32,
+    y_offsets: Vec<f32>,
 }
 
 /// True when the platform's link-click modifier (`⌘` on macOS, `Ctrl` on
@@ -361,6 +474,17 @@ pub fn open_output_link(target: &OutputLinkTarget, cx: &mut App) {
     }
 }
 
+/// Block-type filter inside the bottom composer's Context Block selector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContextBlockFilter {
+    #[default]
+    All,
+    /// Native terminal command blocks (shell output).
+    Shell,
+    /// Completed or prior inline `/agent` conversation blocks.
+    Agent,
+}
+
 /// Per-pane Blocks Mode controller state stored inside [`super::TerminalView`].
 pub struct BlocksState {
     pub engine: BlockEngine,
@@ -375,13 +499,59 @@ pub struct BlocksState {
     pub hovered_link: Option<HoveredOutputLink>,
     /// Whether the link-click modifier (`⌘` on macOS, `Ctrl` on Win/Linux) is held.
     pub link_modifier_held: bool,
+    /// Per-block inline `/agent` conversation entities keyed by `block.id`.
+    pub agent_blocks: HashMap<u64, Entity<super::block_agent::BlockAgentView>>,
+    /// When `true`, the bottom Blocks composer is in Agent Mode: inputs go
+    /// straight into `active_agent_block_id` (creating one on the first send)
+    /// until the user clicks the active Agent button to close Agent Mode.
+    pub agent_mode: bool,
+    /// The single `BlockKind::Agent` block currently receiving initial and
+    /// follow-up inputs from the bottom composer while `agent_mode == true`.
+    pub active_agent_block_id: Option<u64>,
+    /// Ordered list of command block IDs selected in the bottom composer as
+    /// explicit context for the next Agent prompt.
+    pub agent_context_block_ids: Vec<u64>,
+    /// Whether the upward context-block selector popover above the composer is
+    /// currently open.
+    pub context_picker_open: bool,
+    /// Active block-type filter inside the context-block selector popover.
+    pub context_picker_filter: ContextBlockFilter,
+    /// Whether the provider·model `Dropdown` in the bottom composer is open.
+    pub model_combo_open: bool,
+    /// Lazily created search input for the bottom composer's model dropdown.
+    pub model_combo_search: Option<Entity<InputState>>,
+    /// Cached fetched model lists per provider id for the bottom input picker.
+    pub models_by_provider: HashMap<String, Vec<String>>,
+    /// `"{provider_id}|{base_url}"` keys already fetched this session.
+    pub model_fetch_attempts: HashSet<String>,
+    /// Active `/models` fetches in flight for the bottom input picker.
+    pub model_fetching_count: usize,
+    /// Scroll handles for each tab pane (`All` / `Shell` / `Agent`) inside the
+    /// upward context-block selector popover.
+    pub context_scroll_handles: [ScrollHandle; 3],
+    /// Tracks whether the context-block popover's `Tabs` group was mounted on
+    /// the prior frame so closing cleanly resets its transition state.
+    ctx_popup_was_mounted: bool,
+    /// Snapshot of recently attached context chips (`(block_id, is_agent, cmd)`)
+    /// kept alive while their inline `Reveal` / row `Presence` exit transitions
+    /// finish smoothly.
+    ctx_chip_snapshots: Vec<(u64, bool, String)>,
     /// Per-block cached text, ANSI runs, and link scan results keyed by `block.id`.
     output_render_cache: HashMap<u64, CachedBlockOutput>,
+    /// Per-block cached cumulative line Y offsets for tall-block virtualization.
+    line_layout_cache: HashMap<u64, CachedLineLayout>,
+    /// Last measured inner width (px) of the Blocks feed container, used to
+    /// estimate soft-wrapped visual row counts accurately.
+    feed_content_width: Rc<RefCell<f32>>,
     /// Measured heights of rendered block cards for viewport virtualization.
     block_heights: Rc<RefCell<HashMap<u64, MeasuredBlockHeight>>>,
     /// Last rendered Y offset (px from scroll top) per displayed block id,
     /// enabling instant jump-to-block for Ctrl+F search even when off-screen.
     last_block_offsets: HashMap<u64, f32>,
+    /// Last header height + font line height used during render, for accurate
+    /// line-level search scrolling.
+    last_header_h: f32,
+    last_line_h: f32,
     /// When set, the very next `InputEvent::Change` refreshes inline ghost text
     /// without re-opening the completion popup (used right after accepting a
     /// completed command or restoring a history entry).
@@ -421,8 +591,21 @@ impl Default for BlocksState {
     }
 }
 
+/// True when a `ScrollHandle` is pinned at (or within `28px` of) the bottom
+/// edge — used by both Shell blocks and inline Agent blocks for AI-style
+/// sticky auto-scrolling that pauses as soon as the user scrolls up.
+pub(crate) fn is_scroll_handle_at_bottom(handle: &ScrollHandle) -> bool {
+    let max_y = f32::from(handle.max_offset().y);
+    if max_y <= 1.0 {
+        return true;
+    }
+    let cur_y = (-f32::from(handle.offset().y)).max(0.0);
+    (max_y - cur_y) <= 28.0
+}
+
 impl BlocksState {
     pub fn new() -> Self {
+        let (models_by_provider, _) = cached_model_catalog();
         Self {
             engine: BlockEngine::new(),
             completion: CompletionEngine::new(),
@@ -432,9 +615,27 @@ impl BlocksState {
             output_selection: None,
             hovered_link: None,
             link_modifier_held: false,
+            agent_blocks: HashMap::new(),
+            agent_mode: false,
+            active_agent_block_id: None,
+            agent_context_block_ids: Vec::new(),
+            context_picker_open: false,
+            context_picker_filter: ContextBlockFilter::All,
+            model_combo_open: false,
+            model_combo_search: None,
+            models_by_provider,
+            model_fetch_attempts: HashSet::new(),
+            model_fetching_count: 0,
+            context_scroll_handles: [ScrollHandle::new(), ScrollHandle::new(), ScrollHandle::new()],
+            ctx_popup_was_mounted: false,
+            ctx_chip_snapshots: Vec::new(),
             output_render_cache: HashMap::new(),
+            line_layout_cache: HashMap::new(),
+            feed_content_width: Rc::new(RefCell::new(0.0)),
             block_heights: Rc::new(RefCell::new(HashMap::new())),
             last_block_offsets: HashMap::new(),
+            last_header_h: 32.0,
+            last_line_h: 18.0,
             suppress_auto_open_once: false,
             remote_available_commands: None,
             remote_commands_probe_started: false,
@@ -517,6 +718,7 @@ impl BlocksState {
         match ev {
             BlockOutputSelEvent::Begin {
                 block_id,
+                line_range,
                 anchor,
                 head,
                 dragging,
@@ -525,6 +727,7 @@ impl BlocksState {
                 self.engine.selected_block = Some(block_id);
                 self.output_selection = Some(BlockOutputSelection {
                     block_id,
+                    line_range,
                     anchor,
                     head,
                     dragging,
@@ -585,10 +788,33 @@ impl BlocksState {
     /// Scroll the Blocks feed so `block_id` is brought cleanly into view
     /// (works even when the block is currently virtualized off-screen).
     pub fn scroll_to_block(&self, block_id: u64) {
-        if let Some(&y) = self.last_block_offsets.get(&block_id) {
-            let target = (y - 16.0).max(0.0);
-            self.scroll_handle.set_offset(point(px(0.0), px(-target)));
-        }
+        self.scroll_to_block_line(block_id, None);
+    }
+
+    /// Scroll the Blocks feed to a specific display line inside `block_id`
+    /// (used when stepping through per-block Ctrl+F matches inside very tall
+    /// virtualized command blocks).
+    pub fn scroll_to_block_line(&self, block_id: u64, display_line_idx: Option<usize>) {
+        let Some(&block_y) = self.last_block_offsets.get(&block_id) else {
+            return;
+        };
+        let target = if let Some(line_idx) = display_line_idx {
+            let line_y = self
+                .line_layout_cache
+                .get(&block_id)
+                .and_then(|layout| layout.y_offsets.get(line_idx).copied())
+                .unwrap_or_else(|| line_idx as f32 * self.last_line_h.max(14.0));
+            let viewport_h = f32::from(self.scroll_handle.bounds().size.height);
+            let lead = if viewport_h > 80.0 {
+                (viewport_h * 0.32).max(56.0)
+            } else {
+                56.0
+            };
+            (block_y + self.last_header_h + 38.0 + line_y - lead).max(0.0)
+        } else {
+            (block_y - 16.0).max(0.0)
+        };
+        self.scroll_handle.set_offset(point(px(0.0), px(-target)));
     }
 
     /// Reset the completion popup scroll position to the top (called whenever
@@ -740,7 +966,10 @@ impl BlocksState {
             let live_ids: std::collections::HashSet<u64> =
                 self.engine.blocks.iter().map(|b| b.id).collect();
             self.block_select_anims.retain(|id, _| live_ids.contains(id));
+            self.agent_blocks.retain(|id, _| live_ids.contains(id));
             self.output_render_cache
+                .retain(|id, _| live_ids.contains(id));
+            self.line_layout_cache
                 .retain(|id, _| live_ids.contains(id));
             self.block_heights
                 .borrow_mut()
@@ -749,11 +978,154 @@ impl BlocksState {
         out
     }
 
-    pub fn clear_blocks(&mut self) {
+    /// Enter Agent Mode in the bottom composer (ready to pick model, select
+    /// context blocks, and send initial + follow-up prompts into one Agent block).
+    pub fn enter_agent_mode(&mut self) {
+        self.agent_mode = true;
+        self.completion.dismiss();
+    }
+
+    /// Close Agent Mode (only triggered when the user explicitly exits via
+    /// the pinned `/agent` badge or Backspace at start of input).
+    pub fn exit_agent_mode(&mut self) {
+        self.agent_mode = false;
+        self.active_agent_block_id = None;
+        self.agent_context_block_ids.clear();
+        self.context_picker_open = false;
+        self.context_picker_filter = ContextBlockFilter::All;
+        self.model_combo_open = false;
+    }
+
+    /// True if `block_id` matches `filter` and is eligible to be attached as
+    /// context (excludes the currently active Agent block itself since its own
+    /// transcript is already in memory).
+    pub fn block_matches_context_filter(&self, block_id: u64, filter: ContextBlockFilter) -> bool {
+        if self.agent_mode && self.active_agent_block_id == Some(block_id) {
+            return false;
+        }
+        let is_agent = self.agent_blocks.contains_key(&block_id);
+        match filter {
+            ContextBlockFilter::All => true,
+            ContextBlockFilter::Shell => !is_agent,
+            ContextBlockFilter::Agent => is_agent,
+        }
+    }
+
+    /// Toggle whether `block_id` is attached as explicit context for the next
+    /// Agent prompt.
+    pub fn toggle_context_block(&mut self, block_id: u64) {
+        if self.agent_mode && self.active_agent_block_id == Some(block_id) {
+            return;
+        }
+        if let Some(pos) = self
+            .agent_context_block_ids
+            .iter()
+            .position(|&id| id == block_id)
+        {
+            self.agent_context_block_ids.remove(pos);
+        } else if self.engine.blocks.iter().any(|b| b.id == block_id) {
+            self.agent_context_block_ids.push(block_id);
+        }
+    }
+
+    /// True when every eligible block matching `filter` is currently attached
+    /// as Agent context (and there is at least one such block).
+    pub fn are_all_context_blocks_selected(&self, filter: ContextBlockFilter) -> bool {
+        let mut any = false;
+        for b in &self.engine.blocks {
+            if self.block_matches_context_filter(b.id, filter) {
+                any = true;
+                if !self.agent_context_block_ids.contains(&b.id) {
+                    return false;
+                }
+            }
+        }
+        any
+    }
+
+    /// Toggle Select All / Deselect All for all eligible blocks matching
+    /// `filter`: if all are already selected, deselects them all; otherwise
+    /// selects them all.
+    pub fn toggle_select_all_context_blocks(&mut self, filter: ContextBlockFilter) {
+        if self.are_all_context_blocks_selected(filter) {
+            self.clear_context_blocks_by_filter(filter);
+        } else {
+            self.select_context_blocks_by_filter(filter);
+        }
+    }
+
+    /// Select all eligible blocks matching `filter` into Agent context (adding
+    /// any not yet selected while preserving existing order).
+    pub fn select_context_blocks_by_filter(&mut self, filter: ContextBlockFilter) {
+        for b in &self.engine.blocks {
+            if self.block_matches_context_filter(b.id, filter)
+                && !self.agent_context_block_ids.contains(&b.id)
+            {
+                self.agent_context_block_ids.push(b.id);
+            }
+        }
+    }
+
+    /// Clear attached blocks matching `filter` (or all when `All`).
+    pub fn clear_context_blocks_by_filter(&mut self, filter: ContextBlockFilter) {
+        if filter == ContextBlockFilter::All {
+            self.agent_context_block_ids.clear();
+            return;
+        }
+        let remove_ids: HashSet<u64> = self
+            .engine
+            .blocks
+            .iter()
+            .filter(|b| self.block_matches_context_filter(b.id, filter))
+            .map(|b| b.id)
+            .collect();
+        self.agent_context_block_ids
+            .retain(|id| !remove_ids.contains(id));
+    }
+
+    /// Prune UI caches & evicted inline Agent blocks after pushing synthetic blocks.
+    pub fn prune_evicted_blocks(&mut self, cx: &mut App) {
+        let live_ids: HashSet<u64> = self.engine.blocks.iter().map(|b| b.id).collect();
+        let evicted: Vec<Entity<super::block_agent::BlockAgentView>> = self
+            .agent_blocks
+            .iter()
+            .filter(|(id, _)| !live_ids.contains(id))
+            .map(|(_, ent)| ent.clone())
+            .collect();
+        for ent in evicted {
+            ent.update(cx, |v, cx| v.stop_all(cx));
+        }
+        self.agent_blocks.retain(|id, _| live_ids.contains(id));
+        self.agent_context_block_ids
+            .retain(|id| live_ids.contains(id));
+        if self
+            .active_agent_block_id
+            .is_some_and(|id| !live_ids.contains(&id))
+        {
+            self.active_agent_block_id = None;
+        }
+        self.block_select_anims.retain(|id, _| live_ids.contains(id));
+        self.output_render_cache.retain(|id, _| live_ids.contains(id));
+        self.line_layout_cache.retain(|id, _| live_ids.contains(id));
+        self.block_heights
+            .borrow_mut()
+            .retain(|id, _| live_ids.contains(id));
+    }
+
+    pub fn clear_blocks(&mut self, cx: &mut App) {
+        let agents: Vec<Entity<super::block_agent::BlockAgentView>> =
+            self.agent_blocks.drain().map(|(_, ent)| ent).collect();
+        for ent in agents {
+            ent.update(cx, |v, cx| v.stop_all(cx));
+        }
+        self.active_agent_block_id = None;
+        self.agent_context_block_ids.clear();
+        self.context_picker_open = false;
         self.output_selection = None;
         self.hovered_link = None;
         self.block_select_anims.clear();
         self.output_render_cache.clear();
+        self.line_layout_cache.clear();
         self.block_heights.borrow_mut().clear();
         self.last_block_offsets.clear();
         self.engine.clear_blocks();
@@ -822,22 +1194,37 @@ impl BlocksState {
 
     /// Sync the currently running block (and fallback prompt CWD) from the
     /// live `alacritty_terminal` grid using CrabPort's active theme palette.
+    /// Preserves sticky auto-scroll: if the user scrolled up to read earlier
+    /// output, new lines do NOT yank the viewport back down.
     pub fn sync_from_session(
         &mut self,
         session: &Arc<TerminalSession>,
         prefs: BlockEnginePrefs,
     ) -> bool {
+        let was_pending = self.engine.pending_scroll_bottom;
+        let was_at_bottom = is_scroll_handle_at_bottom(&self.scroll_handle);
         let pal = palette();
         let default_bg = term_bg();
-        self.engine
-            .sync_from_session(session, default_bg, prefs, |c| ansi_color_to_rgb(c, pal))
+        let still_running = self
+            .engine
+            .sync_from_session(session, default_bg, prefs, |c| ansi_color_to_rgb(c, pal));
+        if !was_pending && !was_at_bottom {
+            self.engine.pending_scroll_bottom = false;
+        }
+        still_running
     }
 
-    /// Consume and execute any pending auto-scroll-to-bottom after rendering.
-    pub fn flush_scroll_bottom(&mut self) {
+    /// Consume and execute any pending auto-scroll-to-bottom both immediately
+    /// and right after the current frame's layout pass finishes so newly added
+    /// output lines never lag one frame below the fold.
+    pub fn flush_scroll_bottom(&mut self, window: &mut Window, cx: &mut App) {
         if self.engine.pending_scroll_bottom {
             self.engine.pending_scroll_bottom = false;
             self.scroll_handle.scroll_to_bottom();
+            let scroll = self.scroll_handle.clone();
+            window.defer(cx, move |_w, _cx| {
+                scroll.scroll_to_bottom();
+            });
         }
     }
 }
@@ -871,6 +1258,29 @@ pub struct BlocksRenderCallbacks {
     pub on_rerun_selected_block: Rc<dyn Fn(&mut App)>,
     pub on_copy_selected_block: Rc<dyn Fn(&mut App)>,
     pub on_open_search: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_toggle_agent_mode: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_toggle_context_picker: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_set_context_filter: Rc<dyn Fn(ContextBlockFilter, &mut App)>,
+    pub on_toggle_context_block: Rc<dyn Fn(u64, &mut Window, &mut App)>,
+    pub on_select_all_context_blocks: Rc<dyn Fn(ContextBlockFilter, &mut App)>,
+    pub on_clear_context_blocks: Rc<dyn Fn(ContextBlockFilter, &mut App)>,
+    pub on_toggle_model_combo: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_select_model: Rc<dyn Fn(String, String, &mut Window, &mut App)>,
+    pub on_stop_agent: Rc<dyn Fn(&mut App)>,
+}
+
+/// Ensure the bottom composer's model picker search input is initialized.
+pub fn ensure_blocks_model_search(
+    blocks: &mut BlocksState,
+    window: &mut Window,
+    cx: &mut Context<super::TerminalView>,
+) {
+    if blocks.model_combo_search.is_some() {
+        return;
+    }
+    blocks.model_combo_search = Some(cx.new(|cx| {
+        InputState::new(window, cx).placeholder(t!("ai_panel.search_models").to_string())
+    }));
 }
 
 /// Focus the Blocks composer's `InputState` via its own `.focus(window, cx)`
@@ -1009,6 +1419,13 @@ pub fn render_blocks_view(
         // blocks overlapping the visible viewport + overscan margin.
         let header_h: f32 = if multi_pane { 30.0 } else { 32.0 };
         let line_h: f32 = f32::from(font_size) * 1.38;
+        blocks.last_header_h = header_h;
+        blocks.last_line_h = line_h;
+        let measured_feed_w = *blocks.feed_content_width.borrow();
+        let card_pad_px = if multi_pane { 20.0 } else { 24.0 };
+        let avail_text_w = (measured_feed_w - card_pad_px - 6.0).max(240.0);
+        let approx_char_w = (f32::from(font_size) * 0.6).max(6.0);
+        let wrap_cols = ((avail_text_w / approx_char_w).floor() as usize).max(24);
         let measured_map = blocks.block_heights.borrow();
         let mut slot_ranges: Vec<(f32, f32)> = Vec::with_capacity(displayed_indices.len());
         let mut cursor_y: f32 = f32::from(top_pad);
@@ -1024,7 +1441,7 @@ pub fn render_blocks_view(
             let card_h = measured_map
                 .get(&b.id)
                 .filter(|m| {
-                    m.output_rev == b.output_rev
+                    (blocks.agent_blocks.contains_key(&b.id) || m.output_rev == b.output_rev)
                         && m.collapsed == effective_collapsed
                         && m.filter_active == block_filter_active
                         && m.search_open == block_search_open
@@ -1033,24 +1450,32 @@ pub fn render_blocks_view(
                 .unwrap_or_else(|| {
                     if effective_collapsed {
                         header_h + COLLAPSED_SUMMARY_H
+                    } else if blocks.agent_blocks.contains_key(&b.id) {
+                        header_h + 180.0
                     } else if block_filter_active {
                         let matched = b
                             .lines
                             .iter()
                             .filter(|l| line_matches_query(l, search.query))
-                            .count()
-                            .min(MAX_RENDERED_LINES_PER_BLOCK);
+                            .count();
                         let body_h = (matched.max(1) as f32 * line_h + 44.0).max(MIN_SEARCH_OUTPUT_H);
                         header_h + body_h
                     } else {
-                        let vis_lines = b.lines.len().min(MAX_RENDERED_LINES_PER_BLOCK);
+                        let cached_total_h = blocks
+                            .line_layout_cache
+                            .get(&b.id)
+                            .filter(|l| l.output_rev == b.output_rev && l.filter_key.is_empty())
+                            .and_then(|l| l.y_offsets.last().copied());
+                        let vis_lines = b.lines.len();
                         let min_body = if block_search_open {
                             MIN_SEARCH_OUTPUT_H
                         } else {
                             MIN_EXPANDED_OUTPUT_H
                         };
                         let extra = if block_search_open { 42.0 } else { 18.0 };
-                        let body_h = if vis_lines == 0 {
+                        let body_h = if let Some(h) = cached_total_h {
+                            (h + extra).max(min_body)
+                        } else if vis_lines == 0 {
                             min_body
                         } else {
                             (vis_lines as f32 * line_h + extra).max(min_body)
@@ -1114,7 +1539,6 @@ pub fn render_blocks_view(
         let mut list = div()
             .w_full()
             .min_w_0()
-            .overflow_hidden()
             .flex()
             .flex_col()
             .px(list_px)
@@ -1141,8 +1565,18 @@ pub fn render_blocks_view(
         let local_home = is_local.then(dirs::home_dir).flatten();
         let output_sel_ref = blocks.output_selection.as_ref();
         let hovered_link_ref = blocks.hovered_link.as_ref();
+        let agent_blocks_ref = &blocks.agent_blocks;
+        let active_agent_block_id = if blocks.agent_mode {
+            blocks.active_agent_block_id
+        } else {
+            None
+        };
+        let attached_context_ids: HashSet<u64> =
+            blocks.agent_context_block_ids.iter().copied().collect();
         let render_cache = &mut blocks.output_render_cache;
+        let line_layout_cache = &mut blocks.line_layout_cache;
         let block_heights_rc = blocks.block_heights.clone();
+        let feed_width_rc = blocks.feed_content_width.clone();
 
         for ((offset_pos, &b_idx), select_p) in
             visible_slice.iter().enumerate().zip(block_select_ps)
@@ -1150,6 +1584,7 @@ pub fn render_blocks_view(
             let block = &blocks.engine.blocks[b_idx];
             let block_id = block.id;
             let block_rev = block.output_rev;
+            let block_top_y = slot_ranges[first_vis + offset_pos].0;
             let is_search_target = search.target_block_id == Some(block_id);
             let block_search_bar = if is_search_target {
                 search_bar.take()
@@ -1163,11 +1598,18 @@ pub fn render_blocks_view(
             let is_last = first_vis + offset_pos + 1 == total_disp;
             let block_sel = output_sel_ref.filter(|s| s.block_id == block_id);
             let block_hovered_link = hovered_link_ref.filter(|h| h.block_id == block_id);
+            let agent_view = agent_blocks_ref.get(&block_id).cloned();
+            let is_active_agent_block = active_agent_block_id == Some(block_id);
+            let is_attached_context = attached_context_ids.contains(&block_id);
             let heights_for_canvas = block_heights_rc.clone();
+            let width_for_canvas = feed_width_rc.clone();
 
             let card = render_command_block(
                 pane_id,
                 block,
+                agent_view,
+                is_active_agent_block,
+                is_attached_context,
                 select_p,
                 multi_pane,
                 pane_active,
@@ -1179,7 +1621,13 @@ pub fn render_blocks_view(
                 link_mod_held,
                 search,
                 block_search_bar,
+                block_top_y,
+                header_h,
+                scroll_top,
+                viewport_h,
+                wrap_cols,
                 render_cache,
+                line_layout_cache,
                 &mono_family,
                 font_size,
                 tooltip.clone(),
@@ -1188,11 +1636,16 @@ pub fn render_blocks_view(
                 cx,
             );
 
-            // Measure exact rendered card height in prepaint (zero paint cost)
-            // so virtualization spacers match true layout heights without drift.
+            // Measure exact rendered card height & width in prepaint (zero
+            // paint cost) so block-level spacers and wrapped-line height
+            // estimates stay synchronized with real layout dimensions.
             let measure_probe = canvas(
                 move |bounds, _window, _cx| {
                     let h = f32::from(bounds.size.height);
+                    let w = f32::from(bounds.size.width);
+                    if w > 1.0 {
+                        *width_for_canvas.borrow_mut() = w;
+                    }
                     if h > 1.0 {
                         heights_for_canvas.borrow_mut().insert(
                             block_id,
@@ -1470,7 +1923,21 @@ pub fn render_blocks_view(
     };
 
     // Pinned bottom Blocks-style composer panel
+    let draft_text = input_state.read(cx).value().to_string();
+    let draft_starts_agent = draft_text.trim_start().starts_with("/agent");
+    let agent_mode = blocks.agent_mode;
+    let show_agent_controls = agent_mode
+        || draft_starts_agent
+        || blocks.context_picker_open
+        || !blocks.agent_context_block_ids.is_empty();
+    let active_agent_busy = agent_mode
+        && blocks
+            .active_agent_block_id
+            .and_then(|id| blocks.agent_blocks.get(&id))
+            .is_some_and(|ent| ent.read(cx).is_streaming_or_compacting());
+
     let on_interrupt = callbacks.on_interrupt.clone();
+    let on_stop_agent = callbacks.on_stop_agent.clone();
     let on_clear = callbacks.on_clear.clone();
     let on_submit = callbacks.on_submit.clone();
     let on_history_nav = callbacks.on_history_nav.clone();
@@ -1491,23 +1958,40 @@ pub fn render_blocks_view(
     let on_clear_key = callbacks.on_clear.clone();
     let on_open_search_action = callbacks.on_open_search.clone();
     let on_open_search_key = callbacks.on_open_search.clone();
+    let on_toggle_agent_mode = callbacks.on_toggle_agent_mode.clone();
+    let on_toggle_context_picker = callbacks.on_toggle_context_picker.clone();
+    let on_toggle_context_picker_close = callbacks.on_toggle_context_picker.clone();
+    let on_set_context_filter = callbacks.on_set_context_filter.clone();
+    let on_toggle_context_block_list = callbacks.on_toggle_context_block.clone();
+    let on_toggle_context_block_chip = callbacks.on_toggle_context_block.clone();
+    let on_select_all_ctx = callbacks.on_select_all_context_blocks.clone();
+    let on_clear_ctx = callbacks.on_clear_context_blocks.clone();
+    let on_toggle_model_combo = callbacks.on_toggle_model_combo.clone();
+    let on_select_model = callbacks.on_select_model.clone();
     let input_for_right = input_state.clone();
     let input_for_keys = input_state.clone();
-    let comp_open_for_keys =
-        completion_enabled && blocks.completion.open && !blocks.completion.items.is_empty();
+    let comp_open_for_keys = !agent_mode
+        && completion_enabled
+        && blocks.completion.open
+        && !blocks.completion.items.is_empty();
     let comp_user_navigated = comp_open_for_keys && blocks.completion.user_navigated;
-    let has_comp_candidates = completion_enabled && !blocks.completion.items.is_empty();
+    let has_comp_candidates =
+        !agent_mode && completion_enabled && !blocks.completion.items.is_empty();
     let has_output_sel = blocks.has_output_selection();
-    let is_multiline_draft = input_state.read(cx).value().contains('\n');
+    let is_multiline_draft = draft_text.contains('\n');
     let blocks_kb = crate::keybinds::resolve_blocks_keybinds();
     let complete_is_plain_tab = blocks_kb.complete_is_plain_tab();
 
-    let focus_accent = if sync_input {
+    let focus_accent = if agent_mode || draft_starts_agent {
+        term_magenta()
+    } else if sync_input {
         term_yellow()
     } else {
         input_border_focused()
     };
-    let composer_rest_border: Hsla = if pane_active {
+    let composer_rest_border: Hsla = if agent_mode && pane_active {
+        rgba((term_magenta() << 8) | 0xA8).into()
+    } else if pane_active {
         rgba((border() << 8) | 0xB8).into()
     } else {
         rgba((border() << 8) | 0x66).into()
@@ -1528,20 +2012,703 @@ pub fn render_blocks_view(
     let composer_border_color =
         lerp_hsla(composer_rest_border, composer_focus_border, composer_focus_p);
 
+    // Searchable provider·model dropdown rendered inside the bottom input area
+    // whenever Agent mode is active (or while typing `/agent`).
+    let model_combo_el: Option<AnyElement> = if show_agent_controls {
+        let ai_cfg = crabport_core::config::snapshot().ai;
+        let active_id = ai_cfg
+            .active_provider()
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
+        let mut items: Vec<(String, String)> = Vec::new();
+        let mut labels: Vec<String> = Vec::new();
+        for entry in &ai_cfg.providers {
+            let prefix = picker_prefix(entry);
+            let mut pushed = false;
+            if let Some(models) = blocks.models_by_provider.get(&entry.id) {
+                for model in models {
+                    labels.push(format!("{prefix}: {model}"));
+                    items.push((entry.id.clone(), model.clone()));
+                    pushed = true;
+                }
+            }
+            if !pushed && entry.id == active_id && !ai_cfg.model.trim().is_empty() {
+                labels.push(format!("{prefix}: {}", ai_cfg.model));
+                items.push((entry.id.clone(), ai_cfg.model.clone()));
+            }
+        }
+        let selected_idx = items
+            .iter()
+            .position(|(pid, m)| pid == &active_id && m == &ai_cfg.model);
+        let mut combo = Dropdown::new(ElementId::Name(
+            format!("blocks-agent-model-combo-{pane_id}").into(),
+        ))
+        .is_open(blocks.model_combo_open)
+        .open_upward()
+        .compact()
+        .placeholder(if blocks.model_fetching_count > 0 {
+            t!("ai_panel.fetching").to_string()
+        } else {
+            t!("ai_panel.model").to_string()
+        });
+        if let Some(idx) = selected_idx {
+            combo = combo.selected(idx);
+        }
+        if let Some(search_in) = blocks.model_combo_search.clone() {
+            combo = combo.searchable(search_in);
+        }
+        for label in &labels {
+            combo = combo.item(label.clone());
+        }
+        let on_toggle_cb = on_toggle_model_combo.clone();
+        let on_select_cb = on_select_model.clone();
+        let search_for_clear = blocks.model_combo_search.clone();
+        Some(
+            combo
+                .on_toggle(move |w, cx| on_toggle_cb(w, cx))
+                .on_change(move |idx, w, cx| {
+                    if let Some((pid, model)) = items.get(idx) {
+                        on_select_cb(pid.clone(), model.clone(), w, cx);
+                    }
+                    if let Some(s) = &search_for_clear {
+                        s.update(cx, |state, cx| state.set_value("", w, cx));
+                    }
+                })
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    // Context-block checklist popover floating directly above the bottom input
+    // with smooth Popover slide + opacity easing and an animated `Tabs` group
+    // (`All` / `Native` / `Agent`) whose content height smoothly scales as
+    // panes grow or shrink.
+    let ctx_visible = blocks.context_picker_open && show_agent_controls;
+    let ctx_presence = Presence::new(
+        ElementId::Name(format!("blocks-ctx-presence-{pane_id}").into()),
+        ctx_visible,
+        duration_popover(),
+        EASE_FLUID,
+    )
+    .sample(window, cx);
+    let ctx_tabs_id = ElementId::Name(format!("blocks-ctx-tabs-{pane_id}").into());
+    if !ctx_presence.is_mounted() && blocks.ctx_popup_was_mounted {
+        blocks.ctx_popup_was_mounted = false;
+        Tabs::cleanup_animation(&ctx_tabs_id, 3);
+    }
+
+    let ctx_filter = blocks.context_picker_filter;
+    let all_eligible_blocks: Vec<(u64, bool, String, usize)> = blocks
+        .engine
+        .blocks
+        .iter()
+        .filter(|b| blocks.block_matches_context_filter(b.id, ContextBlockFilter::All))
+        .map(|b| {
+            if let Some(agent_ent) = blocks.agent_blocks.get(&b.id) {
+                let turns = agent_ent.read(cx).user_turn_count().max(1);
+                (b.id, true, b.command.clone(), turns)
+            } else {
+                (b.id, false, b.command.clone(), b.lines.len())
+            }
+        })
+        .collect();
+    let shell_eligible_blocks: Vec<(u64, bool, String, usize)> = all_eligible_blocks
+        .iter()
+        .filter(|(_, is_agent, _, _)| !*is_agent)
+        .cloned()
+        .collect();
+    let agent_eligible_blocks: Vec<(u64, bool, String, usize)> = all_eligible_blocks
+        .iter()
+        .filter(|(_, is_agent, _, _)| *is_agent)
+        .cloned()
+        .collect();
+    let active_filter_non_empty = match ctx_filter {
+        ContextBlockFilter::All => !all_eligible_blocks.is_empty(),
+        ContextBlockFilter::Shell => !shell_eligible_blocks.is_empty(),
+        ContextBlockFilter::Agent => !agent_eligible_blocks.is_empty(),
+    };
+    let all_selected_in_filter = blocks.are_all_context_blocks_selected(ctx_filter);
+    let attached_set: HashSet<u64> = blocks.agent_context_block_ids.iter().copied().collect();
+
+    let context_popup: Option<AnyElement> = if ctx_presence.is_mounted() {
+        blocks.ctx_popup_was_mounted = true;
+        let opacity = ctx_presence.progress.clamp(0.0, 1.0);
+        let slide_mb = px(4.0 - (1.0 - opacity) * 12.0);
+        let popup_pad_x = if multi_pane { px(8.0) } else { px(12.0) };
+
+        let build_ctx_pane = |pane_idx: usize,
+                              items: &[(u64, bool, String, usize)],
+                              empty_msg: String,
+                              scroll_handle: ScrollHandle|
+         -> (AnyElement, f32) {
+            const CTX_ROW_H: f32 = 26.0;
+            const CTX_ROW_GAP: f32 = 2.0;
+            const CTX_ROW_STRIDE: f32 = CTX_ROW_H + CTX_ROW_GAP;
+            const CTX_PAD_TOP: f32 = 4.0;
+            const CTX_PAD_Y: f32 = CTX_PAD_TOP * 2.0;
+            const CTX_EMPTY_H: f32 = 36.0;
+            const CTX_MAX_H: f32 = 188.0;
+            const CTX_OVERSCAN_ROWS: usize = 4;
+
+            let pane_h = if items.is_empty() {
+                CTX_EMPTY_H
+            } else {
+                let n = items.len() as f32;
+                (n * CTX_ROW_H + (n - 1.0) * CTX_ROW_GAP + CTX_PAD_Y).min(CTX_MAX_H)
+            };
+
+            let mut rows = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .px_1()
+                .py(px(CTX_PAD_TOP));
+            if items.is_empty() {
+                rows = rows.child(
+                    div()
+                        .w_full()
+                        .h(px(CTX_EMPTY_H - CTX_PAD_Y))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .text_color(rgb(text_muted()))
+                        .child(empty_msg),
+                );
+            } else {
+                let total_items = items.len();
+                let scroll_top = (-f32::from(scroll_handle.offset().y)).max(0.0);
+                let first_vis = (((scroll_top - CTX_PAD_TOP) / CTX_ROW_STRIDE)
+                    .floor()
+                    .max(0.0) as usize)
+                    .saturating_sub(CTX_OVERSCAN_ROWS)
+                    .min(total_items.saturating_sub(1));
+                let vis_span =
+                    ((pane_h / CTX_ROW_STRIDE).ceil() as usize) + CTX_OVERSCAN_ROWS * 2 + 2;
+                let last_vis = (first_vis + vis_span).min(total_items - 1);
+                let top_spacer_h = first_vis as f32 * CTX_ROW_STRIDE;
+                let bottom_spacer_h = (total_items - 1 - last_vis) as f32 * CTX_ROW_STRIDE;
+
+                if top_spacer_h > 0.5 {
+                    rows = rows.child(div().w_full().h(px(top_spacer_h)).flex_shrink_0());
+                }
+
+                for idx in first_vis..=last_vis {
+                    let (bid, is_agent_blk, cmd, metric_cnt) = &items[idx];
+                    let bid = *bid;
+                    let is_agent_blk = *is_agent_blk;
+                    let is_last_row = idx + 1 == total_items;
+                    let checked = attached_set.contains(&bid);
+                    let toggle_cb = on_toggle_context_block_list.clone();
+                    let kind_accent = if is_agent_blk {
+                        term_magenta()
+                    } else {
+                        term_cyan()
+                    };
+                    let meta_label = if is_agent_blk {
+                        t!("terminal.blocks_agent_turns_short", count = *metric_cnt).to_string()
+                    } else {
+                        format!("{metric_cnt}L")
+                    };
+                    rows = rows.child(ContextPickerRow {
+                        id: ElementId::Name(
+                            format!("blocks-ctx-row-{pane_id}-{pane_idx}-{bid}").into(),
+                        ),
+                        row_h: CTX_ROW_H,
+                        bottom_gap: if is_last_row { 0.0 } else { CTX_ROW_GAP },
+                        checked,
+                        interactive: ctx_visible,
+                        is_agent_blk,
+                        kind_accent,
+                        index_label: format!("#{}", idx + 1),
+                        cmd: cmd.clone(),
+                        meta_label,
+                        mono_family: mono_family.clone(),
+                        on_toggle: Rc::new(move |w, cx| toggle_cb(bid, w, cx)),
+                    });
+                }
+
+                if bottom_spacer_h > 0.5 {
+                    rows = rows.child(div().w_full().h(px(bottom_spacer_h)).flex_shrink_0());
+                }
+            }
+
+            let pane_el = ScrollView::new(ElementId::Name(
+                format!("blocks-ctx-scroll-{pane_id}-{pane_idx}").into(),
+            ))
+            .handle(scroll_handle)
+            .size_full()
+            .child(rows)
+            .into_any_element();
+            (pane_el, pane_h)
+        };
+
+        let (all_pane_el, all_h) = build_ctx_pane(
+            0,
+            &all_eligible_blocks,
+            t!("terminal.blocks_agent_context_empty").to_string(),
+            blocks.context_scroll_handles[0].clone(),
+        );
+        let (shell_pane_el, shell_h) = build_ctx_pane(
+            1,
+            &shell_eligible_blocks,
+            t!("terminal.blocks_agent_context_empty_shell").to_string(),
+            blocks.context_scroll_handles[1].clone(),
+        );
+        let (agent_pane_el, agent_h) = build_ctx_pane(
+            2,
+            &agent_eligible_blocks,
+            t!("terminal.blocks_agent_context_empty_agent").to_string(),
+            blocks.context_scroll_handles[2].clone(),
+        );
+
+        let active_tab_ix = match ctx_filter {
+            ContextBlockFilter::All => 0,
+            ContextBlockFilter::Shell => 1,
+            ContextBlockFilter::Agent => 2,
+        };
+        let set_filter_cb = on_set_context_filter.clone();
+        let ctx_tabs = Tabs::new(ctx_tabs_id)
+            .active(active_tab_ix)
+            .compact()
+            .ctrl_height(px(22.0))
+            .ctrl_width(px(276.0))
+            .gap_1()
+            .ctrl_style(|s| s.mx_2().mt_1p5())
+            .on_change(move |idx, _w, cx| {
+                let next = match idx {
+                    1 => ContextBlockFilter::Shell,
+                    2 => ContextBlockFilter::Agent,
+                    _ => ContextBlockFilter::All,
+                };
+                set_filter_cb(next, cx);
+            })
+            .pane(
+                TabPane::new(
+                    format!(
+                        "{} ({})",
+                        t!("terminal.blocks_agent_context_filter_all"),
+                        all_eligible_blocks.len()
+                    ),
+                    all_pane_el,
+                )
+                .height(px(all_h)),
+            )
+            .pane(
+                TabPane::new(
+                    format!(
+                        "{} ({})",
+                        t!("terminal.blocks_agent_context_filter_shell"),
+                        shell_eligible_blocks.len()
+                    ),
+                    shell_pane_el,
+                )
+                .icon("icons/square-terminal.svg")
+                .height(px(shell_h)),
+            )
+            .pane(
+                TabPane::new(
+                    format!(
+                        "{} ({})",
+                        t!("terminal.blocks_agent_context_filter_agent"),
+                        agent_eligible_blocks.len()
+                    ),
+                    agent_pane_el,
+                )
+                .icon("icons/sparkles.svg")
+                .height(px(agent_h)),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .left(popup_pad_x)
+                .right(popup_pad_x)
+                .bottom_full()
+                .mb(slide_mb)
+                .opacity(opacity)
+                .rounded(RADIUS_LG)
+                .bg(rgba((command_bg() << 8) | 0xFA))
+                .border_1()
+                .border_color(rgba((term_magenta() << 8) | 0x88))
+                .overflow_hidden()
+                .when(ctx_visible, |el| el.occlude())
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_e, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(rgba((border() << 8) | 0x55))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    svg()
+                                        .path("icons/layers.svg")
+                                        .size(px(11.5))
+                                        .text_color(rgb(term_magenta())),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(text_primary()))
+                                        .child(
+                                            t!("terminal.blocks_agent_context_title").to_string(),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .when(active_filter_non_empty, |el| {
+                                    let all_cb = on_select_all_ctx.clone();
+                                    let clr_cb = on_clear_ctx.clone();
+                                    let select_all_color = match ctx_filter {
+                                        ContextBlockFilter::Agent => term_magenta(),
+                                        ContextBlockFilter::Shell => term_cyan(),
+                                        ContextBlockFilter::All => input_border_focused(),
+                                    };
+                                    let select_all_tip = if all_selected_in_filter {
+                                        t!("terminal.blocks_agent_context_deselect_all").to_string()
+                                    } else {
+                                        t!("terminal.blocks_agent_context_all").to_string()
+                                    };
+                                    el.child(
+                                        block_action_icon(
+                                            ElementId::Name(
+                                                format!("blocks-ctx-all-{pane_id}").into(),
+                                            ),
+                                            "icons/circle-check.svg",
+                                            select_all_color,
+                                            select_all_tip,
+                                            tooltip.clone(),
+                                            move |_w, cx| all_cb(ctx_filter, cx),
+                                        )
+                                        .active(all_selected_in_filter),
+                                    )
+                                    .child(block_action_icon(
+                                        ElementId::Name(
+                                            format!("blocks-ctx-clr-{pane_id}").into(),
+                                        ),
+                                        "icons/trash.svg",
+                                        term_red(),
+                                        t!("terminal.blocks_agent_context_clear").to_string(),
+                                        tooltip.clone(),
+                                        move |_w, cx| clr_cb(ctx_filter, cx),
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("blocks-ctx-close-{pane_id}").into(),
+                                        ))
+                                        .size(px(18.0))
+                                        .rounded(RADIUS_SM)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba((surface_hover() << 8) | 0xA0)))
+                                        .on_click(move |_e, w, cx| {
+                                            cx.stop_propagation();
+                                            on_toggle_context_picker_close(w, cx);
+                                        })
+                                        .child(
+                                            svg()
+                                                .path("icons/x.svg")
+                                                .size(px(11.0))
+                                                .text_color(rgb(text_muted())),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(ctx_tabs)
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    // Selected context pills displayed right inside the bottom input box with
+    // smooth row enter/exit + per-chip inline Reveal transitions (Native
+    // command blocks in cyan + terminal icon; Agent blocks in magenta +
+    // sparkles icon). Deferred while `context_picker_open` is true so toggling
+    // items inside the open popover never grows the composer or shifts the
+    // popover under the cursor.
+    let has_attached_chips = show_agent_controls
+        && !blocks.context_picker_open
+        && !blocks.agent_context_block_ids.is_empty();
+    let chips_row_dur = if blocks.context_picker_open {
+        duration_fast()
+    } else {
+        duration_moderate()
+    };
+    let chips_row_presence = Presence::new(
+        ElementId::Name(format!("blocks-ctx-chips-row-presence-{pane_id}").into()),
+        has_attached_chips,
+        chips_row_dur,
+        EASE_FLUID,
+    )
+    .sample(window, cx);
+
+    // Maintain a snapshot list so individual removed chips and the closing row
+    // animate out smoothly instead of snapping away.
+    if !chips_row_presence.is_mounted() {
+        blocks.ctx_chip_snapshots.clear();
+    } else if has_attached_chips {
+        for &bid in &blocks.agent_context_block_ids {
+            if !blocks.ctx_chip_snapshots.iter().any(|(id, _, _)| *id == bid)
+                && let Some(b) = blocks.engine.blocks.iter().find(|b| b.id == bid)
+            {
+                let is_agent_chip = blocks.agent_blocks.contains_key(&bid);
+                blocks
+                    .ctx_chip_snapshots
+                    .push((bid, is_agent_chip, b.command.clone()));
+            }
+        }
+        // Keep currently attached chips plus any recently detached chip whose
+        // inline `Presence` is still animating out.
+        let mut keep_ids: Vec<u64> = Vec::with_capacity(blocks.ctx_chip_snapshots.len());
+        for (bid, _, _) in &blocks.ctx_chip_snapshots {
+            let live = attached_set.contains(bid);
+            let chip_p = Presence::new(
+                ElementId::Name(format!("blocks-ctx-chip-p-{pane_id}-{bid}").into()),
+                live,
+                duration_fast(),
+                EASE_FLUID,
+            )
+            .sample(window, cx);
+            if live || chip_p.is_mounted() {
+                keep_ids.push(*bid);
+            }
+        }
+        blocks
+            .ctx_chip_snapshots
+            .retain(|(id, _, _)| keep_ids.contains(id));
+    }
+
+    let attached_chips_row: Option<AnyElement> =
+        if chips_row_presence.is_mounted() && !blocks.ctx_chip_snapshots.is_empty() {
+            let row_p = chips_row_presence.progress.clamp(0.0, 1.0);
+            let row_settled = has_attached_chips && row_p >= 0.999;
+            let mut chips = div()
+                .w_full()
+                .min_w_0()
+                .px(composer_inner_px)
+                .pt_1p5()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1();
+            for (bid, is_agent_chip, cmd) in &blocks.ctx_chip_snapshots {
+                let bid = *bid;
+                let is_agent_chip = *is_agent_chip;
+                let live = attached_set.contains(&bid);
+                let chip_accent = if is_agent_chip {
+                    term_magenta()
+                } else {
+                    term_cyan()
+                };
+                let remove_cb = on_toggle_context_block_chip.clone();
+                let chip_el = div()
+                    .id(ElementId::Name(
+                        format!("blocks-ctx-chip-{pane_id}-{bid}").into(),
+                    ))
+                    .max_w(px(210.0))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(RADIUS_SM)
+                    .bg(rgba((chip_accent << 8) | 0x1E))
+                    .border_1()
+                    .border_color(rgba((chip_accent << 8) | 0x55))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        svg()
+                            .path(if is_agent_chip {
+                                "icons/sparkles.svg"
+                            } else {
+                                "icons/square-terminal.svg"
+                            })
+                            .size(px(10.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(chip_accent)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_family.clone())
+                            .text_size(px(10.5))
+                            .text_color(rgb(text_primary()))
+                            .child(cmd.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("blocks-ctx-chip-x-{pane_id}-{bid}").into(),
+                            ))
+                            .size(px(14.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgba((chip_accent << 8) | 0x38)))
+                            .when(live, |el| {
+                                el.on_click(move |_e, w, cx| {
+                                    cx.stop_propagation();
+                                    remove_cb(bid, w, cx);
+                                })
+                            })
+                            .child(
+                                svg()
+                                    .path("icons/x.svg")
+                                    .size(px(9.5))
+                                    .text_color(rgb(text_muted())),
+                            ),
+                    );
+                chips = chips.child(
+                    Reveal::new(
+                        ElementId::Name(format!("blocks-ctx-chip-rev-{pane_id}-{bid}").into()),
+                        live || !has_attached_chips,
+                    )
+                    .collapse_inline()
+                    .slide_x(px(4.0))
+                    .enter(duration_fast(), EASE_FLUID)
+                    .exit(duration_fast(), EASE_STANDARD)
+                    .child(chip_el),
+                );
+            }
+            if row_settled {
+                Some(chips.into_any_element())
+            } else {
+                // Smooth vertical reveal/collapse for the attached chips strip.
+                let est_rows = (blocks.ctx_chip_snapshots.len().div_ceil(3)).clamp(1, 3) as f32;
+                let max_row_h = est_rows * 26.0 + 8.0;
+                Some(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_h(px(max_row_h * row_p))
+                        .overflow_hidden()
+                        .opacity(row_p)
+                        .child(
+                            div()
+                                .relative()
+                                .top(px((1.0 - row_p) * 4.0))
+                                .child(chips),
+                        )
+                        .into_any_element(),
+                )
+            }
+        } else {
+            None
+        };
+
+    let stop_visible = has_running || active_agent_busy;
     let stop_rest_bg = rgba((term_red() << 8) | 0x24);
     let stop_hover_bg = rgba((term_red() << 8) | 0x3D);
     let stop_id = ElementId::Name(format!("blocks-stop-btn-{pane_id}").into());
     let stop_tooltip = tooltip.clone();
     let stop_tooltip_click = tooltip.clone();
-    let stop_label = t!("terminal.blocks_stop").to_string();
+    let stop_label = if active_agent_busy {
+        t!("terminal.blocks_agent_stop").to_string()
+    } else {
+        t!("terminal.blocks_stop").to_string()
+    };
     let stop_label_hover = stop_label.clone();
 
-    let run_rest_bg = rgba((input_border_focused() << 8) | 0x24);
-    let run_hover_bg = rgba((input_border_focused() << 8) | 0x44);
+    let run_accent = if agent_mode || draft_starts_agent {
+        term_magenta()
+    } else {
+        input_border_focused()
+    };
+    let run_rest_bg = rgba((run_accent << 8) | 0x24);
+    let run_hover_bg = rgba((run_accent << 8) | 0x44);
     let run_id = ElementId::Name(format!("blocks-run-btn-{pane_id}").into());
     let run_tooltip = tooltip.clone();
     let run_tooltip_click = tooltip.clone();
-    let run_label = t!("terminal.blocks_run").to_string();
+    let run_label = if agent_mode || draft_starts_agent {
+        t!("terminal.blocks_agent_send").to_string()
+    } else {
+        t!("terminal.blocks_run").to_string()
+    };
+
+    let agent_btn_tooltip = tooltip.clone();
+    let agent_btn_tooltip_click = tooltip.clone();
+    let agent_btn_tip_text = t!("terminal.blocks_agent_exit_hint").to_string();
+
+    // Smooth enter/exit transition for the Agent controls bar (Model selector +
+    // Context block scope picker). Only rendered when typing `/agent`, in Agent
+    // mode, or when context blocks are attached.
+    let agent_bar_presence = Presence::new(
+        ElementId::Name(format!("blocks-agent-bar-presence-{pane_id}").into()),
+        show_agent_controls,
+        duration_moderate(),
+        EASE_FLUID,
+    )
+    .sample(window, cx);
+    let agent_bar_mounted = agent_bar_presence.is_mounted();
+    let agent_bar_p = agent_bar_presence.progress.clamp(0.0, 1.0);
+    let agent_bar_settled = show_agent_controls && agent_bar_p >= 0.999;
+
+    // Smooth enter/exit transition for the pinned `/agent` badge on the left of
+    // the input row.
+    let agent_badge_presence = Presence::new(
+        ElementId::Name(format!("blocks-agent-badge-presence-{pane_id}").into()),
+        agent_mode,
+        duration_fast(),
+        EASE_FLUID,
+    )
+    .sample(window, cx);
+
+    let ctx_count = blocks.agent_context_block_ids.len();
+    let ctx_btn_id = ElementId::Name(format!("blocks-ctx-trigger-{pane_id}").into());
+    let ctx_btn_active = blocks.context_picker_open || ctx_count > 0;
+    let ctx_btn_bg = if ctx_btn_active {
+        rgba((term_magenta() << 8) | 0x24)
+    } else {
+        rgba((surface_hover() << 8) | 0x70)
+    };
+    let ctx_btn_hover_bg = rgba((term_magenta() << 8) | 0x36);
+
+    let on_exit_agent_badge = on_toggle_agent_mode.clone();
+    let on_exit_agent_backspace = on_toggle_agent_mode.clone();
+    let on_exit_agent_esc = on_toggle_agent_mode.clone();
+    let on_exit_agent_esc_key = on_toggle_agent_mode.clone();
+    let on_close_ctx_esc = callbacks.on_toggle_context_picker.clone();
+    let on_close_ctx_esc_key = callbacks.on_toggle_context_picker.clone();
+    let on_close_model_esc = callbacks.on_toggle_model_combo.clone();
+    let on_close_model_esc_key = callbacks.on_toggle_model_combo.clone();
+    let ctx_picker_open_for_esc = blocks.context_picker_open;
+    let model_combo_open_for_esc = blocks.model_combo_open;
+    let agent_badge_id = ElementId::Name(format!("blocks-agent-badge-{pane_id}").into());
+    let agent_badge_bg = rgba((term_magenta() << 8) | 0x2C);
+    let agent_badge_hover_bg = rgba((term_magenta() << 8) | 0x44);
 
     let composer = div()
         .w_full()
@@ -1567,13 +2734,13 @@ pub fn render_blocks_view(
                 .border_color(composer_border_color)
                 .flex()
                 .flex_col()
-                .overflow_hidden()
                 .when(!pane_active, |el| el.opacity(0.76))
-                // Context header strip (host + cwd + controls)
+                // Context header strip (host + cwd + Stop/Clear controls)
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
+                        .rounded_t(RADIUS_LG)
                         .px(composer_inner_px)
                         .py_1()
                         .border_b_1()
@@ -1665,7 +2832,7 @@ pub fn render_blocks_view(
                                         ElementId::Name(
                                             format!("blocks-stop-reveal-{pane_id}").into(),
                                         ),
-                                        has_running,
+                                        stop_visible,
                                     )
                                     .collapse_inline()
                                     .slide_x(px(6.0))
@@ -1706,7 +2873,11 @@ pub fn render_blocks_view(
                                                     t.update(cx, |ctrl, cx| ctrl.dismiss(cx));
                                                 }
                                                 cx.stop_propagation();
-                                                on_interrupt(cx);
+                                                if active_agent_busy {
+                                                    on_stop_agent(cx);
+                                                } else {
+                                                    on_interrupt(cx);
+                                                }
                                             })
                                             .transition_on_hover(
                                                 duration_fast(),
@@ -1758,6 +2929,118 @@ pub fn render_blocks_view(
                                 ),
                         ),
                 )
+                // Animated Agent controls bar (Model selector + Context block
+                // scope picker): glides smoothly in/out on enter/exit, and
+                // drops `overflow_hidden` once settled so the upward Model
+                // Dropdown is never clipped.
+                .when(agent_bar_mounted, |el| {
+                    let bar_inner = div()
+                        .w_full()
+                        .min_w_0()
+                        .px(composer_inner_px)
+                        .py_1()
+                        .border_b_1()
+                        .border_color(rgba((border() << 8) | 0x38))
+                        .bg(rgba((term_magenta() << 8) | 0x0B))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .max_w(px(280.0))
+                                .when_some(model_combo_el, |el, c| el.child(c)),
+                        )
+                        .child(
+                            div()
+                                .id(ctx_btn_id.clone())
+                                .px_2()
+                                .h(px(24.0))
+                                .rounded(RADIUS_SM)
+                                .bg(ctx_btn_bg)
+                                .border_1()
+                                .border_color(if ctx_btn_active {
+                                    rgba((term_magenta() << 8) | 0x88)
+                                } else {
+                                    rgba((border() << 8) | 0x66)
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .with_transition(ctx_btn_id)
+                                .on_click(move |_e, w, cx| {
+                                    cx.stop_propagation();
+                                    on_toggle_context_picker(w, cx);
+                                })
+                                .transition_on_hover(
+                                    duration_fast(),
+                                    EASE_STANDARD,
+                                    move |hovered, el| {
+                                        if *hovered {
+                                            el.bg(ctx_btn_hover_bg)
+                                        } else {
+                                            el.bg(ctx_btn_bg)
+                                        }
+                                    },
+                                )
+                                .child(
+                                    svg()
+                                        .path("icons/layers.svg")
+                                        .size(px(11.0))
+                                        .text_color(rgb(if ctx_btn_active {
+                                            term_magenta()
+                                        } else {
+                                            text_muted()
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(if ctx_btn_active {
+                                            term_magenta()
+                                        } else {
+                                            text_primary()
+                                        }))
+                                        .child(if ctx_count > 0 {
+                                            t!(
+                                                "terminal.blocks_agent_context_count",
+                                                count = ctx_count
+                                            )
+                                            .to_string()
+                                        } else {
+                                            t!("terminal.blocks_agent_context_btn").to_string()
+                                        }),
+                                ),
+                        );
+
+                    if agent_bar_settled {
+                        el.child(bar_inner)
+                    } else {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(34.0 * agent_bar_p))
+                                .overflow_hidden()
+                                .opacity(agent_bar_p)
+                                .child(
+                                    div()
+                                        .relative()
+                                        .top(px((1.0 - agent_bar_p) * 4.0))
+                                        .child(bar_inner),
+                                ),
+                        )
+                    }
+                })
+                // Removable pills for explicitly attached context blocks
+                .when_some(attached_chips_row, |el, row| el.child(row))
                 // Main command input row
                 .child(
                     div()
@@ -1808,7 +3091,7 @@ pub fn render_blocks_view(
                             if comp_open_for_keys {
                                 on_move_completion_up(-1, cx);
                                 cx.stop_propagation();
-                            } else if !is_multiline_draft {
+                            } else if !agent_mode && !is_multiline_draft {
                                 on_history_nav(true, window, cx);
                                 cx.stop_propagation();
                             }
@@ -1817,14 +3100,23 @@ pub fn render_blocks_view(
                             if comp_open_for_keys {
                                 on_move_completion_down(1, cx);
                                 cx.stop_propagation();
-                            } else if !is_multiline_draft {
+                            } else if !agent_mode && !is_multiline_draft {
                                 on_history_nav_down(false, window, cx);
                                 cx.stop_propagation();
                             }
                         })
-                        .capture_action(move |_: &Escape, _window, cx| {
+                        .capture_action(move |_: &Escape, window, cx| {
                             if comp_open_for_keys {
                                 on_dismiss_completion(cx);
+                                cx.stop_propagation();
+                            } else if ctx_picker_open_for_esc {
+                                on_close_ctx_esc(window, cx);
+                                cx.stop_propagation();
+                            } else if model_combo_open_for_esc {
+                                on_close_model_esc(window, cx);
+                                cx.stop_propagation();
+                            } else if agent_mode {
+                                on_exit_agent_esc(window, cx);
                                 cx.stop_propagation();
                             }
                         })
@@ -1840,6 +3132,48 @@ pub fn render_blocks_view(
                         // selection copy, and Ctrl+C interrupt.
                         .capture_key_down(move |event: &KeyDownEvent, window, cx| {
                             let m = &event.keystroke.modifiers;
+                            // Backspace at position 0 (empty input or caret at
+                            // start) exits Agent mode cleanly by removing the
+                            // pinned `/agent` badge.
+                            if agent_mode
+                                && !m.control
+                                && !m.alt
+                                && !m.platform
+                                && !m.shift
+                                && event.keystroke.key.as_str() == "backspace"
+                            {
+                                let state_ref = input_for_keys.read(cx);
+                                let sel = state_ref.selected_range();
+                                if sel.is_empty() && sel.start == 0 {
+                                    on_exit_agent_backspace(window, cx);
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                            }
+                            if !m.control
+                                && !m.alt
+                                && !m.platform
+                                && !m.shift
+                                && event.keystroke.key.as_str() == "escape"
+                            {
+                                if ctx_picker_open_for_esc {
+                                    on_close_ctx_esc_key(window, cx);
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    return;
+                                } else if model_combo_open_for_esc {
+                                    on_close_model_esc_key(window, cx);
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    return;
+                                } else if agent_mode && !comp_open_for_keys {
+                                    on_exit_agent_esc_key(window, cx);
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                            }
                             let is_primary_mod = if cfg!(target_os = "macos") {
                                 m.platform && !m.control && !m.alt && !m.shift
                             } else {
@@ -1964,7 +3298,95 @@ pub fn render_blocks_view(
                                 }
                             }
                         })
-                        .child(
+                        .child(if agent_badge_presence.is_mounted() {
+                            let bp = agent_badge_presence.progress.clamp(0.0, 1.0);
+                            div()
+                                .id(agent_badge_id.clone())
+                                .mt(px(1.0))
+                                .px_1p5()
+                                .h(px(21.0))
+                                .rounded(RADIUS_SM)
+                                .bg(agent_badge_bg)
+                                .border_1()
+                                .border_color(rgba((term_magenta() << 8) | 0xA8))
+                                .opacity(bp)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .with_transition(agent_badge_id)
+                                .on_hover(move |hovered, w, cx| {
+                                    if let Some(t) = &agent_btn_tooltip {
+                                        if *hovered {
+                                            t.update(cx, |ctrl, cx| {
+                                                ctrl.show(
+                                                    agent_btn_tip_text.clone(),
+                                                    w.mouse_position(),
+                                                    cx,
+                                                );
+                                            });
+                                        } else {
+                                            t.update(cx, |ctrl, cx| ctrl.hide(cx));
+                                        }
+                                    }
+                                })
+                                .on_click(move |_e, w, cx| {
+                                    if let Some(t) = &agent_btn_tooltip_click {
+                                        t.update(cx, |ctrl, cx| ctrl.dismiss(cx));
+                                    }
+                                    cx.stop_propagation();
+                                    on_exit_agent_badge(w, cx);
+                                })
+                                .transition_on_hover(
+                                    duration_fast(),
+                                    EASE_STANDARD,
+                                    move |hovered, el| {
+                                        if *hovered {
+                                            el.bg(agent_badge_hover_bg)
+                                        } else {
+                                            el.bg(agent_badge_bg)
+                                        }
+                                    },
+                                )
+                                .child(
+                                    svg()
+                                        .path("icons/sparkles.svg")
+                                        .size(px(11.0))
+                                        .text_color(rgb(term_magenta())),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_family.clone())
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(term_magenta()))
+                                        .child("/agent"),
+                                )
+                                .child(
+                                    svg()
+                                        .path("icons/x.svg")
+                                        .size(px(9.5))
+                                        .text_color(rgb(term_magenta())),
+                                )
+                                .into_any_element()
+                        } else if draft_starts_agent {
+                            div()
+                                .pt(px(3.0))
+                                .flex_shrink_0()
+                                .child(
+                                    svg()
+                                        .path("icons/sparkles.svg")
+                                        .size(px(13.0))
+                                        .text_color(rgb(if pane_active {
+                                            term_magenta()
+                                        } else {
+                                            text_muted()
+                                        })),
+                                )
+                                .into_any_element()
+                        } else {
                             div()
                                 .pt(px(2.0))
                                 .text_sm()
@@ -1975,21 +3397,26 @@ pub fn render_blocks_view(
                                     text_muted()
                                 }))
                                 .flex_shrink_0()
-                                .child("❯"),
-                        )
+                                .child("❯")
+                                .into_any_element()
+                        })
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .font_family(mono_family.clone())
+                                .when(!agent_mode, |el| el.font_family(mono_family.clone()))
                                 .child(crate::clipboard::attach_textarea_paste(
                                     Textarea::new(input_state)
                                         .appearance(false)
                                         .bordered(false)
                                         .with_size(Size::Small),
                                     input_state.clone(),
-                                    crate::clipboard::PasteContext::Shell,
+                                    if agent_mode || draft_starts_agent {
+                                        crate::clipboard::PasteContext::AiChat
+                                    } else {
+                                        crate::clipboard::PasteContext::Shell
+                                    },
                                     None,
                                 )),
                         )
@@ -2041,7 +3468,7 @@ pub fn render_blocks_view(
                                     svg()
                                         .path("icons/send-horizontal.svg")
                                         .size(px(12.5))
-                                        .text_color(rgb(input_border_focused())),
+                                        .text_color(rgb(run_accent)),
                                 ),
                         ),
                 ),
@@ -2095,6 +3522,7 @@ pub fn render_blocks_view(
             el.top(px((1.0 - composer_p) * 36.0)).opacity(composer_p)
         })
         .when_some(comp_popup, |el, popup| el.child(popup))
+        .when_some(context_popup, |el, popup| el.child(popup))
         .child(composer)
         .into_any_element();
 
@@ -2126,6 +3554,9 @@ pub fn render_blocks_view(
 fn render_command_block(
     pane_id: u64,
     block: &CommandBlock,
+    agent_view: Option<Entity<super::block_agent::BlockAgentView>>,
+    is_active_agent_block: bool,
+    is_attached_context: bool,
     select_p: f32,
     multi_pane: bool,
     pane_active: bool,
@@ -2137,7 +3568,13 @@ fn render_command_block(
     link_mod_held: bool,
     search: BlocksSearchState<'_>,
     block_search_bar: Option<AnyElement>,
+    block_top_y: f32,
+    header_h: f32,
+    scroll_top: f32,
+    viewport_h: f32,
+    wrap_cols: usize,
     render_cache: &mut HashMap<u64, CachedBlockOutput>,
+    line_layout_cache: &mut HashMap<u64, CachedLineLayout>,
     mono_family: &str,
     font_size: Pixels,
     tooltip: Option<Entity<TooltipController>>,
@@ -2146,17 +3583,45 @@ fn render_command_block(
     cx: &mut App,
 ) -> impl IntoElement {
     let block_id = block.id;
-    let accent = match block.status {
-        BlockStatus::Running => input_border_focused(),
-        BlockStatus::Success => term_green(),
-        BlockStatus::Failed(_) => term_red(),
-        BlockStatus::Done => border(),
+    let agent_meta = agent_view.as_ref().map(|ent| {
+        let v = ent.read(cx);
+        (v.awaiting_approval_count(), v.user_turn_count(), v.is_busy())
+    });
+    let awaiting_approvals = agent_meta.map_or(0, |(a, _, _)| a);
+    let accent = if awaiting_approvals > 0 {
+        term_yellow()
+    } else if agent_view.is_some() && block.status == BlockStatus::Running {
+        term_magenta()
+    } else {
+        match block.status {
+            BlockStatus::Running => input_border_focused(),
+            BlockStatus::Success => term_green(),
+            BlockStatus::Failed(_) => term_red(),
+            BlockStatus::Done => {
+                if block.kind == BlockKind::Agent {
+                    term_magenta()
+                } else {
+                    border()
+                }
+            }
+        }
     };
     let stripe_color = match block.status {
-        BlockStatus::Done => rgba((border() << 8) | if pane_active { 0x66 } else { 0x38 }),
+        BlockStatus::Done if block.kind != BlockKind::Agent => {
+            rgba((border() << 8) | if pane_active { 0x66 } else { 0x38 })
+        }
         _ => rgba((accent << 8) | if pane_active { 0xD8 } else { 0x70 }),
     };
-    let rest_border: Hsla = if pane_active {
+    let rest_border: Hsla = if is_active_agent_block && pane_active {
+        rgba((term_magenta() << 8) | 0xB8).into()
+    } else if is_attached_context && pane_active {
+        let ctx_border = if agent_view.is_some() {
+            term_magenta()
+        } else {
+            term_cyan()
+        };
+        rgba((ctx_border << 8) | 0x90).into()
+    } else if pane_active {
         rgba((border() << 8) | 0x80).into()
     } else {
         rgba((border() << 8) | 0x4A).into()
@@ -2191,41 +3656,78 @@ fn render_command_block(
     .sample(window, cx);
     let expand_p = expand_sample.progress;
 
-    let status_chip: Option<AnyElement> = match block.status {
-        BlockStatus::Running => Some(
+    let status_chip: Option<AnyElement> = if awaiting_approvals > 0 {
+        Some(
             div()
                 .px_1p5()
                 .py_0p5()
                 .rounded(RADIUS_SM)
-                .bg(rgba((input_border_focused() << 8) | 0x20))
+                .bg(rgba((term_yellow() << 8) | 0x26))
                 .text_size(px(10.0))
-                .text_color(rgb(input_border_focused()))
-                .child(t!("terminal.blocks_running").to_string())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(term_yellow()))
+                .child(t!("terminal.blocks_agent_needs_approval").to_string())
                 .into_any_element(),
-        ),
-        BlockStatus::Success => Some(
-            div()
-                .px_1p5()
-                .py_0p5()
-                .rounded(RADIUS_SM)
-                .bg(rgba((term_green() << 8) | 0x20))
-                .text_size(px(10.0))
-                .text_color(rgb(term_green()))
-                .child("✓ 0")
-                .into_any_element(),
-        ),
-        BlockStatus::Failed(code) => Some(
-            div()
-                .px_1p5()
-                .py_0p5()
-                .rounded(RADIUS_SM)
-                .bg(rgba((term_red() << 8) | 0x24))
-                .text_size(px(10.0))
-                .text_color(rgb(term_red()))
-                .child(format!("✗ {code}"))
-                .into_any_element(),
-        ),
-        BlockStatus::Done => None,
+        )
+    } else {
+        match block.status {
+            BlockStatus::Running => Some(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(RADIUS_SM)
+                    .bg(rgba((accent << 8) | 0x20))
+                    .text_size(px(10.0))
+                    .text_color(rgb(accent))
+                    .child(t!("terminal.blocks_running").to_string())
+                    .into_any_element(),
+            ),
+            BlockStatus::Success => Some(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(RADIUS_SM)
+                    .bg(rgba((term_green() << 8) | 0x20))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .text_size(px(10.0))
+                    .text_color(rgb(term_green()))
+                    .child(
+                        svg()
+                            .path("icons/check.svg")
+                            .size(px(10.5))
+                            .flex_shrink_0()
+                            .text_color(rgb(term_green())),
+                    )
+                    .when(agent_view.is_none(), |el| el.child("0"))
+                    .into_any_element(),
+            ),
+            BlockStatus::Failed(code) => Some(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(RADIUS_SM)
+                    .bg(rgba((term_red() << 8) | 0x24))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .text_size(px(10.0))
+                    .text_color(rgb(term_red()))
+                    .child(
+                        svg()
+                            .path("icons/x.svg")
+                            .size(px(10.5))
+                            .flex_shrink_0()
+                            .text_color(rgb(term_red())),
+                    )
+                    .when(agent_view.is_none(), |el| el.child(code.to_string()))
+                    .into_any_element(),
+            ),
+            BlockStatus::Done => None,
+        }
     };
 
     let cmd_for_copy = block.command.clone();
@@ -2241,28 +3743,18 @@ fn render_command_block(
     let on_open_link = callbacks.on_open_link.clone();
 
     let total_lines = block.lines.len();
-    let (filtered_refs, total_matched_lines, truncated_count): (Vec<&BlockLine>, usize, usize) =
-        if filter_active {
-            let mut matched: Vec<&BlockLine> = Vec::new();
-            let mut total_matched = 0usize;
-            for line in &block.lines {
-                if line_matches_query(line, block_query) {
-                    total_matched += 1;
-                    if matched.len() < MAX_RENDERED_LINES_PER_BLOCK {
-                        matched.push(line);
-                    }
-                }
+    let (filtered_refs, total_matched_lines): (Vec<&BlockLine>, usize) = if filter_active {
+        let mut matched: Vec<&BlockLine> = Vec::new();
+        for line in &block.lines {
+            if line_matches_query(line, block_query) {
+                matched.push(line);
             }
-            (matched, total_matched, 0)
-        } else {
-            let trunc = total_lines.saturating_sub(MAX_RENDERED_LINES_PER_BLOCK);
-            let slice = if trunc > 0 {
-                &block.lines[trunc..]
-            } else {
-                &block.lines[..]
-            };
-            (slice.iter().collect(), 0, trunc)
-        };
+        }
+        let count = matched.len();
+        (matched, count)
+    } else {
+        (block.lines.iter().collect(), 0)
+    };
 
     let line_h = f32::from(font_size) * 1.38;
     let min_expanded_h = if has_inline_search {
@@ -2273,13 +3765,16 @@ fn render_command_block(
     let estimated_content_h = if filtered_refs.is_empty() {
         min_expanded_h
     } else {
-        let extra = if truncated_count > 0 || filter_active {
-            20.0
-        } else {
-            0.0
-        } + if has_inline_search { 30.0 } else { 0.0 };
+        let extra = if filter_active { 20.0 } else { 0.0 }
+            + if has_inline_search { 30.0 } else { 0.0 };
         (filtered_refs.len() as f32 * line_h + 16.0 + extra)
             .clamp(min_expanded_h, 1200.0)
+    };
+
+    let collapsed_summary_text = if let Some((_, turns, _)) = agent_meta {
+        t!("terminal.blocks_agent_turns_hidden", count = turns.max(1)).to_string()
+    } else {
+        t!("terminal.blocks_lines_hidden", count = total_lines).to_string()
     };
 
     let collapsed_summary = |opacity: f32| {
@@ -2294,13 +3789,22 @@ fn render_command_block(
             .text_color(rgb(text_muted()))
             .opacity(opacity)
             .truncate()
-            .child(t!("terminal.blocks_lines_hidden", count = total_lines).to_string())
+            .child(collapsed_summary_text.clone())
     };
+
+    let on_toggle_context_block = callbacks.on_toggle_context_block.clone();
+    let is_agent_card = agent_view.is_some();
 
     let output_area: AnyElement = if !expand_sample.is_mounted() {
         collapsed_summary(1.0).into_any_element()
     } else {
-        let inner_output: AnyElement = if filtered_refs.is_empty() {
+        let inner_output: AnyElement = if let Some(agent_entity) = agent_view {
+            div()
+                .w_full()
+                .min_w_0()
+                .child(agent_entity)
+                .into_any_element()
+        } else if filtered_refs.is_empty() {
             let label = if filter_active {
                 t!(
                     "terminal.blocks_search_matched_lines",
@@ -2327,9 +3831,6 @@ fn render_command_block(
                 .into_any_element()
         } else {
             let selection_bg: Hsla = rgba((input_border_focused() << 8) | 0x55).into();
-            let sel_range = block_sel
-                .filter(|s| !s.is_empty())
-                .map(BlockOutputSelection::range);
             let is_dragging = block_sel.is_some_and(|s| s.dragging);
 
             let base_cwd = if !block.cwd.is_empty() {
@@ -2338,16 +3839,72 @@ fn render_command_block(
                 fallback_cwd
             };
             let filter_key = if filter_active { block_query } else { "" };
+            let pad_y_px: f32 = if multi_pane { 6.0 } else { 8.0 };
+            let pad_top_px: f32 = if has_inline_search { 38.0 } else { pad_y_px };
+            let filter_banner_h: f32 = if filter_active { 18.0 } else { 0.0 };
+
+            // Outer-scroll-driven virtual line windowing for large blocks:
+            // renders ALL lines without truncation while shaping only the
+            // lines overlapping the viewport + overscan margin.
+            let line_h_tenths = (line_h * 10.0).round() as u32;
+            let (vis_range, top_spacer_h, bottom_spacer_h) =
+                if filtered_refs.len() > VIRTUAL_LINE_THRESHOLD {
+                    let needs_rebuild = !line_layout_cache.get(&block_id).is_some_and(|c| {
+                        c.output_rev == block.output_rev
+                            && c.filter_key == filter_key
+                            && c.wrap_cols == wrap_cols
+                            && c.line_h_tenths == line_h_tenths
+                            && c.y_offsets.len() == filtered_refs.len() + 1
+                    });
+                    if needs_rebuild {
+                        let y_offsets = build_line_y_offsets(&filtered_refs, wrap_cols, line_h);
+                        line_layout_cache.insert(
+                            block_id,
+                            CachedLineLayout {
+                                output_rev: block.output_rev,
+                                filter_key: filter_key.to_string(),
+                                wrap_cols,
+                                line_h_tenths,
+                                y_offsets,
+                            },
+                        );
+                    }
+                    let y_offsets = &line_layout_cache[&block_id].y_offsets;
+                    let total_h = *y_offsets.last().unwrap_or(&0.0);
+                    let output_origin_y = block_top_y + header_h + pad_top_px + filter_banner_h;
+                    let eff_view_h = if viewport_h > 1.0 { viewport_h } else { 900.0 };
+                    let rel_top = (scroll_top - VIRTUAL_OVERSCAN_PX - output_origin_y).max(0.0);
+                    let rel_bottom =
+                        (scroll_top + eff_view_h + VIRTUAL_OVERSCAN_PX - output_origin_y).max(0.0);
+                    let pinned = block_sel
+                        .filter(|s| s.dragging)
+                        .map(|s| s.line_range.clone());
+                    let range =
+                        compute_virtual_line_window(y_offsets, rel_top, rel_bottom, pinned);
+                    let top_h = y_offsets.get(range.start).copied().unwrap_or(0.0);
+                    let end_y = y_offsets.get(range.end).copied().unwrap_or(total_h);
+                    let bot_h = (total_h - end_y).max(0.0);
+                    (range, top_h, bot_h)
+                } else {
+                    (0..filtered_refs.len(), 0.0, 0.0)
+                };
+
+            let visible_lines = &filtered_refs[vis_range.clone()];
+            let sel_range = block_sel
+                .filter(|s| !s.is_empty() && s.line_range == vis_range)
+                .map(BlockOutputSelection::range);
+
             let (full_text, raw_runs, links) = cached_block_output(
                 render_cache,
                 block.id,
                 block.output_rev,
-                truncated_count,
+                vis_range.start,
+                vis_range.end,
                 is_local,
                 base_cwd,
                 filter_key,
                 local_home,
-                &filtered_refs,
+                visible_lines,
             );
 
             let hovered_range = block_hovered_link
@@ -2381,6 +3938,16 @@ fn render_command_block(
                 );
             }
             if !block_query.is_empty() {
+                let occ_offset = if vis_range.start > 0 {
+                    filtered_refs[..vis_range.start]
+                        .iter()
+                        .map(|line| {
+                            find_case_insensitive_ranges(&line.plain_text(), block_query).len()
+                        })
+                        .sum::<usize>()
+                } else {
+                    0
+                };
                 let match_ranges = find_case_insensitive_ranges(full_text.as_ref(), block_query);
                 let match_bg: Hsla = rgba((term_yellow() << 8) | 0x44).into();
                 let active_bg: Hsla = rgba((term_yellow() << 8) | 0xCC).into();
@@ -2389,8 +3956,8 @@ fn render_command_block(
                     .active_hit
                     .filter(|(bid, _)| *bid == block_id)
                     .map(|(_, occ)| occ);
-                for (occ_idx, mr) in match_ranges.into_iter().enumerate() {
-                    let is_active = active_occ == Some(occ_idx);
+                for (local_idx, mr) in match_ranges.into_iter().enumerate() {
+                    let is_active = active_occ == Some(occ_offset + local_idx);
                     highlights = apply_highlight_overlay(
                         highlights,
                         full_text.len(),
@@ -2421,6 +3988,7 @@ fn render_command_block(
 
             let selectable = BlockSelectableOutput {
                 block_id,
+                line_range: vis_range,
                 text: full_text,
                 styled,
                 dragging: is_dragging,
@@ -2432,15 +4000,14 @@ fn render_command_block(
                 on_open_link,
             };
 
-            let pad_y = if multi_pane { px(6.0) } else { px(8.0) };
             let mut box_el = div()
                 .w_full()
                 .min_w_0()
                 .min_h(px(min_expanded_h))
                 .overflow_hidden()
                 .px(card_px)
-                .pb(pad_y)
-                .pt(if has_inline_search { px(38.0) } else { pad_y })
+                .pb(px(pad_y_px))
+                .pt(px(pad_top_px))
                 .flex()
                 .flex_col()
                 .font_family(mono_family.to_string())
@@ -2466,22 +4033,16 @@ fn render_command_block(
                             .to_string(),
                         ),
                 );
-            } else if truncated_count > 0 {
-                box_el = box_el.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .pb_1()
-                        .text_size(px(11.0))
-                        .text_color(rgb(text_muted()))
-                        .truncate()
-                        .child(
-                            t!("terminal.blocks_truncated", count = truncated_count).to_string(),
-                        ),
-                );
             }
 
-            box_el.child(selectable).into_any_element()
+            if top_spacer_h > 0.5 {
+                box_el = box_el.child(div().w_full().h(px(top_spacer_h)).flex_shrink_0());
+            }
+            box_el = box_el.child(selectable);
+            if bottom_spacer_h > 0.5 {
+                box_el = box_el.child(div().w_full().h(px(bottom_spacer_h)).flex_shrink_0());
+            }
+            box_el.into_any_element()
         };
 
         if expand_p >= 0.999 {
@@ -2558,9 +4119,19 @@ fn render_command_block(
 
     let block_elem_id = ElementId::Name(format!("blocks-block-{pane_id}-{block_id}").into());
     let header_elem_id = ElementId::Name(format!("blocks-header-{pane_id}-{block_id}").into());
+    let has_status_glow =
+        pane_active && !(block.status == BlockStatus::Done && block.kind != BlockKind::Agent);
+    let stripe_glow = BoxShadow {
+        color: rgba((accent << 8) | 0x36).into(),
+        offset: point(px(1.5), px(0.0)),
+        blur_radius: px(8.0),
+        spread_radius: px(0.0),
+        inset: false,
+    };
 
     div()
         .id(block_elem_id)
+        .relative()
         .w_full()
         .min_w_0()
         .rounded(RADIUS_LG)
@@ -2573,13 +4144,13 @@ fn render_command_block(
         .on_mouse_down(MouseButton::Left, move |_e, _w, cx| {
             on_select(block_id, cx);
         })
-        // Left status accent stripe (sleek 2px)
-        .child(div().w(px(2.0)).flex_shrink_0().bg(stripe_color))
-        // Main block column (header + output)
+        // Main block column (header + output), inset slightly on the left to
+        // leave clean breathing room beside the floating status accent bar.
         .child(
             div()
                 .flex_1()
                 .min_w_0()
+                .pl(px(4.0))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -2691,7 +4262,46 @@ fn render_command_block(
                                         .text_color(rgb(text_muted()))
                                         .child(block.duration_label()),
                                 )
+                                .when(is_active_agent_block, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(RADIUS_SM)
+                                            .bg(rgba((term_magenta() << 8) | 0x24))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(term_magenta()))
+                                            .child(t!("terminal.blocks_agent_active").to_string()),
+                                    )
+                                })
                                 .when_some(status_chip, |el, chip| el.child(chip))
+                                .when(!is_active_agent_block, |el| {
+                                    let tip = if is_attached_context {
+                                        t!("terminal.blocks_agent_remove_context").to_string()
+                                    } else {
+                                        t!("terminal.blocks_agent_add_context").to_string()
+                                    };
+                                    let ctx_btn_color = if is_agent_card {
+                                        term_magenta()
+                                    } else {
+                                        term_cyan()
+                                    };
+                                    el.child(
+                                        block_action_icon(
+                                            ElementId::Name(
+                                                format!("blocks-ctx-toggle-{pane_id}-{block_id}")
+                                                    .into(),
+                                            ),
+                                            "icons/layers.svg",
+                                            ctx_btn_color,
+                                            tip,
+                                            tooltip.clone(),
+                                            move |w, cx| on_toggle_context_block(block_id, w, cx),
+                                        )
+                                        .active(is_attached_context),
+                                    )
+                                })
                                 .child(block_action_icon(
                                     ElementId::Name(
                                         format!("blocks-copy-cmd-{pane_id}-{block_id}").into(),
@@ -2726,6 +4336,19 @@ fn render_command_block(
                 )
                 .child(output_area),
         )
+        // Floating rounded left status accent pill inset cleanly inside the
+        // card's `RADIUS_LG` corners with a very subtle ambient glow.
+        .child(
+            div()
+                .absolute()
+                .left(px(3.0))
+                .top(px(7.0))
+                .bottom(px(7.0))
+                .w(px(2.5))
+                .rounded_full()
+                .bg(stripe_color)
+                .when(has_status_glow, |el| el.shadow(vec![stripe_glow])),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -2737,7 +4360,8 @@ fn cached_block_output(
     cache: &mut HashMap<u64, CachedBlockOutput>,
     block_id: u64,
     output_rev: u64,
-    truncated_count: usize,
+    vis_start: usize,
+    vis_end: usize,
     is_local: bool,
     base_cwd: &str,
     filter_key: &str,
@@ -2750,7 +4374,8 @@ fn cached_block_output(
 ) {
     if let Some(entry) = cache.get(&block_id)
         && entry.output_rev == output_rev
-        && entry.truncated_count == truncated_count
+        && entry.vis_start == vis_start
+        && entry.vis_end == vis_end
         && entry.is_local == is_local
         && entry.base_cwd == base_cwd
         && entry.filter_key == filter_key
@@ -2772,7 +4397,8 @@ fn cached_block_output(
         block_id,
         CachedBlockOutput {
             output_rev,
-            truncated_count,
+            vis_start,
+            vis_end,
             is_local,
             base_cwd: base_cwd.to_string(),
             filter_key: filter_key.to_string(),
@@ -2959,6 +4585,7 @@ fn line_bounds_at(text: &str, idx: usize) -> (usize, usize) {
 /// tracking, and Cmd/Ctrl+click opening.
 struct BlockSelectableOutput {
     block_id: u64,
+    line_range: Range<usize>,
     text: SharedString,
     styled: StyledText,
     dragging: bool,
@@ -3036,6 +4663,7 @@ impl Element for BlockSelectableOutput {
         let hitbox_down = hitbox.clone();
         let layout_down = layout.clone();
         let text_down = text.clone();
+        let line_range_down = self.line_range.clone();
         let links_down = self.links.clone();
         let cb_down = self.on_selection.clone();
         let cb_open = self.on_open_link.clone();
@@ -3074,6 +4702,7 @@ impl Element for BlockSelectableOutput {
             cb_down(
                 BlockOutputSelEvent::Begin {
                     block_id,
+                    line_range: line_range_down.clone(),
                     anchor,
                     head,
                     dragging: start_drag,
@@ -3144,6 +4773,175 @@ impl Element for BlockSelectableOutput {
 }
 
 // ---------------------------------------------------------------------------
+// Animated Context Picker checklist row
+// ---------------------------------------------------------------------------
+
+#[derive(IntoElement)]
+struct ContextPickerRow {
+    id: ElementId,
+    row_h: f32,
+    bottom_gap: f32,
+    checked: bool,
+    interactive: bool,
+    is_agent_blk: bool,
+    kind_accent: u32,
+    index_label: String,
+    cmd: String,
+    meta_label: String,
+    mono_family: String,
+    on_toggle: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl RenderOnce for ContextPickerRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let hover_key = ElementId::NamedChild(self.id.clone().into(), "__ctx_row_hover".into());
+        let hover_state = window.use_keyed_state(hover_key, cx, |_, _| false);
+        let is_hovered = *hover_state.read(cx);
+        let view_id = window.current_view();
+
+        let hover_anim_key = ElementId::NamedChild(self.id.clone().into(), "__ctx_row_hov_t".into());
+        let hover_t = Presence::new(hover_anim_key, is_hovered, duration_fast(), EASE_STANDARD)
+            .sample(window, cx)
+            .progress
+            .clamp(0.0, 1.0);
+
+        let check_key = ElementId::NamedChild(self.id.clone().into(), "__ctx_row_chk_t".into());
+        let check_sample = Presence::new(check_key, self.checked, duration_base(), EASE_FLUID)
+            .exit(duration_fast(), EASE_STANDARD)
+            .sample(window, cx);
+        let check_t = check_sample.progress.clamp(0.0, 1.0);
+
+        let accent_hsla: Hsla = rgb(self.kind_accent & 0x00FF_FFFF).into();
+        let border_hsla: Hsla = rgb(border() & 0x00FF_FFFF).into();
+        let hover_surface_hsla: Hsla = rgb(surface_hover() & 0x00FF_FFFF).into();
+
+        // Blend row background smoothly between transparent, neutral hover,
+        // and the kind-colored selected tint (with a gentle hover lift).
+        let unselected_bg = Hsla {
+            a: 0.72 * hover_t,
+            ..hover_surface_hsla
+        };
+        let selected_bg = Hsla {
+            a: 0.14 + 0.06 * hover_t,
+            ..accent_hsla
+        };
+        let row_bg = lerp_hsla(unselected_bg, selected_bg, check_t);
+
+        let box_border = lerp_hsla(border_hsla, accent_hsla, check_t);
+        let box_bg = Hsla {
+            a: 0.22 * check_t,
+            ..accent_hsla
+        };
+        let badge_bg = Hsla {
+            a: 0.12 + 0.10 * check_t,
+            ..accent_hsla
+        };
+        let on_toggle = self.on_toggle;
+
+        div()
+            .id(self.id)
+            .w_full()
+            .min_w_0()
+            .h(px(self.row_h))
+            .flex_shrink_0()
+            .when(self.bottom_gap > 0.0, |el| el.mb(px(self.bottom_gap)))
+            .px_2()
+            .rounded(RADIUS_SM)
+            .bg(row_bg)
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .on_hover(move |hovered, _w, cx| {
+                hover_state.update(cx, |v, _| *v = *hovered);
+                cx.notify(view_id);
+            })
+            .when(self.interactive, |el| {
+                el.on_mouse_down(MouseButton::Left, move |_e, w, cx| {
+                    cx.stop_propagation();
+                    on_toggle(w, cx);
+                })
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .size(px(14.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(box_border)
+                            .bg(box_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .when(check_sample.is_mounted(), |el| {
+                                el.child(
+                                    svg()
+                                        .path("icons/check.svg")
+                                        .size(px(6.5 + 3.5 * check_t))
+                                        .opacity(check_t)
+                                        .text_color(rgb(self.kind_accent)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .size(px(16.0))
+                            .rounded(RADIUS_SM)
+                            .bg(badge_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(
+                                svg()
+                                    .path(if self.is_agent_blk {
+                                        "icons/sparkles.svg"
+                                    } else {
+                                        "icons/square-terminal.svg"
+                                    })
+                                    .size(px(10.0))
+                                    .text_color(rgb(self.kind_accent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(text_muted()))
+                            .flex_shrink_0()
+                            .child(self.index_label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .font_family(self.mono_family)
+                            .text_size(px(11.5))
+                            .text_color(rgb(text_primary()))
+                            .truncate()
+                            .child(self.cmd),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(text_muted()))
+                    .flex_shrink_0()
+                    .child(self.meta_label),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Semantic tinted action icon button (matches CrabPort PanelIconButton style)
 // ---------------------------------------------------------------------------
 
@@ -3152,9 +4950,17 @@ struct BlocksActionButton {
     id: ElementId,
     icon: &'static str,
     hover_color: u32,
+    active: bool,
     tooltip_text: String,
     tooltip: Option<Entity<TooltipController>>,
     on_click: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+impl BlocksActionButton {
+    fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
 }
 
 impl RenderOnce for BlocksActionButton {
@@ -3168,12 +4974,17 @@ impl RenderOnce for BlocksActionButton {
         let hover_t = Presence::new(color_key, is_hovered, duration_base(), EASE_STANDARD)
             .sample(window, cx)
             .progress;
+        let active_key = ElementId::NamedChild(self.id.clone().into(), "__blocks_btn_act".into());
+        let active_t = Presence::new(active_key, self.active, duration_base(), EASE_STANDARD)
+            .sample(window, cx)
+            .progress;
 
         let rest_hsla: Hsla = rgb(text_muted() & 0x00FF_FFFF).into();
         let hover_hsla: Hsla = rgb(self.hover_color & 0x00FF_FFFF).into();
-        let icon_color = lerp_hsla(rest_hsla, hover_hsla, hover_t);
+        let icon_color = lerp_hsla(rest_hsla, hover_hsla, hover_t.max(active_t));
+        let bg_alpha = (0.20 * active_t + 0.16 * hover_t * (1.0 - 0.5 * active_t)).clamp(0.0, 0.30);
         let bg_color = Hsla {
-            a: 0.16 * hover_t,
+            a: bg_alpha,
             ..hover_hsla
         };
 
@@ -3225,11 +5036,12 @@ fn block_action_icon(
     tooltip_text: String,
     tooltip: Option<Entity<TooltipController>>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> BlocksActionButton {
     BlocksActionButton {
         id,
         icon,
         hover_color,
+        active: false,
         tooltip_text,
         tooltip,
         on_click: Rc::new(on_click),
@@ -3238,7 +5050,24 @@ fn block_action_icon(
 
 #[cfg(test)]
 mod tests {
-    use super::find_case_insensitive_ranges;
+    use super::{
+        BlockLine, BlockSpan, BlockStatus, VIRTUAL_LINE_CHUNK, build_line_y_offsets,
+        compute_block_search_hits, compute_virtual_line_window, find_case_insensitive_ranges,
+    };
+
+    fn make_line(text: &str) -> BlockLine {
+        BlockLine {
+            spans: vec![BlockSpan {
+                text: text.to_string(),
+                fg: 0xffffff,
+                bg: None,
+                bold: false,
+                italic: false,
+                underline: false,
+                hyperlink: None,
+            }],
+        }
+    }
 
     #[test]
     fn find_case_insensitive_ranges_handles_nbsp_and_utf8() {
@@ -3256,5 +5085,61 @@ mod tests {
         assert_eq!(ranges.len(), 2);
         assert_eq!(&text[ranges[0].clone()], "主机");
         assert_eq!(&text[ranges[1].clone()], "主机");
+    }
+
+    #[test]
+    fn compute_block_search_hits_scans_all_lines_without_300_line_cap() {
+        let lines: Vec<BlockLine> = (0..1200)
+            .map(|i| make_line(&format!("line {i}: needle_value")))
+            .collect();
+        let mut engine = super::BlockEngine::new();
+        engine.push_synthetic_block(
+            crabport_blocks::BlockKind::Shell,
+            "seq 1200".to_string(),
+            "/tmp".to_string(),
+            lines,
+            BlockStatus::Success,
+            100,
+        );
+        let block = &engine.blocks[0];
+        let all_hits = compute_block_search_hits(std::slice::from_ref(block), "needle_value", false);
+        assert_eq!(all_hits.len(), 1200);
+        assert_eq!(all_hits[0].line_idx, 0);
+        assert_eq!(all_hits[0].display_line_idx, 0);
+        assert_eq!(all_hits[1199].line_idx, 1199);
+        assert_eq!(all_hits[1199].occ_in_block, 1199);
+
+        let filtered_hits =
+            compute_block_search_hits(std::slice::from_ref(block), "needle_value", true);
+        assert_eq!(filtered_hits.len(), 1200);
+        assert_eq!(filtered_hits[1199].display_line_idx, 1199);
+    }
+
+    #[test]
+    fn virtual_line_window_slices_large_output_and_respects_pinned_selection() {
+        let owned: Vec<BlockLine> = (0..2000)
+            .map(|i| make_line(&format!("row-{i:04}: some output payload")))
+            .collect();
+        let refs: Vec<&BlockLine> = owned.iter().collect();
+        let line_h = 18.0;
+        let y_offsets = build_line_y_offsets(&refs, 80, line_h);
+        assert_eq!(y_offsets.len(), 2001);
+
+        // Viewport around line 1000..1040
+        let win = compute_virtual_line_window(&y_offsets, 1000.0 * line_h, 1040.0 * line_h, None);
+        assert!(win.start <= 1000);
+        assert!(win.end >= 1040);
+        assert_eq!(win.start % VIRTUAL_LINE_CHUNK, 0);
+        assert!(win.len() <= VIRTUAL_LINE_CHUNK * 4);
+
+        // Pinned selection expands window to keep drag offsets valid
+        let pinned = compute_virtual_line_window(
+            &y_offsets,
+            1000.0 * line_h,
+            1040.0 * line_h,
+            Some(960..1024),
+        );
+        assert!(pinned.start <= 960);
+        assert!(pinned.end >= 1040);
     }
 }

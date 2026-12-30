@@ -57,6 +57,8 @@ pub struct SegmentedControl {
     style: StyleRefinement,
     segments: Vec<Segment>,
     active: usize,
+    tab_height: Option<Pixels>,
+    compact: bool,
 }
 
 impl Styled for SegmentedControl {
@@ -72,7 +74,22 @@ impl SegmentedControl {
             style: Default::default(),
             segments: Vec::new(),
             active: 0,
+            tab_height: None,
+            compact: false,
         }
+    }
+
+    /// Set a custom inner height for the segment tabs (and sliding indicator).
+    pub fn tab_height(mut self, height: Pixels) -> Self {
+        self.tab_height = Some(height);
+        self
+    }
+
+    /// Render denser typography, icon sizing, and horizontal padding for
+    /// compact popovers and inline toolbars.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub fn segment(mut self, seg: Segment) -> Self {
@@ -229,11 +246,7 @@ impl RenderOnce for SegmentedControl {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_1p5()
-                .px_3()
-                .py_1()
                 .rounded(RADIUS_SM)
-                .text_sm()
                 .text_color(fg)
                 .cursor_pointer()
                 .on_hover(move |hovered, _w, cx| {
@@ -250,11 +263,25 @@ impl RenderOnce for SegmentedControl {
                     }
                 });
 
+            if self.compact {
+                tab = tab.gap_1().px_2().text_size(px(11.0));
+            } else {
+                tab = tab.gap_1p5().px_3().text_sm();
+            }
+            if self.tab_height.is_some() {
+                tab = tab.h_full();
+            } else if !self.compact {
+                tab = tab.py_1();
+            } else {
+                tab = tab.py_0p5();
+            }
+
             if let Some(path) = seg.icon {
+                let icon_size = if self.compact { px(11.5) } else { px(16.0) };
                 tab = tab.child(
                     svg()
                         .path(path)
-                        .size_4()
+                        .size(icon_size)
                         .flex_shrink_0()
                         .text_color(fg),
                 );
@@ -286,7 +313,7 @@ impl RenderOnce for SegmentedControl {
         // ---------------------------------------------------------------------------
         // inner is `relative` so the absolute track layers position themselves
         // against it rather than a higher ancestor.
-        let inner = div()
+        let mut inner = div()
             .relative()
             .flex()
             .flex_row()
@@ -294,6 +321,9 @@ impl RenderOnce for SegmentedControl {
             .child(hover_track)
             .child(track)
             .children(tabs);
+        if let Some(h) = self.tab_height {
+            inner = inner.h(h);
+        }
 
         let mut root = div()
             .id(self.id)

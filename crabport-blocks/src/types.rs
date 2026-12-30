@@ -80,6 +80,10 @@ pub struct CommandBlock {
     /// like output link detection skip work on steady-state repaint frames).
     pub output_rev: u64,
     pub collapsed: bool,
+    /// `true` for shell / external PTY blocks whose output is synced from the
+    /// live terminal grid; `false` for synthetic blocks (e.g. inline `/agent`
+    /// conversation blocks managed by their own UI session).
+    pub pty_managed: bool,
     pub(crate) start_abs_line: i64,
     pub(crate) start_osc_seq: u64,
     pub(crate) last_seen_grid_rev: u64,

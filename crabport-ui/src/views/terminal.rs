@@ -45,6 +45,7 @@ use crate::views::terminal::render_cache::{
 use crate::views::terminal::runs::build_runs;
 use crate::views::terminal::selection::*;
 
+pub mod block_agent;
 pub mod connection_overlay;
 pub mod disk_popover;
 pub mod search;
@@ -223,6 +224,9 @@ pub struct TerminalView {
     on_blocks_slash_command: Option<
         Rc<dyn Fn(u64, blocks::BlockSlashCommand, &mut Window, &mut App) -> bool>,
     >,
+    /// Factory supplied by `CrabportApp` that constructs an [`AiSession`] bound
+    /// to this pane's current tab, enabling inline `/agent` blocks in Blocks mode.
+    ai_session_factory: Option<Rc<dyn Fn(&mut App) -> Option<crate::views::panel::ai::AiSession>>>,
     /// Last `BlockEngine::snapshot_rev` synced into `blocks_bridge` so
     /// steady-state frames skip rebuilding `plain_output()` for all blocks.
     last_blocks_bridge_rev: u64,
@@ -729,6 +733,7 @@ impl TerminalView {
             on_user_input: None,
             on_blocks_sync: None,
             on_blocks_slash_command: None,
+            ai_session_factory: None,
             last_blocks_bridge_rev: u64::MAX,
             on_context_menu: None,
             sftp_progress: None,
@@ -1287,7 +1292,7 @@ impl TerminalView {
     /// Release all UI-only caches and window-bound subscriptions before the
     /// macOS main window closes to the Dock, while keeping the live PTY/SSH
     /// session intact.
-    pub fn prepare_for_background(&mut self) {
+    pub fn prepare_for_background(&mut self, cx: &mut App) {
         self.in_background.store(true, Ordering::Release);
         self.is_focused.store(false, Ordering::Relaxed);
         self.focus_sub = None;
@@ -1305,10 +1310,18 @@ impl TerminalView {
         self.blocks_search_matches.clear();
         self.blocks_search_active = None;
         self.blocks_search_filter = false;
+        // Release window-bound follow-up composers inside any inline `/agent`
+        // blocks while preserving their conversation history & live streams.
+        for agent in self.blocks.agent_blocks.values() {
+            agent.update(cx, |a, _| a.prepare_for_background());
+        }
         // Drop window-bound Blocks composer state & old-window TooltipController
         // so reopening the macOS window constructs fresh subscriptions bound to
         // the new window instead of keeping stale entities tied to the closed one.
         self.blocks.input_state = None;
+        self.blocks.model_combo_search = None;
+        self.blocks.model_combo_open = false;
+        self.blocks.context_picker_open = false;
         self.blocks.output_selection = None;
         self.blocks.hovered_link = None;
         self.blocks.comp_menu_was_open = false;
@@ -1764,6 +1777,35 @@ impl TerminalView {
         self.on_blocks_slash_command = Some(Rc::new(f));
     }
 
+    /// Install the factory that produces an [`AiSession`] bound to this pane's
+    /// current tab for inline Blocks `/agent` sessions.
+    pub fn set_ai_session_factory(
+        &mut self,
+        f: impl Fn(&mut App) -> Option<crate::views::panel::ai::AiSession> + 'static,
+    ) {
+        self.ai_session_factory = Some(Rc::new(f));
+    }
+
+    /// True if this pane currently holds at least one inline `/agent` block.
+    pub fn has_block_agents(&self) -> bool {
+        !self.blocks.agent_blocks.is_empty()
+    }
+
+    /// Rebind every parked inline `/agent` block onto a fresh `AiSession` after
+    /// restoring from macOS background parking.
+    pub fn rebind_block_agents(
+        &mut self,
+        session: crate::views::panel::ai::AiSession,
+        cx: &mut Context<Self>,
+    ) {
+        let agents: Vec<Entity<block_agent::BlockAgentView>> =
+            self.blocks.agent_blocks.values().cloned().collect();
+        for agent in agents {
+            let s = session.clone();
+            agent.update(cx, |a, _| a.rebind_session(s));
+        }
+    }
+
     pub fn write_synced_bytes(&mut self, data: &[u8], cx: &mut Context<Self>) {
         if data.is_empty() {
             return;
@@ -1833,7 +1875,7 @@ impl TerminalView {
                 }
             }
             blocks::BlockSyncMsg::Clear => {
-                self.blocks.clear_blocks();
+                self.blocks.clear_blocks(cx);
                 self.blocks_bridge
                     .sync_snapshot(self.blocks.blocks(), self.blocks.selected_block());
                 cx.notify();
@@ -2085,7 +2127,7 @@ impl TerminalView {
 
         self.session = session;
         self.backend = backend;
-        self.blocks.clear_blocks();
+        self.blocks.clear_blocks(cx);
         cx.notify();
     }
 
@@ -2392,12 +2434,38 @@ impl TerminalView {
         if self.syncing_blocks_draft {
             return;
         }
-        let Some(input_state) = self.blocks.input_state.as_ref() else {
+        let Some(input_state) = self.blocks.input_state.clone() else {
             return;
         };
         let text = input_state.read(cx).value().to_string();
         self.blocks.clear_output_selection();
         self.blocks.engine.reset_history_cursor();
+
+        // Typing `/agent ` promotes directly into pinned Agent mode (fixed
+        // `/agent` badge on the left of the input + animated model/context bar).
+        if !self.blocks.agent_mode
+            && let Some(rest) = text.trim_start().strip_prefix("/agent ")
+        {
+            let rest_owned = rest.to_string();
+            let end = rest_owned.len();
+            self.blocks.enter_agent_mode();
+            self.syncing_blocks_draft = true;
+            input_state.update(cx, |state, cx| {
+                state.set_value(rest_owned, window, cx);
+                state.set_selected_range(end..end, cx);
+                state.focus(window, cx);
+            });
+            self.syncing_blocks_draft = false;
+            cx.notify();
+            return;
+        }
+
+        if self.blocks.agent_mode {
+            self.blocks.completion.dismiss();
+            cx.notify();
+            return;
+        }
+
         let auto_open = if self.blocks.suppress_auto_open_once {
             self.blocks.suppress_auto_open_once = false;
             false
@@ -2420,6 +2488,20 @@ impl TerminalView {
         let Some(input_state) = self.blocks.input_state.clone() else {
             return;
         };
+        // Accepting `/agent` from completion enters pinned Agent mode directly.
+        if !self.blocks.agent_mode
+            && matches!(insert_text.trim(), "/agent")
+        {
+            self.blocks.enter_agent_mode();
+            self.syncing_blocks_draft = true;
+            input_state.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+            self.syncing_blocks_draft = false;
+            cx.notify();
+            return;
+        }
         let end = insert_text.len();
         input_state.update(cx, |state, cx| {
             state.set_value(insert_text.clone(), window, cx);
@@ -2484,6 +2566,45 @@ impl TerminalView {
             return;
         };
         let cmd = input_state.read(cx).value().to_string();
+
+        // While pinned in Agent mode, all inputs from the bottom composer flow
+        // into the single active Agent block until the user exits Agent mode.
+        if self.blocks.agent_mode {
+            let trimmed = cmd.trim();
+            if trimmed.is_empty() {
+                if let Some(agent_ent) = self
+                    .blocks
+                    .active_agent_block_id
+                    .and_then(|id| self.blocks.agent_blocks.get(&id))
+                    .cloned()
+                    && agent_ent.read(cx).has_queued()
+                {
+                    cx.defer(move |cx| {
+                        agent_ent.update(cx, |v, cx| v.send_queued_cancel_run(cx));
+                    });
+                }
+                return;
+            }
+            self.blocks.completion.reset();
+            self.blocks.context_picker_open = false;
+            self.blocks.model_combo_open = false;
+            self.syncing_blocks_draft = true;
+            input_state.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+            self.syncing_blocks_draft = false;
+
+            let prompt = match blocks::parse_slash_command(trimmed) {
+                Some(blocks::BlockSlashCommand::Agent { prompt }) => prompt,
+                None => trimmed.to_string(),
+            };
+            if !prompt.trim().is_empty() {
+                self.send_blocks_agent_prompt(prompt, cx);
+            }
+            cx.notify();
+            return;
+        }
+
         if cmd.trim().is_empty() {
             return;
         }
@@ -2504,35 +2625,14 @@ impl TerminalView {
                 .as_ref()
                 .is_some_and(|cb| cb(self.count, slash_cmd.clone(), window, cx));
             if !handled {
-                let cwd = self.resolved_blocks_cwd().unwrap_or_default();
-                let prefs = self.blocks_engine_prefs();
-                let hint = match &slash_cmd {
-                    blocks::BlockSlashCommand::Agent { prompt } if prompt.is_empty() => {
-                        "Usage: /agent <instruction> (inline Agent execution hook ready)".to_string()
+                match slash_cmd {
+                    blocks::BlockSlashCommand::Agent { prompt } => {
+                        self.blocks.enter_agent_mode();
+                        if !prompt.trim().is_empty() {
+                            self.send_blocks_agent_prompt(prompt, cx);
+                        }
                     }
-                    blocks::BlockSlashCommand::Agent { .. } => {
-                        "Agent slash-command hook reserved — inline execution not yet bound."
-                            .to_string()
-                    }
-                };
-                self.blocks.engine.push_synthetic_block(
-                    blocks::BlockKind::Agent,
-                    cmd,
-                    cwd,
-                    vec![blocks::BlockLine {
-                        spans: vec![blocks::BlockSpan {
-                            text: hint,
-                            fg: crate::color::text_muted(),
-                            bg: None,
-                            bold: false,
-                            italic: true,
-                            underline: false,
-                            hyperlink: None,
-                        }],
-                    }],
-                    blocks::BlockStatus::Done,
-                    prefs.max_blocks,
-                );
+                }
             }
             cx.notify();
             return;
@@ -2540,7 +2640,269 @@ impl TerminalView {
         self.run_blocks_command(&cmd, cx);
     }
 
+    /// Build the wire payload & typed display chips for any terminal blocks
+    /// (native shell blocks or prior inline Agent blocks) explicitly attached
+    /// as context in the bottom composer, consuming the one-shot selection.
+    fn consume_attached_agent_context(
+        &mut self,
+        prompt: &str,
+        cx: &App,
+    ) -> (String, Vec<block_agent::AttachedContextChip>) {
+        const MAX_CHARS_PER_BLOCK: usize = 24_000;
+        let ids: Vec<u64> = std::mem::take(&mut self.blocks.agent_context_block_ids);
+        if ids.is_empty() {
+            return (prompt.to_string(), Vec::new());
+        }
+        let mut chips: Vec<block_agent::AttachedContextChip> = Vec::new();
+        let mut sections: Vec<String> = Vec::new();
+        for bid in ids {
+            let Some(block) = self.blocks.blocks().iter().find(|b| b.id == bid) else {
+                continue;
+            };
+            let (is_agent_blk, mut body) =
+                if let Some(agent_ent) = self.blocks.agent_blocks.get(&bid) {
+                    (true, agent_ent.read(cx).plain_transcript())
+                } else {
+                    (false, block.plain_output())
+                };
+            chips.push(block_agent::AttachedContextChip {
+                is_agent: is_agent_blk,
+                label: block.command.clone().into(),
+            });
+            if body.chars().count() > MAX_CHARS_PER_BLOCK {
+                let tail: String = body
+                    .chars()
+                    .rev()
+                    .take(MAX_CHARS_PER_BLOCK)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                body = format!("[...earlier lines omitted for brevity...]\n{tail}");
+            }
+            let status_str = match block.status {
+                blocks::BlockStatus::Running => "running".to_string(),
+                blocks::BlockStatus::Success => "exit 0".to_string(),
+                blocks::BlockStatus::Failed(code) => format!("exit {code}"),
+                blocks::BlockStatus::Done => "done".to_string(),
+            };
+            if is_agent_blk {
+                sections.push(format!(
+                    "### Agent Block: `{}` (cwd: {})\n{}\n",
+                    block.command,
+                    if block.cwd.is_empty() {
+                        "-"
+                    } else {
+                        block.cwd.as_str()
+                    },
+                    body.trim_end(),
+                ));
+            } else {
+                sections.push(format!(
+                    "### Command: `{}` (cwd: {}, status: {})\n```\n{}\n```",
+                    block.command,
+                    if block.cwd.is_empty() {
+                        "-"
+                    } else {
+                        block.cwd.as_str()
+                    },
+                    status_str,
+                    body.trim_end(),
+                ));
+            }
+        }
+        if sections.is_empty() {
+            return (prompt.to_string(), Vec::new());
+        }
+        let wire = format!(
+            "<selected_terminal_blocks>\n{}\n</selected_terminal_blocks>\n\n{}",
+            sections.join("\n\n"),
+            prompt
+        );
+        (wire, chips)
+    }
+
+    /// Route an Agent prompt from the bottom input composer into the single
+    /// active Agent block (creating it on the first prompt of this Agent
+    /// session, and appending all follow-up prompts into that same block).
+    fn send_blocks_agent_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        let (wire_text, context_chips) = self.consume_attached_agent_context(&prompt, cx);
+
+        if let Some(active_id) = self.blocks.active_agent_block_id
+            && let Some(agent_view) = self.blocks.agent_blocks.get(&active_id).cloned()
+        {
+            if let Some(b) = self
+                .blocks
+                .engine
+                .blocks
+                .iter_mut()
+                .find(|b| b.id == active_id)
+            {
+                b.collapsed = false;
+            }
+            self.blocks.set_selected_block(Some(active_id));
+            self.blocks.engine.pending_scroll_bottom = true;
+            cx.defer(move |cx| {
+                agent_view.update(cx, |view, cx| {
+                    view.send_user_message(prompt, wire_text, context_chips, cx);
+                });
+            });
+            return;
+        }
+
+        let header_cmd = format!("/agent {prompt}");
+        self.launch_inline_agent_block(header_cmd, prompt, wire_text, context_chips, cx);
+    }
+
+    /// Create a single multi-turn inline `/agent` block where the initial
+    /// prompt, all subsequent follow-up inputs (submitted from the bottom
+    /// composer), and every tool authorization card live together.
+    fn launch_inline_agent_block(
+        &mut self,
+        raw_cmd: String,
+        display_prompt: String,
+        wire_prompt: String,
+        context_chips: Vec<block_agent::AttachedContextChip>,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.resolved_blocks_cwd().unwrap_or_default();
+        let prefs = self.blocks_engine_prefs();
+        let session = self.ai_session_factory.as_ref().and_then(|f| f(cx));
+        let Some(session) = session else {
+            self.blocks.engine.push_synthetic_block(
+                blocks::BlockKind::Agent,
+                raw_cmd,
+                cwd,
+                vec![blocks::BlockLine {
+                    spans: vec![blocks::BlockSpan {
+                        text: t!("terminal.blocks_agent_unavailable").to_string(),
+                        fg: crate::color::text_muted(),
+                        bg: None,
+                        bold: false,
+                        italic: true,
+                        underline: false,
+                        hyperlink: None,
+                    }],
+                }],
+                blocks::BlockStatus::Failed(1),
+                prefs.max_blocks,
+            );
+            self.blocks.prune_evicted_blocks(cx);
+            return;
+        };
+
+        let initial_status = if display_prompt.trim().is_empty() {
+            blocks::BlockStatus::Done
+        } else {
+            blocks::BlockStatus::Running
+        };
+        let block_id = self.blocks.engine.push_synthetic_block(
+            blocks::BlockKind::Agent,
+            raw_cmd,
+            cwd,
+            Vec::new(),
+            initial_status,
+            prefs.max_blocks,
+        );
+        self.blocks.prune_evicted_blocks(cx);
+        self.blocks.active_agent_block_id = Some(block_id);
+
+        let pane_id = self.count;
+        let weak_self = cx.entity().downgrade();
+        let weak_for_focus = weak_self.clone();
+        let on_status: Rc<dyn Fn(blocks::BlockStatus, &mut App)> = Rc::new(move |status, cx| {
+            let _ = weak_self.update(cx, |this, cx| {
+                if this
+                    .blocks
+                    .engine
+                    .update_synthetic_block_status(block_id, status)
+                {
+                    cx.notify();
+                }
+            });
+        });
+        let on_focus: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+            let _ = weak_for_focus.update(cx, |this, cx| {
+                this.notify_pane_focused(cx);
+                this.blocks.set_selected_block(Some(block_id));
+                cx.notify();
+            });
+        });
+
+        let outer_scroll = self.blocks.scroll_handle.clone();
+        let agent_view = cx.new(|cx| {
+            block_agent::BlockAgentView::new(
+                pane_id,
+                block_id,
+                session,
+                outer_scroll,
+                Some(on_status),
+                Some(on_focus),
+                cx,
+            )
+        });
+        let agent_for_start = agent_view.clone();
+        self.blocks.agent_blocks.insert(block_id, agent_view);
+        // Defer starting the initial prompt until after `TerminalView`'s
+        // mutable update finishes so `snapshot_tab_terminals` can safely read
+        // all panes in the tab without re-entering this `TerminalView`.
+        cx.defer(move |cx| {
+            agent_for_start.update(cx, |view, cx| {
+                view.send_user_message(display_prompt, wire_prompt, context_chips, cx);
+            });
+        });
+    }
+
+    fn fetch_blocks_agent_models(&mut self, provider_id: String, cx: &mut Context<Self>) {
+        let ai_cfg = crabport_core::config::snapshot().ai;
+        let Some(entry) = ai_cfg.providers.iter().find(|p| p.id == provider_id) else {
+            return;
+        };
+        let Some(provider) = crate::ai::resolve_entry(cx, entry) else {
+            return;
+        };
+        self.blocks.model_fetching_count += 1;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = smol::unblock(move || provider.list_models()).await;
+            let _ = this.update(cx, |view, cx| {
+                view.blocks.model_fetching_count =
+                    view.blocks.model_fetching_count.saturating_sub(1);
+                if let Ok(models) = result {
+                    let mut fetched_windows: Vec<(String, usize)> = Vec::new();
+                    for model in &models {
+                        if let Some(window) = model.context_window {
+                            fetched_windows.push((model.id.clone(), window));
+                        }
+                    }
+                    let mut ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
+                    ids.sort();
+                    ids.dedup();
+                    crate::views::panel::ai::record_model_catalog(
+                        &provider_id,
+                        &ids,
+                        &fetched_windows,
+                    );
+                    view.blocks.models_by_provider.insert(provider_id, ids);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn run_blocks_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
+        if let Some(blocks::BlockSlashCommand::Agent { prompt }) = blocks::parse_slash_command(cmd)
+        {
+            self.blocks.enter_agent_mode();
+            self.blocks.active_agent_block_id = None;
+            if !prompt.trim().is_empty() {
+                self.send_blocks_agent_prompt(prompt, cx);
+            }
+            cx.notify();
+            return;
+        }
         let cwd_hint = self.resolved_blocks_cwd();
         let prefs = self.blocks_engine_prefs();
         if let Some(bytes) = self
@@ -2698,12 +3060,26 @@ impl TerminalView {
     }
 
     /// Resolve the block id that a Blocks-mode search should target: the
-    /// currently selected block, falling back to the latest block in the pane.
+    /// currently selected shell block, falling back to the latest shell block
+    /// (inline `/agent` blocks host their own interactive conversation view).
     fn resolve_blocks_search_target(&self) -> Option<u64> {
+        let is_searchable = |b: &&blocks::CommandBlock| !self.blocks.agent_blocks.contains_key(&b.id);
         self.blocks
             .selected_block()
-            .filter(|id| self.blocks.blocks().iter().any(|b| b.id == *id))
-            .or_else(|| self.blocks.blocks().last().map(|b| b.id))
+            .filter(|id| {
+                self.blocks
+                    .blocks()
+                    .iter()
+                    .any(|b| b.id == *id && is_searchable(&b))
+            })
+            .or_else(|| {
+                self.blocks
+                    .blocks()
+                    .iter()
+                    .rev()
+                    .find(is_searchable)
+                    .map(|b| b.id)
+            })
     }
 
     /// Toggle the search overlay open/closed.
@@ -3033,7 +3409,8 @@ impl TerminalView {
                 {
                     b.collapsed = false;
                 }
-                self.blocks.scroll_to_block(hit.block_id);
+                self.blocks
+                    .scroll_to_block_line(hit.block_id, Some(hit.display_line_idx));
             }
             cx.notify();
             return;
@@ -3362,7 +3739,7 @@ impl Render for TerminalView {
                         _window.focus(&focus_handle, cx);
                     }
                 }
-                self.blocks.flush_scroll_bottom();
+                self.blocks.flush_scroll_bottom(_window, cx);
 
                 let cwd_label = self.resolved_blocks_cwd().unwrap_or_default();
                 let host_label = if self.remote_host.is_empty() {
@@ -3379,13 +3756,21 @@ impl Render for TerminalView {
                     on_copy_output: Rc::new({
                         let ent = entity_for_blocks.clone();
                         move |block_id, cx| {
-                            let out = ent
+                            let agent_out = ent
                                 .read(cx)
                                 .blocks
-                                .blocks()
-                                .iter()
-                                .find(|b| b.id == block_id)
-                                .map(|b| b.plain_output());
+                                .agent_blocks
+                                .get(&block_id)
+                                .cloned()
+                                .map(|a| a.read(cx).plain_transcript());
+                            let out = agent_out.or_else(|| {
+                                ent.read(cx)
+                                    .blocks
+                                    .blocks()
+                                    .iter()
+                                    .find(|b| b.id == block_id)
+                                    .map(|b| b.plain_output())
+                            });
                             if let Some(out) = out {
                                 cx.write_to_clipboard(ClipboardItem::new_string(out));
                             }
@@ -3524,7 +3909,7 @@ impl Render for TerminalView {
                                 if this.search_visible {
                                     this.close_search(window, cx);
                                 }
-                                this.blocks.clear_blocks();
+                                this.blocks.clear_blocks(cx);
                                 this.blocks_bridge.sync_snapshot(
                                     this.blocks.blocks(),
                                     this.blocks.selected_block(),
@@ -3637,7 +4022,12 @@ impl Render for TerminalView {
                     on_copy_selected_block: Rc::new({
                         let ent = entity_for_blocks.clone();
                         move |cx| {
-                            let text = ent.read(cx).blocks.selected_block().and_then(|id| {
+                            let selected = ent.read(cx).blocks.selected_block();
+                            let text = selected.and_then(|id| {
+                                let agent = ent.read(cx).blocks.agent_blocks.get(&id).cloned();
+                                if let Some(a) = agent {
+                                    return Some(a.read(cx).plain_transcript());
+                                }
                                 ent.read(cx)
                                     .blocks
                                     .blocks()
@@ -3658,7 +4048,150 @@ impl Render for TerminalView {
                             });
                         }
                     }),
+                    on_toggle_agent_mode: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |window, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.blocks.agent_mode {
+                                    this.blocks.exit_agent_mode();
+                                } else {
+                                    this.blocks.enter_agent_mode();
+                                }
+                                blocks::focus_blocks_input(&mut this.blocks, window, cx);
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_toggle_context_picker: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |_window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.blocks.context_picker_open = !this.blocks.context_picker_open;
+                                if this.blocks.context_picker_open {
+                                    this.blocks.model_combo_open = false;
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_set_context_filter: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |filter, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.blocks.context_picker_filter = filter;
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_toggle_context_block: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |block_id, window, cx| {
+                            ent.update(cx, |this, cx| {
+                                let was_attached =
+                                    this.blocks.agent_context_block_ids.contains(&block_id);
+                                this.blocks.toggle_context_block(block_id);
+                                if !was_attached && !this.blocks.agent_mode {
+                                    this.blocks.enter_agent_mode();
+                                    blocks::focus_blocks_input(&mut this.blocks, window, cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_select_all_context_blocks: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |filter, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.blocks.toggle_select_all_context_blocks(filter);
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_clear_context_blocks: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |filter, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.blocks.clear_context_blocks_by_filter(filter);
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_toggle_model_combo: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |_window, cx| {
+                            ent.update(cx, |this, cx| {
+                                this.blocks.model_combo_open = !this.blocks.model_combo_open;
+                                if this.blocks.model_combo_open {
+                                    this.blocks.context_picker_open = false;
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_select_model: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |provider_id, model, _window, cx| {
+                            let _ = crabport_core::config::update(|cfg| {
+                                cfg.ai.active = provider_id;
+                                cfg.ai.model = model;
+                            });
+                            ent.update(cx, |this, cx| {
+                                this.blocks.model_combo_open = false;
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_stop_agent: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |cx| {
+                            let active_agent = ent.read(cx).blocks.active_agent_block_id.and_then(
+                                |id| ent.read(cx).blocks.agent_blocks.get(&id).cloned(),
+                            );
+                            if let Some(agent_ent) = active_agent {
+                                agent_ent.update(cx, |v, cx| v.cancel_active_stream(cx));
+                            }
+                        }
+                    }),
                 };
+
+                // Initialize model search input & lazily fetch `/models` once
+                // per configured provider whenever Agent controls are visible
+                // (typing `/agent`, in Agent mode, or context blocks attached).
+                let show_agent_bar = self.blocks.agent_mode
+                    || input_state
+                        .read(cx)
+                        .value()
+                        .trim_start()
+                        .starts_with("/agent")
+                    || !self.blocks.agent_context_block_ids.is_empty();
+                if show_agent_bar {
+                    blocks::ensure_blocks_model_search(&mut self.blocks, _window, cx);
+                    let (cached_models, _) = crate::views::panel::ai::cached_model_catalog();
+                    for (pid, models) in cached_models {
+                        self.blocks.models_by_provider.entry(pid).or_insert(models);
+                    }
+                    let mut to_fetch: Vec<String> = Vec::new();
+                    crabport_core::config::with(|cfg| {
+                        for entry in &cfg.ai.providers {
+                            if entry.base_url.trim().is_empty() {
+                                continue;
+                            }
+                            let key = format!("{}|{}", entry.id, entry.base_url);
+                            if self.blocks.model_fetch_attempts.insert(key)
+                                && !self.blocks.models_by_provider.contains_key(&entry.id)
+                            {
+                                to_fetch.push(entry.id.clone());
+                            }
+                        }
+                    });
+                    if !to_fetch.is_empty() {
+                        cx.defer_in(_window, move |this, _w, cx| {
+                            for provider_id in to_fetch {
+                                this.fetch_blocks_agent_models(provider_id, cx);
+                            }
+                        });
+                    }
+                }
 
                 // If the searched block was evicted or cleared, close search.
                 if self.search_visible
@@ -3877,12 +4410,26 @@ impl Render for TerminalView {
                         && !m.platform
                         && !m.shift
                         && event.keystroke.key.as_str() == "escape"
-                        && this.blocks.has_output_selection()
                     {
-                        this.blocks.clear_output_selection();
-                        blocks::focus_blocks_input(&mut this.blocks, _window, cx);
-                        cx.notify();
-                        cx.stop_propagation();
+                        if this.blocks.has_output_selection() {
+                            this.blocks.clear_output_selection();
+                            blocks::focus_blocks_input(&mut this.blocks, _window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if this.blocks.context_picker_open {
+                            this.blocks.context_picker_open = false;
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if this.blocks.model_combo_open {
+                            this.blocks.model_combo_open = false;
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if this.blocks.agent_mode {
+                            this.blocks.exit_agent_mode();
+                            blocks::focus_blocks_input(&mut this.blocks, _window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
                     }
                     return;
                 }
