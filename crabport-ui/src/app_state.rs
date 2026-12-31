@@ -51,6 +51,10 @@ pub struct AppState {
     /// In-memory cache of connection history events for `HistoryView`.
     /// Invalidated via [`AppState::invalidate_connection_history`].
     history_cache: Mutex<Option<Arc<Vec<ConnectionEvent>>>>,
+    /// Weak handle to the main [`crate::app::CrabportApp`] entity so auxiliary
+    /// windows (e.g. Settings → S3 Sync) can trigger an immediate live reload
+    /// of hosts, tunnels, groups, snippets, and themes after a pull/merge.
+    main_app: Mutex<Option<WeakEntity<crate::app::CrabportApp>>>,
 }
 
 impl Global for AppState {}
@@ -75,6 +79,7 @@ impl AppState {
             groups_cache: Mutex::new([None, None, None]),
             snippets_cache: Mutex::new(None),
             history_cache: Mutex::new(None),
+            main_app: Mutex::new(None),
         });
     }
 
@@ -152,6 +157,27 @@ impl AppState {
     /// Shared built-in updater entity.
     pub fn updater(cx: &App) -> Entity<crate::version_check::UpdateController> {
         cx.global::<Self>().updater.clone()
+    }
+
+    /// Register the live main [`crate::app::CrabportApp`] entity so auxiliary
+    /// windows (such as Settings → S3 Sync) can refresh it after a pull/merge.
+    pub fn set_main_app(app: WeakEntity<crate::app::CrabportApp>, cx: &App) {
+        *cx.global::<Self>().main_app.lock() = Some(app);
+    }
+
+    /// Invalidate all synced caches, reload custom & active themes, and tell
+    /// the main window to reload hosts & tunnels from SQLite.
+    pub fn notify_sync_applied(cx: &mut App) {
+        Self::invalidate_groups(cx);
+        Self::invalidate_snippets(cx);
+        crate::theme::refresh_catalog();
+        crate::refresh_theme_with(cx);
+        let main_app = cx.global::<Self>().main_app.lock().clone();
+        if let Some(weak) = main_app {
+            let _ = weak.update(cx, |app, cx| {
+                app.reload_after_sync(cx);
+            });
+        }
     }
 
     /// Transfer ownership of the process-wide single-instance lock into

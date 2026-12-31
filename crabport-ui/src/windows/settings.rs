@@ -10,6 +10,7 @@
 //! Sections are built declaratively via [`crate::windows::settings_section::Section`].
 
 mod known_hosts;
+mod sync;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -56,10 +57,12 @@ pub enum SettingsTab {
     KnownHosts,
     Keybinds,
     Ai,
+    /// S3-compatible end-to-end encrypted configuration & data sync.
+    Sync,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 8] = [
+    const ALL: [SettingsTab; 9] = [
         SettingsTab::General,
         SettingsTab::Appearance,
         SettingsTab::Panels,
@@ -68,6 +71,7 @@ impl SettingsTab {
         SettingsTab::KnownHosts,
         SettingsTab::Keybinds,
         SettingsTab::Ai,
+        SettingsTab::Sync,
     ];
 
     fn label(self) -> SharedString {
@@ -80,6 +84,7 @@ impl SettingsTab {
             SettingsTab::KnownHosts => t!("window.settings.tab.known_hosts").into(),
             SettingsTab::Keybinds => t!("window.settings.tab.keybinds").into(),
             SettingsTab::Ai => t!("window.settings.tab.ai").into(),
+            SettingsTab::Sync => t!("window.settings.tab.sync").into(),
         }
     }
 
@@ -93,6 +98,7 @@ impl SettingsTab {
             SettingsTab::KnownHosts => "icons/shield-check.svg",
             SettingsTab::Keybinds => "icons/keyboard.svg",
             SettingsTab::Ai => "icons/sparkles.svg",
+            SettingsTab::Sync => "icons/refresh-cw.svg",
         }
     }
 
@@ -332,6 +338,8 @@ pub struct SettingsWindow {
     /// settings window is its own GPUI window, so it can't reuse the main
     /// window's `AlertController`.
     alert_controller: Entity<AlertController>,
+    /// State for the S3 Sync settings pane (inputs, busy flag, pending conflict).
+    sync_state: sync::SyncPaneState,
 }
 
 /// Input entities for one AI provider entry, matched to its
@@ -437,6 +445,7 @@ impl SettingsWindow {
         )
         .detach();
         let alert_controller = cx.new(|_cx| AlertController::new());
+        let sync_state = sync::SyncPaneState::new(window, cx);
         // AI provider entries — one input triple per configured endpoint,
         // built from the persisted config so the pane opens pre-filled.
         let ai_entry_inputs: Vec<AiEntryInputs> = config::snapshot()
@@ -473,6 +482,7 @@ impl SettingsWindow {
             known_hosts_query: String::new(),
             known_hosts_error: None,
             alert_controller,
+            sync_state,
         }
     }
 
@@ -2078,6 +2088,7 @@ impl Render for SettingsWindow {
                 None => self.render_ai_pane(cx).into_any_element(),
             },
             SettingsTab::Keybinds => self.render_keybinds_pane(cx).into_any_element(),
+            SettingsTab::Sync => self.render_sync_pane(cx).into_any_element(),
         };
 
         // The content pane is overlapped at the top by the `h_11` (44px)
