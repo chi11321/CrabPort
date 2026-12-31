@@ -17,7 +17,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::label::Label;
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app_state::AppState;
 use crate::color::*;

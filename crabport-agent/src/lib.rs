@@ -8,11 +8,9 @@
 //! tools — including their polling loops — on background threads. The UI only
 //! awaits the result and renders it.
 //!
-//! Translations: `t!` resolves a crate-local backend, so this crate loads the
-//! app's locale files itself (the keys are shared with `crabport-ui/i18n`;
-//! `set_locale` is process-global, so language switches stay in sync).
-
-rust_i18n::i18n!("../crabport-ui/i18n", fallback = "en");
+//! Translations are resolved through the single process-wide backend in
+//! [`crabport_core::i18n`], keeping language switches in sync without
+//! duplicating locale tables across crates.
 
 pub mod agent;
 pub mod compaction;

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::v_virtual_list;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::color::*;
 use crate::components::button::Button;

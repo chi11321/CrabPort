@@ -28,17 +28,16 @@ async-broadcast = "0.7"
 # Declarative VSync-driven animation engine with springs, Presence & presets.
 gpui-animation = { git = "https://github.com/chi11321/gpui-animation", branch = "gpui-0.3" }
 gpui-component = "1.1"
-rust-i18n = "3"
 lru = "0.12"
 rustc-hash = "2"
 dirs = "6"
 tokio = { version = "1", features = ["sync"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-# Used by `version_check` to fetch the latest GitHub release. The check
-# runs in a background `cx.spawn` task so the sync API is fine. `serde`/
-# `serde_json` are used for `#[derive(Deserialize)]` on the GitHub API
-# response subset.
-ureq = { version = "3", features = ["json", "socks-proxy"] }
+# Used by `version_check` and `blocks_catalog` to fetch GitHub releases and
+# community command specs on worker threads. Reuses the same `reqwest` +
+# `rustls` + `aws-lc-rs` stack already linked via `crabport-ai` (`async-openai`)
+# instead of pulling in a second HTTP/TLS stack (`ureq` + `ring`).
+reqwest = { version = "0.13", features = ["blocking", "gzip"] }
 semver = "1"
 serde = { version = "1", features = ["derive"], default-features = false }
 serde_json = "1"
@@ -49,7 +48,7 @@ secrecy = "0.10"
 # data dir. `crabport-core` already depends on `toml` for `config.toml`, but
 # each crate must declare its own direct deps — re-exporting would muddy the
 # public surface.
-toml = "0.8"
+toml = "1.1"
 # Used by the SFTP transfer-history panel to format completion timestamps
 # in the user's local timezone. `crabport-core` also depends on chrono for
 # log timestamps; `crabport-ui` declares its own dep so it doesn't reach

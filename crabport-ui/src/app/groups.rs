@@ -10,7 +10,7 @@
 //! float to the top) and re-groups immediately.
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_core::credential::{GroupEntry, GroupKind};
 

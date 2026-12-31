@@ -2,7 +2,7 @@
 //! persistence via the credential store), plus favorite / group mutations.
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use super::CrabportApp;
 use crate::app_state::AppState;

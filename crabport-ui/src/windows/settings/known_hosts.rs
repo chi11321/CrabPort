@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_ssh::known_hosts::{KnownHost, KnownHosts};
 

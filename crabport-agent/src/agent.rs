@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_channel::{Receiver, bounded};
-use rust_i18n::t;
+use crabport_core::t;
 use serde_json::Value;
 
 use crabport_ssh::{TOKIO, TunnelKind, TunnelManager, TunnelStatus};

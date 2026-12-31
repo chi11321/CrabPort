@@ -8,7 +8,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::preset::reveal::Reveal;
 use gpui_animation::{MotionScalar, MotionTrack};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app::AppCtx;
 use crate::app::{CrabportApp, SidebarItem, Tab, TabKind};

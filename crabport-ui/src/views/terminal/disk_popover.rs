@@ -13,7 +13,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::preset::popover::{Popover, PopoverAlign, PopoverConfig, PopoverExt};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_terminal::terminal::{DiskEntry, DiskStats};
 

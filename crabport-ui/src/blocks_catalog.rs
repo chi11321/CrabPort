@@ -150,33 +150,37 @@ fn spawn_download(blocks_dir: PathBuf, on_done: Option<DoneCallback>) {
 }
 
 fn fetch_and_cache(blocks_dir: &Path) -> Result<crabport_blocks::CatalogStats, String> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(FETCH_TIMEOUT))
+    use std::io::Read;
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(FETCH_TIMEOUT)
         .build()
-        .new_agent();
+        .map_err(|e| format!("init HTTP client: {e}"))?;
 
     let mut last_err = String::from("no catalog URLs configured");
     let mut downloaded: Option<String> = None;
 
     for &url in crabport_blocks::TLDR_INDEX_URLS {
-        match agent
+        match client
             .get(url)
             .header("User-Agent", "CrabPort-Blocks-Catalog/1.0")
-            .call()
+            .send()
         {
-            Ok(mut resp) => match resp
-                .body_mut()
-                .with_config()
-                .limit(MAX_INDEX_BYTES)
-                .read_to_string()
-            {
-                Ok(body) if body.contains("\"commands\"") => {
-                    downloaded = Some(body);
-                    break;
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    last_err = format!("{url}: HTTP {}", resp.status().as_u16());
+                    continue;
                 }
-                Ok(_) => last_err = format!("unexpected response payload from {url}"),
-                Err(e) => last_err = format!("{url}: {e}"),
-            },
+                let mut body = String::new();
+                match resp.take(MAX_INDEX_BYTES).read_to_string(&mut body) {
+                    Ok(_) if body.contains("\"commands\"") => {
+                        downloaded = Some(body);
+                        break;
+                    }
+                    Ok(_) => last_err = format!("unexpected response payload from {url}"),
+                    Err(e) => last_err = format!("{url}: {e}"),
+                }
+            }
             Err(e) => last_err = format!("{url}: {e}"),
         }
     }

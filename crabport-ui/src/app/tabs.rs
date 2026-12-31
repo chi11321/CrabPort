@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use super::{CrabPortTab, CrabportApp, Tab, TabKind, ToggleCommand};
 use crate::components::button::Button;

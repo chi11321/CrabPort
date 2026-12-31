@@ -1,6 +1,6 @@
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::input::{InputState, TextareaState};
-use rust_i18n::t;
+use crabport_core::t;
 use std::rc::Rc;
 
 use super::with_certificate::WithCertificateForm;

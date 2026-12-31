@@ -14,12 +14,12 @@
 //!   input (e.g. an `InputState`-backed text field), and macOS renders the
 //!   standard shortcuts next to them automatically.
 //!
-//! i18n: labels are looked up via `rust_i18n::t!` so the menu bar matches the
+//! i18n: labels are looked up via `crabport_core::t!` so the menu bar matches the
 //! active locale. `set_locale` is called from `main` before `app_menus()`.
 
 use gpui::*;
 use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
-use rust_i18n::t;
+use crabport_core::t;
 
 // App-specific menu actions. These have no built-in GPUI/gpui-component
 // equivalent, so we declare them here with `actions!`. `main` registers
