@@ -48,11 +48,22 @@ gpui-component = "1.1"
 embed-resource = "3.0"
 
 [profile.release]
-opt-level = 3
+# Optimize for size globally (trims ~20-25% of UI/builder monomorphization
+# bloat) while keeping hot terminal-emulation crates at `opt-level = 3`.
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.release.package.alacritty_terminal]
+opt-level = 3
+
+[profile.release.package.vte]
+opt-level = 3
+
+[profile.release.package.crabport-terminal]
+opt-level = 3
 
 # Profiling build: release-speed, but with symbols and line tables kept so a
 # system sampler (`sample`, Instruments, samply) can name our own functions.
