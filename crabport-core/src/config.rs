@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppearanceConfig {
     /// Currently-active UI language code, e.g. "en" or "zh-CN". Mirrors
-    /// the value passed to `rust_i18n::set_locale` in the binary crate.
+    /// the value passed to `crate::i18n::set_locale` in the binary crate.
     #[serde(default = "default_locale")]
     pub locale: String,
 

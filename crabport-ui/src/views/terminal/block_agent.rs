@@ -27,7 +27,7 @@ use crabport_terminal::terminal::ExecCancel;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::text::{TextView, TextViewStyle};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::ai;
 use crate::color::*;

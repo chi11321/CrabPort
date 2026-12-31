@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Entity, WeakEntity};
-use rust_i18n::t;
+use crabport_core::t;
 use semver::Version;
 use tracing::{info, warn};
 

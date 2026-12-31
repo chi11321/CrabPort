@@ -8,7 +8,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::transition::Transition;
 use parking_lot::Mutex;
-use rust_i18n::t;
+use crabport_core::t;
 use tokio::sync::oneshot;
 
 use crabport_ssh::backend::{HostKeyInfo, HostKeyVerifier};

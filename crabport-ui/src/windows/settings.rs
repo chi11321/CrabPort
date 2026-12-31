@@ -14,7 +14,7 @@ mod known_hosts;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_agent::{TOOL_NAMES, ToolKind};
 use crabport_core::config::{

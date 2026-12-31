@@ -16,7 +16,7 @@ use gpui_animation::presence::Presence;
 use gpui_animation::transition::Transition;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::InputState;
-use rust_i18n::t;
+use crabport_core::t;
 use rustc_hash::FxHashSet;
 
 use crate::color::*;

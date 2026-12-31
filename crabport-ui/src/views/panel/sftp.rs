@@ -7,7 +7,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_component::input::InputState;
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
-use rust_i18n::t;
+use crabport_core::t;
 use rustc_hash::FxHashSet;
 
 use crate::color::*;

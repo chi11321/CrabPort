@@ -117,7 +117,7 @@ pub fn confirm_delete_item(
                     title,
                     description,
                     confirm_label,
-                    cancel_label: rust_i18n::t!("terminal.host_key_cancel").to_string().into(),
+                    cancel_label: crabport_core::t!("terminal.host_key_cancel").to_string().into(),
                     on_confirm: Some(on_confirm),
                     ..AlertState::default()
                 },

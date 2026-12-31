@@ -12,7 +12,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::input::InputState;
-use rust_i18n::t;
+use crabport_core::t;
 use rustc_hash::FxHashSet;
 
 use crate::app::{CrabPortTab, CrabportApp};

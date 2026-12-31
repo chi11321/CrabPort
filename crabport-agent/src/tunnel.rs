@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_ssh::{TunnelId, TunnelKind, TunnelManager};
 

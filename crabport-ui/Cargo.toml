@@ -28,7 +28,6 @@ async-broadcast = "0.7"
 # Declarative VSync-driven animation engine with springs, Presence & presets.
 gpui-animation = { git = "https://github.com/chi11321/gpui-animation", branch = "gpui-0.3" }
 gpui-component = "1.1"
-rust-i18n = "3"
 lru = "0.12"
 rustc-hash = "2"
 dirs = "6"

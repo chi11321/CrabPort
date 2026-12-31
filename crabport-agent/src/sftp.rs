@@ -1,6 +1,6 @@
 //! SFTP tool helpers: rendering a remote directory listing for the model.
 
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::agent::ToolOutcome;
 use crate::limits::READ_DIR_LIMIT;

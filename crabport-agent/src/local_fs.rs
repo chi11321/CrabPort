@@ -2,7 +2,7 @@
 
 use std::io::Read as _;
 
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::agent::ToolOutcome;
 use crate::limits::{READ_DIR_LIMIT, READ_FILE_LIMIT};

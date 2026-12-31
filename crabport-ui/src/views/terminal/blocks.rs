@@ -34,7 +34,7 @@ use gpui_component::input::{
     Textarea, TextareaState,
 };
 use gpui_component::{Sizable, Size};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::color::*;
 use crate::components::button::Button;

@@ -20,12 +20,10 @@ pub mod windows;
 
 pub use app::CrabportApp;
 
-rust_i18n::i18n!("i18n", fallback = "en");
-
-/// Set the active locale for translations. Wraps `rust_i18n::set_locale` so
-/// the binary crate doesn't need to depend on `rust_i18n` directly.
+/// Set the active locale for translations across the entire process
+/// (`crabport-ui`, `crabport-agent`, etc.).
 pub fn set_locale(locale: &str) {
-    rust_i18n::set_locale(locale);
+    crabport_core::i18n::set_locale(locale);
 }
 
 /// Reload the cached color theme from `config.toml` and force every open

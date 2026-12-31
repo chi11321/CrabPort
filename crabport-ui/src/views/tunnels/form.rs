@@ -16,7 +16,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::InputState;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_core::credential::{GroupEntry, GroupKind, TunnelEntry, TunnelKind};
 

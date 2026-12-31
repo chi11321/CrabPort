@@ -18,7 +18,7 @@ use gpui::*;
 use gpui_animation::preset::backdrop::BackdropLayerExt;
 use gpui_animation::preset::pop::PopTarget;
 use crate::components::scroll::ScrollView;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_core::credential::{GroupEntry, GroupKind};
 

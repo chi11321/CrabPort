@@ -6,7 +6,7 @@ use crate::motion::{
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
 use crate::components::scroll::ScrollView;
-use rust_i18n::t;
+use crabport_core::t;
 use std::cell::Cell;
 use std::f32::consts::PI;
 use std::rc::Rc;

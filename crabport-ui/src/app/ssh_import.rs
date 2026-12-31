@@ -1,7 +1,7 @@
 //! OpenSSH user-config import lifecycle for `CrabportApp`.
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_core::ssh_import::scan_default_ssh_config;
 

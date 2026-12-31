@@ -45,7 +45,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{Sizable as _, Size};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_agent::limits::EXEC_CAPTURE_TIMEOUT;
 use crabport_agent::{

@@ -28,7 +28,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_component::v_virtual_list;
-use rust_i18n::t;
+use crabport_core::t;
 
 use super::scaffold::{self, PanelListState};
 use crate::app::CrabportApp;

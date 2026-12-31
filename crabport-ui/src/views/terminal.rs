@@ -29,7 +29,7 @@ use crabport_terminal::terminal::{
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use parking_lot::Mutex;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app::{
     CrabPortTab, TerminalDecreaseFont, TerminalIncreaseFont, TerminalResetFont, TerminalShiftTab,

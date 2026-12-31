@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app_state::AppState;
 use crate::components::host_selector::PanelSide;

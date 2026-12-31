@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app_state::AppState;
 use crate::color::*;
