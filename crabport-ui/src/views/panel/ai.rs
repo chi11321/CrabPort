@@ -3987,7 +3987,7 @@ pub(crate) fn render_shared_tool_card(
             .child(loading_spinner(
                 ElementId::Name(format!("{id_prefix}-loader").into()),
                 12.0,
-                text_muted(),
+                input_border_focused(),
             ))
             .when_some(elapsed.clone(), |el, label| {
                 el.child(
@@ -3998,12 +3998,13 @@ pub(crate) fn render_shared_tool_card(
                         .child(label),
                 )
             })
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(text_muted()))
-                    .child(t!("ai_panel.tool_exec_running").to_string()),
-            )
+            .child(crate::components::progress::shimmer_text(
+                ElementId::Name(format!("{id_prefix}-running-shimmer").into()),
+                t!("ai_panel.tool_exec_running").to_string(),
+                px(11.0),
+                text_muted(),
+                text_primary(),
+            ))
             .into_any_element()
     } else {
         match state.decision {
@@ -4642,24 +4643,10 @@ fn tool_card(
     )
 }
 
-/// A rotating loader icon — the shared "this is working" glyph for the
-/// streaming-tail's responding row and a running tool card's corner. gpui's
-/// animation keeps it spinning (one full turn per 0.9s).
+/// Modern 3×3 neural-matrix progress glyph shared by the streaming tail,
+/// running tool cards, and Blocks mode running pills.
 pub(crate) fn loading_spinner(id: impl Into<ElementId>, size: f32, color: u32) -> AnyElement {
-    svg()
-        .path("icons/loader-circle.svg")
-        .size(px(size))
-        .text_color(rgb(color))
-        .with_animation(
-            id.into(),
-            Animation::new(Duration::from_millis(900)).repeat(),
-            move |icon, delta| {
-                icon.with_transformation(Transformation::rotate(radians(
-                    delta * std::f32::consts::PI * 2.0,
-                )))
-            },
-        )
-        .into_any_element()
+    crate::components::progress::neural_matrix_loader(id, size, color)
 }
 
 /// Elapsed-time label for a running/settled tool card: `3.2s`, `1m 05s`.
@@ -5453,28 +5440,66 @@ pub(crate) fn streaming_block(
     let prefix = id_prefix.into();
     let mut col = div().flex().flex_col().gap_2().w_full();
     if reasoning.is_empty() && content.is_empty() {
-        // Nothing streamed yet — a lone spinning loader, so the turn visibly
-        // starts moving from the moment the request goes out (and not only
-        // when the first token lands).
+        // Nothing streamed yet — show the contemplative 4-point sparkle
+        // constellation alongside a shimmering "Thinking" sweep so the turn
+        // feels visibly alive and distinct from active tool execution.
         return col
-            .child(loading_spinner(
-                ElementId::Name(format!("{prefix}-spinner").into()),
-                12.0,
-                text_muted(),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .py_0p5()
+                    .child(crate::components::progress::thinking_sparkle_loader(
+                        ElementId::Name(format!("{prefix}-spinner").into()),
+                        15.0,
+                        input_border_focused(),
+                    ))
+                    .child(crate::components::progress::shimmer_text(
+                        ElementId::Name(format!("{prefix}-thinking-shimmer").into()),
+                        t!("ai_panel.thinking").to_string(),
+                        px(12.5),
+                        text_muted(),
+                        text_primary(),
+                    )),
+            )
             .into_any_element();
     }
     if !reasoning.trim().is_empty() {
-        let text = if streaming && content.trim().is_empty() {
+        let actively_thinking = streaming && content.trim().is_empty();
+        let text = if actively_thinking {
             SharedString::from(format!("{reasoning}▍"))
         } else {
             reasoning
+        };
+        let header = if actively_thinking {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(crate::components::progress::thinking_sparkle_loader(
+                    ElementId::Name(format!("{prefix}-reasoning-spinner").into()),
+                    13.0,
+                    input_border_focused(),
+                ))
+                .child(crate::components::progress::shimmer_text(
+                    ElementId::Name(format!("{prefix}-reasoning-shimmer").into()),
+                    t!("ai_panel.thinking").to_string(),
+                    px(12.0),
+                    text_muted(),
+                    text_primary(),
+                ))
+                .into_any_element()
+        } else {
+            thinking_header_label()
         };
         col = col.child(
             div()
                 .flex()
                 .flex_col()
-                .child(thinking_header_label())
+                .child(header)
                 .child(
                     div()
                         .mt_1()

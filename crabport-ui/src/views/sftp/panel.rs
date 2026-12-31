@@ -1612,24 +1612,17 @@ impl SftpTabView {
                     // Connection overlay (loading spinner, host-key prompt,
                     // reconnect) — rendered per panel.
                     .when_some(terminal_entity.as_ref(), |el, term| {
-                        let (
-                            overlay_visible,
-                            is_fading_out,
-                            log_entries,
-                            current_status,
-                            spinner_rot,
-                        ) = term.read_with(cx, |view, _cx| {
-                            let ov = view.overlay_state();
-                            let ov = ov.lock();
-                            (
-                                ov.is_visible(),
-                                ov.is_fading_out(),
-                                ov.logs.clone(),
-                                ov.status,
-                                ov.spinner_rotation
-                                    .load(std::sync::atomic::Ordering::Relaxed),
-                            )
-                        });
+                        let (overlay_visible, is_fading_out, log_entries, current_status) = term
+                            .read_with(cx, |view, _cx| {
+                                let ov = view.overlay_state();
+                                let ov = ov.lock();
+                                (
+                                    ov.is_visible(),
+                                    ov.is_fading_out(),
+                                    ov.logs.clone(),
+                                    ov.status,
+                                )
+                            });
                         let on_reconnect: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>> =
                             Some(Rc::new({
                                 let term = term.clone();
@@ -1657,10 +1650,9 @@ impl SftpTabView {
                                 // transition state (e.g. "already faded
                                 // out"), making the overlay invisible.
                                 100_000 + connect_count * 2 + side as u64,
-                                spinner_rot,
-                                        on_reconnect,
-                                    ),
-                                )
+                                on_reconnect,
+                            ),
+                        )
                             })
                     )
                     // Ghostty-style status footer matching the right-hand SFTP panel.

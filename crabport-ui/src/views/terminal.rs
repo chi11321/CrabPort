@@ -1195,51 +1195,30 @@ impl TerminalView {
         }
     }
 
-    /// Spawn the ~120 Hz frame pump: notifies the entity at most ~120
-    /// times a second and only when the dirty flag is set, advances the
-    /// connecting spinner's rotation, and keeps repainting while overlay
-    /// log rows are mid-fade-in. Constructor-only — see
-    /// [`Self::spawn_backend_listeners`] for why `reconnect` must not
-    /// spawn another pump. The loop exits when the entity is dropped.
+    /// Spawn the background dirty-flag pump: folds non-GPUI dirty flags
+    /// (`ov.dirty` from SSH verifier threads and `needs_repaint` from
+    /// selection/backend paths) into `cx.notify()`. All UI animations on the
+    /// connection overlay (signal beacon, comet rail, log row reveals, and
+    /// overlay fade-out) drive themselves natively via
+    /// `window.request_animation_frame()`. Constructor-only — see
+    /// [`Self::spawn_backend_listeners`] for why `reconnect` must not spawn
+    /// another pump. The loop exits when the entity is dropped.
     fn spawn_frame_pump(
         overlay: &SharedOverlayState,
         needs_repaint: &Arc<AtomicBool>,
         in_background: &Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
-        // Frame pump: at most ~120Hz, notify only when dirty.
         let dirty_pump = needs_repaint.clone();
         let bg_pump = in_background.clone();
         let overlay_dirty_pump = overlay.clone();
         let pump_entity = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| {
-            // One full revolution per ~1.4s feels calm and unhurried on the
-            // SSH connecting screen. At 120Hz that's ~2π/168 rad per tick,
-            // encoded as milliradians to keep the atomic integer-friendly.
-            const TWO_PI_MRAD: u32 = (std::f32::consts::TAU * 1000.0) as u32;
-            const TICKS_PER_REV: u32 = 168;
-            const STEP_MRAD: u32 = TWO_PI_MRAD / TICKS_PER_REV;
-            // Log row fade-in duration. Must match `LOG_ROW_FADE_IN` in
-            // `connection_overlay::render_connection_overlay` (with a little
-            // slack) so the repaint loop keeps ticking for the full transition.
-            const LOG_FADE_MS: u128 = 460;
-            // The 120 Hz cadence exists for animations (the spinner, log
-            // fades). Once nothing is animating the pump drops to a slow tick:
-            // it no longer needs to catch anything quickly, because every
-            // path that dirties the view calls `cx.notify()` itself (terminal
-            // data through the wakeup listener below, input handlers on the
-            // spot). Polling at full speed while idle cost every open tab 120
-            // task wakeups and overlay locks per second, forever.
-            const ANIM_TICK: std::time::Duration = std::time::Duration::from_micros(8333);
             const IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
             const BACKGROUND_TICK: std::time::Duration = std::time::Duration::from_millis(500);
-            let mut fast_tick = true;
             loop {
-                let is_bg = bg_pump.load(Ordering::Relaxed);
-                let tick = if is_bg {
+                let tick = if bg_pump.load(Ordering::Relaxed) {
                     BACKGROUND_TICK
-                } else if fast_tick {
-                    ANIM_TICK
                 } else {
                     IDLE_TICK
                 };
@@ -1257,35 +1236,7 @@ impl TerminalView {
                 if ov.dirty.swap(false, Ordering::AcqRel) {
                     dirty_pump.store(true, Ordering::Release);
                 }
-                // While the connecting spinner is on screen, advance its
-                // rotation and keep the view dirty so it repaints every
-                // tick for a smooth spin.
-                let spin = !ov.hidden
-                    && ov.status == RemoteStatus::Connecting
-                    && ov.pending_host_key.is_none();
-                // Also keep repainting while any log row is still
-                // mid-fade-in, so each entry's gpui-animation transition
-                // actually plays out (without this, only the last row of a
-                // batch gets visible animation because earlier rows' redraws
-                // stop before their transition finishes).
-                let now = std::time::Instant::now();
-                let logs_animating = ov
-                    .logs
-                    .iter()
-                    .any(|e| now.duration_since(e.added_at).as_millis() < LOG_FADE_MS);
-                let fading_out = ov.is_fading_out();
-                let spinner_rotation = ov.spinner_rotation.clone();
                 drop(ov);
-                if spin {
-                    let prev = spinner_rotation.load(Ordering::Relaxed);
-                    let next = prev.wrapping_add(STEP_MRAD) % TWO_PI_MRAD;
-                    spinner_rotation.store(next, Ordering::Relaxed);
-                    dirty_pump.store(true, Ordering::Release);
-                }
-                if logs_animating || fading_out {
-                    dirty_pump.store(true, Ordering::Release);
-                }
-                fast_tick = spin || logs_animating || fading_out;
                 if dirty_pump.swap(false, Ordering::AcqRel) {
                     if pump_entity.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
@@ -3775,7 +3726,6 @@ impl Render for TerminalView {
             Vec::new()
         };
         let current_status = ov.status;
-        let spinner_rotation_mrad = ov.spinner_rotation.load(Ordering::Relaxed);
         drop(ov);
 
         // Blocks Block Mode: when enabled in config and no full-screen TUI
@@ -5680,7 +5630,6 @@ impl Render for TerminalView {
                     current_status,
                     &log_entries,
                     self.count,
-                    spinner_rotation_mrad,
                     Some(on_reconnect),
                 ))
             })

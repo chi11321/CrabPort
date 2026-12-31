@@ -3892,9 +3892,21 @@ fn render_command_block(
                     .py_0p5()
                     .rounded(RADIUS_SM)
                     .bg(rgba((accent << 8) | 0x20))
-                    .text_size(px(10.0))
-                    .text_color(rgb(accent))
-                    .child(t!("terminal.blocks_running").to_string())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(crate::components::progress::neural_matrix_loader(
+                        ElementId::Name(format!("blocks-running-{pane_id}-{block_id}").into()),
+                        10.0,
+                        accent,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(accent))
+                            .child(t!("terminal.blocks_running").to_string()),
+                    )
                     .into_any_element(),
             ),
             BlockStatus::Success => Some(
