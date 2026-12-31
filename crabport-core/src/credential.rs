@@ -525,6 +525,11 @@ pub struct HostEntry {
     /// Only meaningful for `HostKind::Ssh`.
     #[serde(default)]
     pub jump_host_id: Option<i64>,
+    /// Cached canonical OS / Linux distribution slug detected on the last
+    /// successful connection (e.g. `"ubuntu"`, `"debian"`, `"openwrt"`).
+    /// `None` until first detected.
+    #[serde(default)]
+    pub os_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

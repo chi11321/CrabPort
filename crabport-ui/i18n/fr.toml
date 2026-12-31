@@ -559,6 +559,10 @@ permission_deny = "Refuser"
 
 [ai_panel]
 placeholder = "Écrivez à l'assistant CrabPort pour accomplir vos tâches"
+mode_agent = "Agent"
+mode_ask = "Demander"
+placeholder_ask = "Le mode Demander répond uniquement ; passez en mode Agent pour exécuter des commandes."
+attach_file = "Joindre un chemin de fichier"
 model = "Sélectionner un modèle"
 search_models = "Rechercher des modèles"
 fetching = "Récupération des modèles…"

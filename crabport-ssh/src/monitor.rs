@@ -9,7 +9,7 @@ use tokio::sync::Mutex as TokioMutex;
 
 use crabport_terminal::terminal::{
     CpuStats, DiskEntry, DiskStats, ExecCancel, ExecOutput, MemoryStats, NetworkStats,
-    RemoteMetrics, RemoteStatus,
+    RemoteMetrics, RemoteStatus, detect_os_id_from_probe,
 };
 
 use crate::backend::MonitorState;
@@ -29,8 +29,10 @@ pub(crate) async fn monitor_loop(
     let mut prev_net_recv: u64 = 0;
     // The first sample has no previous counters to diff against, so it reports
     // the totals as "no rate" and only seeds them (same as before the
-    // combined-exec change).
+    // combined-exec change). It also piggybacks a lightweight one-shot OS
+    // probe (`uname -s` + `/etc/os-release`) with zero extra SSH round trips.
     let mut first_sample = true;
+    let mut detected_os: Option<Arc<str>> = None;
 
     // One combined exec per sample. The collectors used to run as five
     // separate `channel_open_session` + `exec` round trips (a latency probe,
@@ -42,6 +44,14 @@ pub(crate) async fn monitor_loop(
     // one shell command with markers between sections and are split apart
     // locally.
     const SAMPLE_CMD: &str = concat!(
+        "echo __MEM__; cat /proc/meminfo 2>/dev/null; ",
+        "echo __LOAD__; cat /proc/loadavg 2>/dev/null; ",
+        "echo __NCPU__; (nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null); ",
+        "echo __DISK__; (df -kPT 2>/dev/null || df -kP 2>/dev/null); ",
+        "echo __NET__; cat /proc/net/dev 2>/dev/null",
+    );
+    const FIRST_SAMPLE_CMD: &str = concat!(
+        "echo __OS__; uname -s 2>/dev/null; cat /etc/os-release 2>/dev/null | head -n 12; ",
         "echo __MEM__; cat /proc/meminfo 2>/dev/null; ",
         "echo __LOAD__; cat /proc/loadavg 2>/dev/null; ",
         "echo __NCPU__; (nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null); ",
@@ -65,14 +75,27 @@ pub(crate) async fn monitor_loop(
             }
         }
 
+        let cmd = if detected_os.is_none() {
+            FIRST_SAMPLE_CMD
+        } else {
+            SAMPLE_CMD
+        };
         let sample = {
             let h = handle.lock().await;
-            exec_and_read_timed(&h, SAMPLE_CMD).await
+            exec_and_read_timed(&h, cmd).await
         };
 
         let (latency_ms, output): (Option<u32>, String) = sample.unwrap_or_default();
 
         let sections = split_sections(&output);
+        if detected_os.is_none() && !sections.os_info.trim().is_empty() {
+            let mut lines = sections.os_info.lines();
+            let uname_s = lines.next().unwrap_or_default();
+            let os_release: String = lines.collect::<Vec<_>>().join("\n");
+            if let Some(slug) = detect_os_id_from_probe(uname_s, &os_release) {
+                detected_os = Some(Arc::from(slug));
+            }
+        }
         let memory = parse_meminfo(&sections.meminfo);
         let cpu = parse_cpu(
             &sections.loadavg,
@@ -105,6 +128,7 @@ pub(crate) async fn monitor_loop(
                 cpu,
                 disk,
                 network,
+                os_id: detected_os.clone(),
             };
         }
 
@@ -115,6 +139,7 @@ pub(crate) async fn monitor_loop(
 /// The sections of one combined sample command.
 #[derive(Default)]
 struct Sample {
+    os_info: String,
     meminfo: String,
     loadavg: String,
     ncpus: String,
@@ -130,6 +155,10 @@ fn split_sections(output: &str) -> Sample {
     let mut target: Option<&mut String> = None;
     for line in output.lines() {
         match line.trim() {
+            "__OS__" => {
+                target = Some(&mut sample.os_info);
+                continue;
+            }
             "__MEM__" => {
                 target = Some(&mut sample.meminfo);
                 continue;

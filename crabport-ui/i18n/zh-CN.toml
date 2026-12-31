@@ -558,6 +558,10 @@ permission_deny = "拒绝"
 
 [ai_panel]
 placeholder = "发送消息给 CrabPort 助手来完成操作"
+mode_agent = "Agent"
+mode_ask = "问答"
+placeholder_ask = "问答模式仅回复问题；切换到 Agent 模式可执行命令。"
+attach_file = "附加文件路径"
 model = "选择模型"
 search_models = "搜索模型"
 fetching = "获取模型…"

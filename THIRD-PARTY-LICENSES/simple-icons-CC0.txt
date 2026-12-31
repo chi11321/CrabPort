@@ -1,0 +1,7 @@
+CC0 1.0 Universal (Public Domain Dedication)
+
+Simple Icons (https://github.com/simple-icons/simple-icons) releases its
+icon set under CC0 1.0 Universal. To the extent possible under law, the
+contributors have waived all copyright and related or neighboring rights
+to Simple Icons. Full legal text:
+https://creativecommons.org/publicdomain/zero/1.0/legalcode

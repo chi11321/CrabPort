@@ -36,13 +36,12 @@ use crate::version_check::{UpdateController, UpdateStatus, format_download_progr
 // text block. Anyone needing the full text can find it in the source tree.
 const LICENSE_NAME: &str = "Apache License 2.0";
 
-// All in-app icons (the SVGs under `assets/icons/`) are sourced from
-// lucide (https://lucide.dev), an open-source icon set released under
-// the ISC License. The full license text ships alongside the source at
-// `THIRD-PARTY-LICENSES/lucide-icons-ISC.txt`. We display it as a
-// separate attribution row so users know where the iconography comes
-// from.
-const ICONS_NAME: &str = "lucide (ISC License)";
+// In-app icons under `assets/icons/` are sourced from open-source icon sets:
+// lucide (ISC), Catppuccin VSCode Icons (MIT), Lobe Icons (MIT), Simple Icons
+// (CC0-1.0), and Devicon (MIT). Full license texts ship under
+// `THIRD-PARTY-LICENSES/`.
+const ICONS_NAME: &str =
+    "lucide (ISC) · Catppuccin Icons (MIT) · Lobe Icons (MIT) · Simple Icons (CC0) · Devicon (MIT)";
 
 // Build-time-generated dependency table. See `crabport-ui/build.rs`.
 include!(concat!(env!("OUT_DIR"), "/about_dependencies.rs"));

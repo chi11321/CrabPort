@@ -298,6 +298,9 @@ pub struct Button {
     style: StyleRefinement,
     children: Vec<AnyElement>,
     icon: Option<SharedString>,
+    /// Optional embedded multicolor SVG icon path rendered via `img()` in place
+    /// of the monochrome `icon` SVG (used e.g. for OS distro icons on tabs).
+    color_icon: Option<&'static str>,
     on_hover: Option<Rc<dyn Fn(&bool, &mut Window, &mut App) + 'static>>,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_close: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
@@ -364,6 +367,7 @@ impl Button {
             style: Default::default(),
             children: Default::default(),
             icon: None,
+            color_icon: None,
             on_hover: None,
             on_click: None,
             on_close: None,
@@ -468,6 +472,11 @@ impl Button {
 
     pub fn icon(mut self, path: impl Into<SharedString>) -> Self {
         self.icon = Some(path.into());
+        self
+    }
+
+    pub fn color_icon(mut self, path: &'static str) -> Self {
+        self.color_icon = Some(path);
         self
     }
 
@@ -707,7 +716,7 @@ impl RenderOnce for Button {
         });
 
         let has_animated_label = self.animated_label.is_some();
-        let has_icon = self.icon.is_some();
+        let has_icon = self.icon.is_some() || self.color_icon.is_some();
         let rem_size = window.rem_size();
         let label_font_size = self
             .style
@@ -722,15 +731,19 @@ impl RenderOnce for Button {
             .unwrap_or_else(|| window.text_style().font_weight);
         let icon_px = self.icon_size.unwrap_or(px(16.0));
 
-        // Icon
-        let icon_el = self.icon.map(|path| {
-            svg()
-                .path(path)
-                .size(icon_px)
-                .flex_shrink_0()
-                .text_color(rgb(icon_color))
-                .into_any_element()
-        });
+        // Icon (multicolor embedded SVG takes precedence over monochrome mask)
+        let icon_el = if let Some(path) = self.color_icon {
+            Some(crate::icons::color_icon(path, icon_px).into_any_element())
+        } else {
+            self.icon.map(|path| {
+                svg()
+                    .path(path)
+                    .size(icon_px)
+                    .flex_shrink_0()
+                    .text_color(rgb(icon_color))
+                    .into_any_element()
+            })
+        };
 
         // Content area
         let mut content = div()

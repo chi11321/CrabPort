@@ -145,6 +145,9 @@ fn main() {
     // Re-run if the assets directories or any asset file changes.
     println!("cargo:rerun-if-changed=assets");
     println!("cargo:rerun-if-changed=assets/icons");
+    println!("cargo:rerun-if-changed=assets/icons/file-types");
+    println!("cargo:rerun-if-changed=assets/icons/ai");
+    println!("cargo:rerun-if-changed=assets/icons/os");
     for (_rel, abs) in &entries {
         println!("cargo:rerun-if-changed={}", abs.display());
     }
