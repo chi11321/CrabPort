@@ -1,0 +1,98 @@
+# One Dark Pro — classic cool-charcoal editor palette with crisp 5-step
+# elevation (`#181b20` → `#21252b` → `#272c34` → `#303641` → `#3b4250`).
+
+name = "one-dark"
+
+[base]
+bg_base = "#21252b"
+bg_sidebar = "#1b1e24"
+bg_tab_bar = "#181b20"
+
+[border]
+border = "#353b47"
+
+[surface]
+surface_hover = "#303641"
+surface_active = "#3b4250"
+
+[text]
+text_primary = "#dce0e8"
+text_muted = "#8b93a3"
+
+[button]
+bg = "#2b303a"
+bg_hover = "#363c48"
+bg_selected = "#404756"
+bg_pressed = "#4b5364"
+bg_disabled = "#21252b"
+border = "#3e4554"
+text_disabled = "#5c6370"
+
+[button_primary]
+bg = "#4478d6"
+bg_hover = "#528bff"
+bg_selected = "#3a68bd"
+bg_disabled = "#25395e"
+border = "#6195ff"
+text_disabled = "#9ab8f2"
+
+[button_ghost]
+bg = "#00000000"
+bg_hover = "#363c48ff"
+bg_selected = "#303641ff"
+bg_disabled = "#00000000"
+border = "#00000000"
+text_disabled = "#5c6370ff"
+
+[tab_button]
+bg = "#181b20"
+bg_hover = "#242830"
+bg_selected = "#2c313b"
+bg_pressed = "#363c48"
+bg_disabled = "#14161b"
+border = "#353b47"
+text_disabled = "#454c59"
+
+[input]
+bg = "#181b20"
+bg_focused = "#1d2026"
+bg_disabled = "#14161b"
+text_disabled = "#454c59"
+border = "#353b47"
+border_hover = "#495162"
+border_focused = "#61afef"
+border_error = "#e06c75"
+placeholder = "#636b7a"
+selection = "#61afef36"
+
+[command]
+overlay = "#0000005c"
+bg = "#272c34"
+border = "#3a404d"
+item_hover = "#303641"
+item_active = "#3b4250"
+group_label = "#747c8c"
+
+[terminal]
+fg = "#abb2bf"
+bg = "#21252b"
+cursor = "#528bff"
+black = "#3f4451"
+red = "#e06c75"
+green = "#98c379"
+yellow = "#e5c07b"
+blue = "#61afef"
+magenta = "#c678dd"
+cyan = "#56b6c2"
+white = "#d7dae0"
+bright_black = "#5c6370"
+bright_red = "#eb868e"
+bright_green = "#aed492"
+bright_yellow = "#edd098"
+bright_blue = "#7ec0f5"
+bright_magenta = "#d494e6"
+bright_cyan = "#72c7d1"
+bright_white = "#eceff4"
+
+[selection]
+bg = "#3e4756"

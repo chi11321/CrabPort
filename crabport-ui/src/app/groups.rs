@@ -10,7 +10,7 @@
 //! float to the top) and re-groups immediately.
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_core::credential::{GroupEntry, GroupKind};
 
@@ -276,6 +276,7 @@ impl CrabportApp {
                     favorite: h.favorite,
                     proxy_id: h.proxy_id,
                     group_id: h.group_id,
+                    os_id: h.os_id,
                 })
                 .collect();
         }

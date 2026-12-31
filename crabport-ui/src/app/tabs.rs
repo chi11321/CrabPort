@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use super::{CrabPortTab, CrabportApp, Tab, TabKind, ToggleCommand};
 use crate::components::button::Button;
@@ -303,6 +303,25 @@ impl CrabportApp {
         // toolbar follow keyboard focus, not just mouse clicks.
         self.register_pane_focus_callback(&terminal_view, cx);
         self.register_cwd_changed_callback(&terminal_view, cx);
+        if let Some(hid) = terminal_view.read(cx).host_id() {
+            let cached_os = self
+                .hosts
+                .iter()
+                .find(|h| h.id == hid)
+                .and_then(|h| h.os_id.clone());
+            let app_weak = cx.entity().downgrade();
+            terminal_view.update(cx, |view, _cx| {
+                view.set_cached_os_id(cached_os);
+                view.set_on_os_detected(move |host_id, os_id, cx| {
+                    let _ = app_weak.update(cx, |app, cx| {
+                        if let Some(h) = app.hosts.iter_mut().find(|h| h.id == host_id) {
+                            h.os_id = Some(os_id);
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        }
 
         self.terminal_views.insert(id, terminal_view.clone());
         let pane_id = self.init_split_for_tab(id, terminal_view.clone());

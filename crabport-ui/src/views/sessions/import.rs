@@ -8,7 +8,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_component::input::InputState;
 use crate::components::scroll::ScrollView;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_core::credential::{HostEntry, HostKind};
 use crabport_core::ssh_import::{

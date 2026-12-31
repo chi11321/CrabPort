@@ -27,7 +27,7 @@ pub struct ProxyConfig {
     pub password: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProxyKind {
     #[default]
     None,
@@ -525,9 +525,14 @@ pub struct HostEntry {
     /// Only meaningful for `HostKind::Ssh`.
     #[serde(default)]
     pub jump_host_id: Option<i64>,
+    /// Cached canonical OS / Linux distribution slug detected on the last
+    /// successful connection (e.g. `"ubuntu"`, `"debian"`, `"openwrt"`).
+    /// `None` until first detected.
+    #[serde(default)]
+    pub os_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HostKind {
     Ssh,
     Telnet,
@@ -584,7 +589,7 @@ pub enum PrivateKeyKind {
     Path,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CredentialKind {
     Password,
     Certificate,
@@ -620,7 +625,7 @@ pub struct SnippetEntry {
 
 /// Which kind of SSH port forwarding a tunnel represents.
 /// Mirrors `ssh -L` (Local), `ssh -R` (Remote), `ssh -D` (Dynamic/SOCKS).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TunnelKind {
     #[default]
     Local,
@@ -704,7 +709,7 @@ pub struct TunnelEntry {
 /// all three collections (hosts / snippets / tunnels) so this discriminates
 /// which list a group belongs to — a "Production" host group is distinct
 /// from a "Production" snippet group.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GroupKind {
     #[default]
     Host,

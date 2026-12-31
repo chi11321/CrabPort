@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Entity, WeakEntity};
-use rust_i18n::t;
+use crabport_core::t;
 use semver::Version;
 use tracing::{info, warn};
 
@@ -584,26 +584,23 @@ fn asset_name_for(tag: &str, os: &str, arch: &str) -> Option<String> {
 
 /// Fetches the latest release from GitHub (blocking; call from a worker thread).
 pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .max_redirects(5)
-        .http_status_as_error(false)
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(5))
         .build()
-        .into();
+        .map_err(|e| e.to_string())?;
 
-    let mut resp = agent
+    let resp = client
         .get(API_URL)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
-        .call()
+        .send()
         .map_err(|e| e.to_string())?;
 
     let status = resp.status();
-    let body = resp
-        .body_mut()
-        .with_config()
-        .limit(256 * 1024)
-        .read_to_string()
+    let mut body = String::new();
+    resp.take(256 * 1024)
+        .read_to_string(&mut body)
         .map_err(|e| format!("failed to read response body (status={status}): {e}"))?;
 
     if !status.is_success() {
@@ -807,17 +804,16 @@ fn stream_and_verify_from_url<F>(
 where
     F: FnMut(UpdateWorkerMessage),
 {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(DOWNLOAD_TIMEOUT))
-        .max_redirects(8)
-        .http_status_as_error(false)
+    let client = reqwest::blocking::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(8))
         .build()
-        .into();
+        .map_err(|e| DownloadError::Failed(e.to_string()))?;
 
-    let mut resp = agent
+    let mut resp = client
         .get(url)
         .header("User-Agent", USER_AGENT)
-        .call()
+        .send()
         .map_err(|e| DownloadError::Failed(e.to_string()))?;
 
     let status = resp.status();
@@ -844,7 +840,6 @@ where
         header_len
     };
 
-    let mut reader = resp.body_mut().as_reader();
     let mut buf = vec![0u8; 64 * 1024];
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
@@ -854,7 +849,7 @@ where
         if cancelled.load(Ordering::Relaxed) {
             return Err(DownloadError::Cancelled);
         }
-        let n = reader
+        let n = resp
             .read(&mut buf)
             .map_err(|e| DownloadError::Failed(format!("read error: {e}")))?;
         if n == 0 {

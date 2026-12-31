@@ -183,7 +183,7 @@ jobs:
           mkdir -p "$dmg_stage"
           cp -a "$app_path" "$dmg_stage/"
           ln -s /Applications "$dmg_stage/Applications"
-          hdiutil create -volname "CrabPort" -srcfolder "$dmg_stage" -ov -format UDZO "$RUNNER_TEMP/$name"
+          hdiutil create -volname "CrabPort" -srcfolder "$dmg_stage" -ov -format ULMO "$RUNNER_TEMP/$name"
           echo "artifact=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
 
       - name: Build bundle (Linux)
@@ -204,7 +204,7 @@ jobs:
           $exePath = "target\${{ matrix.target }}\release\CrabPort.exe"
           $tag = "${{ steps.tag.outputs.name }}"
           $name = "CrabPort-$tag-windows-${{ matrix.arch }}.zip"
-          Compress-Archive -Path $exePath -DestinationPath "$env:RUNNER_TEMP\$name" -Force
+          Compress-Archive -Path $exePath -DestinationPath "$env:RUNNER_TEMP\$name" -CompressionLevel Optimal -Force
           "artifact=$env:RUNNER_TEMP\$name" >> $env:GITHUB_ENV
 
       # ---- Stage artifacts to a predictable path ------------------------

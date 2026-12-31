@@ -26,10 +26,11 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app::CrabportApp;
 use crate::color::*;
+use crate::components::card_grid::CardDragVisual;
 use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
@@ -281,6 +282,86 @@ impl GroupedListView for TunnelsView {
             },
         )
         .into_any_element()
+    }
+
+    fn drag_visual(&self, tunnel: &TunnelView) -> CardDragVisual {
+        let host_name = self
+            .hosts
+            .iter()
+            .find(|h| h.id == tunnel.host_id)
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| "?".to_string());
+        let (icon, kind_label, kind_color) = match tunnel.kind {
+            TunnelKind::Local => (
+                "icons/arrow-up-right.svg",
+                t!("tunnels.kind_local").to_string(),
+                kind_local_color(),
+            ),
+            TunnelKind::Remote => (
+                "icons/arrow-down-left.svg",
+                t!("tunnels.kind_remote").to_string(),
+                kind_remote_color(),
+            ),
+            TunnelKind::Dynamic => (
+                "icons/shuffle.svg",
+                t!("tunnels.kind_dynamic").to_string(),
+                kind_dynamic_color(),
+            ),
+        };
+        let bind_display = if tunnel.bind_addr.is_empty() {
+            format!("*:{}", tunnel.bind_port)
+        } else {
+            format!("{}:{}", tunnel.bind_addr, tunnel.bind_port)
+        };
+        let address_line = match tunnel.kind {
+            TunnelKind::Local | TunnelKind::Remote => {
+                format!(
+                    "{} → {}:{}",
+                    bind_display, tunnel.target_host, tunnel.target_port
+                )
+            }
+            TunnelKind::Dynamic => format!("{} (SOCKS5)", bind_display),
+        };
+        let status_badge = if tunnel.running {
+            let suffix = if tunnel.borrowed_tab_id.is_some() {
+                t!("tunnels.borrowed").to_string()
+            } else {
+                t!("tunnels.owned").to_string()
+            };
+            (
+                status_running_color(),
+                format!("{} ({})", t!("tunnels.running"), suffix).into(),
+            )
+        } else {
+            (status_stopped_color(), t!("tunnels.stopped").to_string().into())
+        };
+        let accent_color = if tunnel.running {
+            status_running_color()
+        } else {
+            kind_color
+        };
+        CardDragVisual {
+            title: tunnel.name.clone().into(),
+            subtitle: None,
+            mono_line: address_line.into(),
+            footer_line: Some(format!("{} · {}", host_name, kind_label).into()),
+            icon,
+            accent_color,
+            status_badge: Some(status_badge),
+        }
+    }
+
+    fn set_item_group(
+        app: &mut CrabportApp,
+        item_id: i64,
+        group_id: Option<i64>,
+        cx: &mut Context<CrabportApp>,
+    ) {
+        app.set_tunnel_group(item_id, group_id, cx);
+    }
+
+    fn toggle_item_favorite(app: &mut CrabportApp, item_id: i64, cx: &mut Context<CrabportApp>) {
+        app.toggle_tunnel_favorite(item_id, cx);
     }
 
     fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

@@ -127,6 +127,16 @@ static MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/015_ai_secrets.sql"),
         on_error: OnError::Fail,
     },
+    Migration {
+        name: "hosts.os_id",
+        sql: include_str!("migrations/016_hosts_os_id.sql"),
+        on_error: OnError::WarnAndContinue,
+    },
+    Migration {
+        name: "sync_state",
+        sql: include_str!("migrations/017_sync_state.sql"),
+        on_error: OnError::Fail,
+    },
 ];
 
 /// Bring the database up to the latest schema version.

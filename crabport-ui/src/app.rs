@@ -19,13 +19,15 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app_state::AppState;
 use crate::color::*;
 use crate::components::context_menu::ContextMenuController;
 use crate::components::dialog::AlertController;
-use crate::components::notification::{NotificationController, NotificationPosition};
+use crate::components::notification::{
+    Notification, NotificationController, NotificationLevel, NotificationPosition,
+};
 use crate::layouts::command_palette::{CommandView, ConnectionType};
 use crate::layouts::panel::PanelDrag;
 use crate::layouts::sidebar::render_sidebar;
@@ -487,6 +489,64 @@ impl CrabportApp {
             split_resizes,
         };
 
+        AppState::set_main_app(cx.entity().downgrade(), cx);
+
+        // Optional startup S3 sync: runs completely off the UI thread when
+        // enabled and configured, silently refreshing local state on pull or
+        // surfacing a gentle notification if a conflict needs user attention.
+        let sync_cfg = config::with(|c| c.sync.clone());
+        if sync_cfg.enabled && sync_cfg.auto_sync_on_startup && !sync_cfg.endpoint.is_empty() {
+            let store_for_sync = store.clone();
+            let notif_ent = app_ctx.notifications.clone();
+            cx.spawn(async move |_this, cx| {
+                let res = smol::unblock(move || {
+                    crabport_core::sync::sync_now(&sync_cfg, &store_for_sync)
+                })
+                .await;
+                match res {
+                    Ok(crabport_core::sync::SyncOutcome::Pulled(_))
+                    | Ok(crabport_core::sync::SyncOutcome::Merged(_)) => {
+                        let _ = cx.update(|cx| {
+                            AppState::notify_sync_applied(cx);
+                            notif_ent.update(cx, |n, cx| {
+                                n.show(
+                                    Notification::new(t!("window.settings.sync.title").to_string())
+                                        .level(NotificationLevel::Success)
+                                        .message(
+                                            t!("window.settings.sync.status_pulled").to_string(),
+                                        ),
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                    Ok(crabport_core::sync::SyncOutcome::Conflict(_)) => {
+                        let _ = cx.update(|cx| {
+                            notif_ent.update(cx, |n, cx| {
+                                n.show(
+                                    Notification::new(
+                                        t!("window.settings.sync.conflict_title").to_string(),
+                                    )
+                                    .level(NotificationLevel::Warning)
+                                    .message(
+                                        t!("window.settings.sync.conflict_startup_hint")
+                                            .to_string(),
+                                    ),
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                    Ok(crabport_core::sync::SyncOutcome::UpToDate(_))
+                    | Ok(crabport_core::sync::SyncOutcome::Pushed(_)) => {}
+                    Err(err) => {
+                        tracing::warn!("startup S3 sync failed: {err}");
+                    }
+                }
+            })
+            .detach();
+        }
+
         Self {
             sidebar_item: SidebarItem::Sessions,
             tabs: vec![home_tab, sftp_tab],
@@ -518,6 +578,19 @@ impl CrabportApp {
             last_focused_tab_id: None,
             focus_handle: cx.focus_handle().tab_stop(true),
         }
+    }
+
+    /// Reload hosts and tunnel configurations from SQLite after an S3 sync
+    /// pull or smart merge. Called via [`AppState::notify_sync_applied`].
+    pub fn reload_after_sync(&mut self, cx: &mut Context<Self>) {
+        let store = AppState::store(cx);
+        if let Ok(all) = store.lock().hosts() {
+            self.hosts = all.into_iter().map(ConnectionHost::from).collect();
+        }
+        if let Ok(tunnels) = store.lock().tunnels() {
+            self.app_ctx.tunnels.set_configs(tunnels);
+        }
+        cx.notify();
     }
 
     /// Park all live sessions (terminals, split trees, tunnels, transfers,

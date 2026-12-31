@@ -325,6 +325,7 @@ impl LocalMetricsCache {
                         network: Some(network),
                         cpu: Some(cpu),
                         disk,
+                        os_id: None,
                     };
                     last_bg.store(now, AtomicOrdering::Relaxed);
                 }

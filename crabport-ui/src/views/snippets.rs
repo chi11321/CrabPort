@@ -23,12 +23,13 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_core::credential::GroupKind;
 
 use crate::app::CrabportApp;
 use crate::color::*;
+use crate::components::card_grid::CardDragVisual;
 use crate::components::context_menu::{
     ContextMenuController, ContextMenuItem, ContextMenuState, confirm_delete_item,
 };
@@ -173,7 +174,7 @@ impl GroupedListView for SnippetsView {
     const ROW_HEIGHT: f32 = 62.0;
     const CARD_MIN_WIDTH: f32 = 240.0;
     const CARD_MAX_WIDTH: f32 = 360.0;
-    const SKIP_EMPTY_GROUPS: bool = false;
+    const SKIP_EMPTY_GROUPS: bool = true;
     const WRAP_SECTIONS: bool = false;
     const TITLE_KEY: &'static str = "sidebar.snippets";
     const NEW_BUTTON_ID: &'static str = "snippets-new-btn";
@@ -240,6 +241,36 @@ impl GroupedListView for SnippetsView {
             app,
         )
         .into_any_element()
+    }
+
+    fn drag_visual(&self, snippet: &SnippetRow) -> CardDragVisual {
+        let title = if snippet.name.is_empty() {
+            snippet.command.clone()
+        } else {
+            snippet.name.clone()
+        };
+        CardDragVisual {
+            title: title.into(),
+            subtitle: None,
+            mono_line: snippet.command.clone().into(),
+            footer_line: None,
+            icon: "icons/braces.svg",
+            accent_color: snippet_badge_color(),
+            status_badge: None,
+        }
+    }
+
+    fn set_item_group(
+        app: &mut CrabportApp,
+        item_id: i64,
+        group_id: Option<i64>,
+        cx: &mut Context<CrabportApp>,
+    ) {
+        app.set_snippet_group(item_id, group_id, cx);
+    }
+
+    fn toggle_item_favorite(app: &mut CrabportApp, item_id: i64, cx: &mut Context<CrabportApp>) {
+        app.toggle_snippet_favorite(item_id, cx);
     }
 
     fn render_overlay(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {

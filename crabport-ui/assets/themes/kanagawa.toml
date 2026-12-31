@@ -1,0 +1,98 @@
+# Kanagawa Wave — Japanese ink-wash indigo-stone palette with 5-step
+# elevation (`#15151c` → `#1f1f28` → `#272734` → `#313142` → `#3c3c52`).
+
+name = "kanagawa"
+
+[base]
+bg_base = "#1f1f28"
+bg_sidebar = "#191922"
+bg_tab_bar = "#15151c"
+
+[border]
+border = "#363646"
+
+[surface]
+surface_hover = "#313142"
+surface_active = "#3c3c52"
+
+[text]
+text_primary = "#dcd7ba"
+text_muted = "#9390a6"
+
+[button]
+bg = "#2c2c3b"
+bg_hover = "#37374a"
+bg_selected = "#424259"
+bg_pressed = "#4e4e69"
+bg_disabled = "#1f1f28"
+border = "#414156"
+text_disabled = "#727169"
+
+[button_primary]
+bg = "#5571a8"
+bg_hover = "#6684bf"
+bg_selected = "#486091"
+bg_disabled = "#2d3952"
+border = "#7e9cd8"
+text_disabled = "#aebfe0"
+
+[button_ghost]
+bg = "#00000000"
+bg_hover = "#37374aff"
+bg_selected = "#313142ff"
+bg_disabled = "#00000000"
+border = "#00000000"
+text_disabled = "#727169ff"
+
+[tab_button]
+bg = "#15151c"
+bg_hover = "#242430"
+bg_selected = "#2d2d3d"
+bg_pressed = "#37374a"
+bg_disabled = "#111117"
+border = "#363646"
+text_disabled = "#4c4c60"
+
+[input]
+bg = "#15151c"
+bg_focused = "#1b1b24"
+bg_disabled = "#111117"
+text_disabled = "#4c4c60"
+border = "#363646"
+border_hover = "#4d4d66"
+border_focused = "#7e9cd8"
+border_error = "#e82424"
+placeholder = "#727169"
+selection = "#7e9cd836"
+
+[command]
+overlay = "#00000060"
+bg = "#272734"
+border = "#3c3c50"
+item_hover = "#313142"
+item_active = "#3c3c52"
+group_label = "#7d7b8f"
+
+[terminal]
+fg = "#dcd7ba"
+bg = "#1f1f28"
+cursor = "#c8c093"
+black = "#363646"
+red = "#c34043"
+green = "#76946a"
+yellow = "#c0a36e"
+blue = "#7e9cd8"
+magenta = "#957fb8"
+cyan = "#6a9589"
+white = "#c8c093"
+bright_black = "#727169"
+bright_red = "#e82424"
+bright_green = "#98bb6c"
+bright_yellow = "#e6c384"
+bright_blue = "#7fb4ca"
+bright_magenta = "#d27e99"
+bright_cyan = "#7aa89f"
+bright_white = "#dcd7ba"
+
+[selection]
+bg = "#3b4261"

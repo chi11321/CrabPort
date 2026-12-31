@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use gpui::*;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app_state::AppState;
 use crate::components::notification::{Notification, NotificationLevel};
@@ -265,6 +265,7 @@ impl CrabportApp {
                 .as_ref()
                 .and_then(|f| f.serial_flow_control(cx)),
             jump_host_id,
+            os_id: None,
         };
         let row_id = AppState::store(cx).lock().add_host(&entry).unwrap_or(0);
 
@@ -280,6 +281,7 @@ impl CrabportApp {
             favorite: false,
             proxy_id,
             group_id: self.connection_form.as_ref().and_then(|f| f.group_id),
+            os_id: None,
         });
 
         // Save-only path: surface a toast and stop here.

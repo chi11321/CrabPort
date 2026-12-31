@@ -27,6 +27,22 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[SlashCommandSpec {
     takes_args: true,
 }];
 
+/// Strip a leading `/agent` followed immediately by whitespace (`' '`, `'\t'`,
+/// `'\n'`, `'\r'`), returning the trailing text after that whitespace.
+///
+/// Requires a full-token match + trailing whitespace so typing bare `/agent`
+/// (before pressing Space) or extended tokens like `/agent1` or `/agent/run.sh`
+/// never prematurely trigger Agent mode.
+pub fn strip_agent_trigger(raw: &str) -> Option<&str> {
+    let rest = raw.trim_start().strip_prefix("/agent")?;
+    let first = rest.chars().next()?;
+    if first.is_whitespace() {
+        Some(&rest[first.len_utf8()..])
+    } else {
+        None
+    }
+}
+
 /// Parse `raw` composer input into a [`BlockSlashCommand`] if it starts with a
 /// registered slash command.
 ///
@@ -73,6 +89,21 @@ mod tests {
     fn ignores_ordinary_unix_absolute_paths() {
         assert_eq!(parse_slash_command("/usr/bin/env"), None);
         assert_eq!(parse_slash_command("/agent/run.sh"), None);
+        assert_eq!(parse_slash_command("/agent1"), None);
+        assert_eq!(parse_slash_command("/agent1 ls"), None);
         assert_eq!(parse_slash_command("ls /agent"), None);
+    }
+
+    #[test]
+    fn strip_agent_trigger_requires_exact_token_and_whitespace() {
+        assert_eq!(strip_agent_trigger("/agent "), Some(""));
+        assert_eq!(strip_agent_trigger("  /agent check disk"), Some("check disk"));
+        assert_eq!(strip_agent_trigger("/agent\tstatus"), Some("status"));
+        assert_eq!(strip_agent_trigger("/agent\nhello"), Some("hello"));
+        assert_eq!(strip_agent_trigger("/agent"), None);
+        assert_eq!(strip_agent_trigger("/agent1"), None);
+        assert_eq!(strip_agent_trigger("/agent1 ls"), None);
+        assert_eq!(strip_agent_trigger("/agent/run.sh"), None);
+        assert_eq!(strip_agent_trigger("echo /agent "), None);
     }
 }

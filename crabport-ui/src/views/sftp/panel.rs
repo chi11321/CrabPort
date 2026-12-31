@@ -11,7 +11,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::v_virtual_list;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::color::*;
 use crate::components::button::Button;
@@ -106,6 +106,7 @@ fn render_host_selector_pill(
     id_prefix: &str,
     icon_path: &'static str,
     icon_color: u32,
+    os_icon_path: Option<&'static str>,
     label: String,
     entity: &WeakEntity<SftpTabView>,
     side: PanelSide,
@@ -138,13 +139,16 @@ fn render_host_selector_pill(
             }
         })
         .on_click(open_host_selector_handler(entity, side))
-        .child(
+        .child(if let Some(os_path) = os_icon_path {
+            crate::icons::color_icon(os_path, px(13.0)).into_any_element()
+        } else {
             svg()
                 .path(icon_path)
                 .size(px(12.0))
                 .flex_shrink_0()
-                .text_color(rgb(icon_color)),
-        )
+                .text_color(rgb(icon_color))
+                .into_any_element()
+        })
         .child(
             div()
                 .text_xs()
@@ -338,6 +342,7 @@ impl SftpTabView {
                         id_prefix,
                         "icons/hard-drive.svg",
                         term_blue(),
+                        None,
                         t!("sftp_tab.local").to_string(),
                         entity,
                         side,
@@ -887,6 +892,10 @@ impl SftpTabView {
 
         // The terminal for rendering (zero-size, keeps frame pump alive)
         let terminal_entity = panel.host.terminal().cloned();
+        let remote_os_icon = terminal_entity
+            .as_ref()
+            .and_then(|t| t.read(cx).detected_os_id())
+            .and_then(|id| crate::icons::os_icon(&id));
 
         let id_prefix = tab_id_prefix(side);
         let cwd_str = cwd.as_deref().map(String::as_str).unwrap_or("/");
@@ -958,6 +967,7 @@ impl SftpTabView {
                         id_prefix,
                         "icons/server.svg",
                         term_green(),
+                        remote_os_icon,
                         host_label,
                         entity,
                         side,
@@ -1602,24 +1612,17 @@ impl SftpTabView {
                     // Connection overlay (loading spinner, host-key prompt,
                     // reconnect) — rendered per panel.
                     .when_some(terminal_entity.as_ref(), |el, term| {
-                        let (
-                            overlay_visible,
-                            is_fading_out,
-                            log_entries,
-                            current_status,
-                            spinner_rot,
-                        ) = term.read_with(cx, |view, _cx| {
-                            let ov = view.overlay_state();
-                            let ov = ov.lock();
-                            (
-                                ov.is_visible(),
-                                ov.is_fading_out(),
-                                ov.logs.clone(),
-                                ov.status,
-                                ov.spinner_rotation
-                                    .load(std::sync::atomic::Ordering::Relaxed),
-                            )
-                        });
+                        let (overlay_visible, is_fading_out, log_entries, current_status) = term
+                            .read_with(cx, |view, _cx| {
+                                let ov = view.overlay_state();
+                                let ov = ov.lock();
+                                (
+                                    ov.is_visible(),
+                                    ov.is_fading_out(),
+                                    ov.logs.clone(),
+                                    ov.status,
+                                )
+                            });
                         let on_reconnect: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>> =
                             Some(Rc::new({
                                 let term = term.clone();
@@ -1647,10 +1650,9 @@ impl SftpTabView {
                                 // transition state (e.g. "already faded
                                 // out"), making the overlay invisible.
                                 100_000 + connect_count * 2 + side as u64,
-                                spinner_rot,
-                                        on_reconnect,
-                                    ),
-                                )
+                                on_reconnect,
+                            ),
+                        )
                             })
                     )
                     // Ghostty-style status footer matching the right-hand SFTP panel.

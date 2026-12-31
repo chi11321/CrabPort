@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app::{CrabportApp, SidebarItem};
 use crate::app_state::AppState;

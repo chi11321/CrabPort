@@ -8,7 +8,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::preset::reveal::Reveal;
 use gpui_animation::{MotionScalar, MotionTrack};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app::AppCtx;
 use crate::app::{CrabportApp, SidebarItem, Tab, TabKind};
@@ -2346,9 +2346,17 @@ impl RenderOnce for SplitPaneFrame {
                     });
                     if let Some(view) = &view_for_focus {
                         let fh = view.read_with(cx, |v, cx| v.focus_handle(cx));
-                        w.focus(&fh, cx);
+                        // Only move focus to the pane's root handle if no inner
+                        // widget (composer Textarea, Agent block, SelectableText,
+                        // etc.) already owns focus. Do NOT call
+                        // `cx.stop_propagation()` here: `SplitPaneFrame` already
+                        // `.occlude()`s sibling panes, and bubbling to `Root` is
+                        // required for `gpui-component` `TextView` mouse
+                        // selection inside Blocks Agent cards.
+                        if !fh.contains_focused(w, cx) && !w.default_prevented() {
+                            w.focus(&fh, cx);
+                        }
                     }
-                    cx.stop_propagation();
                 }
             });
 

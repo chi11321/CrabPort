@@ -12,7 +12,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crabport_agent::limits::EXEC_CAPTURE_TIMEOUT;
 use crabport_agent::{
     Agent, AgentSession, COMPACTED_HEADER, COMPACTION_PROMPT, CompactCall, CompactTurn, Executed,
     TerminalDescriptor, ToolKind, ToolOutcome, agent_tools, compaction_cut, compaction_transcript,
@@ -28,7 +27,7 @@ use crabport_terminal::terminal::ExecCancel;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::text::{TextView, TextViewStyle};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::ai;
 use crate::color::*;
@@ -36,14 +35,28 @@ use crate::components::button::Button;
 use crate::motion::{RADIUS_MD, RADIUS_SM};
 use crate::views::panel::ai::{
     AiSession, COMPACT_AT, COMPACT_KEEP, CONVERSATION_TEXT_SIZE, FALLBACK_CONTEXT_WINDOW,
-    PaneSnapshot, SelectableText, ToolCallState, ToolDecision, UiAgentSession,
-    cached_model_catalog, code_fence, command_block, conversation_md_style, format_elapsed,
-    loading_spinner, new_session_id, snapshot_tab_terminals, state_icon, streaming_block,
-    thinking_body, thinking_header_label, tool_accent, tool_card_field, tool_result_table,
-    tool_title, user_bubble,
+    PaneSnapshot, SelectableText, ToolCallState, ToolCardCallbacks, ToolDecision, UiAgentSession,
+    animated_disclosure, cached_model_catalog, conversation_md_style, new_session_id,
+    render_shared_tool_card, snapshot_tab_terminals, streaming_block,
 };
 use crate::views::terminal::TerminalView;
-use crate::views::terminal::blocks::is_scroll_handle_at_bottom;
+use crate::views::terminal::blocks::{
+    AGENT_PINK, BlockSearchHit, find_case_insensitive_ranges, is_scroll_handle_at_bottom,
+};
+
+/// Active per-block `Ctrl+F` search state synced from [`TerminalView`] into
+/// a [`BlockAgentView`] when this Agent block is the search target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentSearchState {
+    /// True while the floating `Ctrl+F` search bar is open on this block.
+    pub bar_open: bool,
+    /// Active case-insensitive query string (empty when idle).
+    pub query: String,
+    /// When `true`, hide turns that do not match `query`.
+    pub filter_only: bool,
+    /// 0-based occurrence index currently focused by `Enter` / `Shift+Enter`.
+    pub active_occ: Option<usize>,
+}
 
 /// Compact metadata for one terminal block explicitly attached as context to a
 /// user turn inside a [`BlockAgentView`] (preserves block type so native
@@ -116,6 +129,7 @@ pub struct BlockAgentView {
     status_note: Option<String>,
     error: Option<String>,
     queue: Vec<QueuedTurn>,
+    search: AgentSearchState,
     on_status_changed: Option<Rc<dyn Fn(BlockStatus, &mut App)>>,
     on_focused: Option<Rc<dyn Fn(&mut App)>>,
 }
@@ -157,9 +171,124 @@ impl BlockAgentView {
             status_note: None,
             error: None,
             queue: Vec::new(),
+            search: AgentSearchState::default(),
             on_status_changed,
             on_focused,
         }
+    }
+
+    /// Sync the per-block `Ctrl+F` search state from `TerminalView`.
+    /// No-ops when unchanged so idle renders never trigger redundant repaints.
+    pub fn set_search_state(&mut self, next: AgentSearchState, cx: &mut Context<Self>) {
+        if self.search != next {
+            self.search = next;
+            cx.notify();
+        }
+    }
+
+    /// Lightweight content revision hash so `TerminalView` automatically
+    /// refreshes `Ctrl+F` search hits as Agent replies or tool outputs stream in.
+    pub fn search_content_rev(&self) -> u64 {
+        let mut h: u64 = (self.messages.len() as u64).wrapping_mul(31);
+        for m in &self.messages {
+            h = h.wrapping_mul(31).wrapping_add(m.content.len() as u64);
+            h = h.wrapping_mul(31).wrapping_add(m.reasoning.len() as u64);
+            for c in &m.tool_calls {
+                h = h
+                    .wrapping_mul(31)
+                    .wrapping_add(c.call.arguments.len() as u64)
+                    .wrapping_add(c.result.as_ref().map_or(0, |r| r.len() as u64));
+            }
+        }
+        h = h
+            .wrapping_mul(31)
+            .wrapping_add(self.stream_buf.len() as u64)
+            .wrapping_add(self.stream_reasoning.len() as u64);
+        h
+    }
+
+    /// Scan all turns, tool calls, and live stream buffers inside this Agent
+    /// block for case-insensitive matches of `query`.
+    pub fn search_match_hits(&self, query: &str, filter_only: bool) -> Vec<BlockSearchHit> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        let mut occ_in_block = 0usize;
+        let mut display_turn_idx = 0usize;
+
+        for (turn_ix, msg) in self.messages.iter().enumerate() {
+            let mut turn_matches = 0usize;
+            match msg.role {
+                TurnRole::User | TurnRole::Summary => {
+                    turn_matches += find_case_insensitive_ranges(msg.content.as_ref(), query).len();
+                }
+                TurnRole::Assistant => {
+                    if !msg.reasoning.trim().is_empty() {
+                        turn_matches +=
+                            find_case_insensitive_ranges(msg.reasoning.as_ref(), query).len();
+                    }
+                    if !msg.content.trim().is_empty() {
+                        turn_matches +=
+                            find_case_insensitive_ranges(msg.content.as_ref(), query).len();
+                    }
+                    for call in &msg.tool_calls {
+                        turn_matches += Self::count_tool_call_matches(call, query);
+                    }
+                }
+            }
+            if turn_matches > 0 {
+                let d_idx = if filter_only {
+                    let i = display_turn_idx;
+                    display_turn_idx += 1;
+                    i
+                } else {
+                    turn_ix
+                };
+                for _ in 0..turn_matches {
+                    hits.push(BlockSearchHit {
+                        block_id: self.block_id,
+                        line_idx: turn_ix,
+                        display_line_idx: d_idx,
+                        occ_in_block,
+                    });
+                    occ_in_block += 1;
+                }
+            }
+        }
+
+        let stream_matches = find_case_insensitive_ranges(&self.stream_reasoning, query).len()
+            + find_case_insensitive_ranges(&self.stream_buf, query).len();
+        if stream_matches > 0 {
+            let turn_ix = self.messages.len();
+            let d_idx = if filter_only {
+                display_turn_idx
+            } else {
+                turn_ix
+            };
+            for _ in 0..stream_matches {
+                hits.push(BlockSearchHit {
+                    block_id: self.block_id,
+                    line_idx: turn_ix,
+                    display_line_idx: d_idx,
+                    occ_in_block,
+                });
+                occ_in_block += 1;
+            }
+        }
+
+        hits
+    }
+
+    fn count_tool_call_matches(call: &ToolCallState, query: &str) -> usize {
+        let mut count =
+            find_case_insensitive_ranges(&crate::views::panel::ai::tool_title(&call.call.name), query)
+                .len();
+        count += find_case_insensitive_ranges(&call.call.arguments, query).len();
+        if let Some(res) = &call.result {
+            count += find_case_insensitive_ranges(res, query).len();
+        }
+        count
     }
 
     /// Submit a prompt (initial or follow-up) from the shared bottom Blocks
@@ -1226,6 +1355,7 @@ impl BlockAgentView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn render_tool_card(
         &self,
         msg_ix: usize,
@@ -1234,14 +1364,13 @@ impl BlockAgentView {
         terminals: &[TerminalDescriptor],
         md_style: &TextViewStyle,
         entity: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
         let pane_id = self.pane_id;
         let block_id = self.block_id;
         let name = state.call.name.clone();
         let kind = ToolKind::of(&name);
-        let title = tool_title(&name);
-        let accent = tool_accent(&name);
-        let is_execute = matches!(kind, ToolKind::ExecCapture | ToolKind::Run);
 
         let multi_pane = terminals.len() > 1;
         let active_term = terminals
@@ -1310,472 +1439,46 @@ impl BlockAgentView {
             None
         };
 
-        let elapsed: Option<String> = if state.running {
-            state.started_at.map(|s| format_elapsed(s.elapsed()))
-        } else {
-            state
-                .ran_for
-                .filter(|d| *d >= Duration::from_secs(1))
-                .map(format_elapsed)
-        };
-
-        let collapsible = !state.running && state.decision != ToolDecision::Pending;
-        let expanded = state.expanded || !collapsible;
         let id_prefix = format!("blk-agent-{pane_id}-{block_id}-tool-{msg_ix}-{call_ix}");
-        let chevron_group: SharedString = format!("{id_prefix}-grp").into();
+        let e_toggle = entity.clone();
+        let e_allow = entity.clone();
+        let e_always = entity.clone();
+        let e_deny = entity.clone();
+        let e_stop = entity.clone();
 
-        let header = div()
-            .id(ElementId::Name(format!("{id_prefix}-hdr").into()))
-            .group(chevron_group.clone())
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .when(collapsible, |el| {
-                let ent = entity.clone();
-                el.cursor_pointer().on_click(move |_e, _w, cx| {
-                    cx.stop_propagation();
-                    let _ = ent.update(cx, |v, cx| v.toggle_tool_card(msg_ix, call_ix, cx));
-                })
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        svg()
-                            .path("icons/sparkles.svg")
-                            .size(px(12.0))
-                            .text_color(rgb(accent)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(accent))
-                            .child(title),
-                    )
-                    .when(state.decision == ToolDecision::Pending, |el| {
-                        el.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(RADIUS_SM)
-                                .bg(rgba((term_yellow() << 8) | 0x26))
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(term_yellow()))
-                                .child(t!("terminal.blocks_agent_needs_approval").to_string()),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .children(elapsed.map(|label| {
-                        div()
-                            .text_xs()
-                            .text_color(rgb(text_muted()))
-                            .font_family(TerminalView::mono_font_family())
-                            .child(label)
-                    }))
-                    .when(!state.running, |el| {
-                        el.when_some(state_icon(&state.decision, false), |el, (path, col)| {
-                            el.child(svg().path(path).size(px(14.0)).text_color(rgb(col)))
-                        })
-                    })
-                    .when(state.running, |el| {
-                        el.child(loading_spinner(
-                            ElementId::Name(format!("{id_prefix}-spin").into()),
-                            14.0,
-                            text_muted(),
-                        ))
-                    })
-                    .when(collapsible, |el| {
-                        el.child(
-                            div()
-                                .id(ElementId::Name(format!("{id_prefix}-chev").into()))
-                                .opacity(0.55)
-                                .group_hover(chevron_group, |s| s.opacity(1.0))
-                                .child(
-                                    svg()
-                                        .path("icons/chevron-down.svg")
-                                        .size(px(12.0))
-                                        .text_color(rgb(text_muted()))
-                                        .with_transformation(Transformation::rotate(radians(
-                                            if expanded { std::f32::consts::PI } else { 0.0 },
-                                        ))),
-                                ),
-                        )
-                    }),
-            );
-
-        let mut body = div().flex().flex_col().gap_1().w_full();
-        if let Some(target_label) = target_terminal {
-            body = body.child(tool_card_field(
-                t!("ai_panel.tool_field_terminal").as_ref(),
-                target_label,
-                true,
-            ));
-        }
-
-        if is_execute {
-            let command = state.arg_str("command").unwrap_or("");
-            let expected = state.arg_str("expected").unwrap_or("");
-            body = body
-                .child(tool_card_field(
-                    t!("ai_panel.tool_field_path").as_ref(),
-                    cwd.map(str::to_string)
-                        .unwrap_or_else(|| t!("ai_panel.tool_field_path_unknown").to_string()),
-                    false,
-                ))
-                .child(command_block(id_prefix.clone(), command.to_string()));
-            if !expected.is_empty() {
-                body = body.child(tool_card_field(
-                    t!("ai_panel.tool_field_expected").as_ref(),
-                    expected.to_string(),
-                    false,
-                ));
-            }
-        } else {
-            let purpose = state.arg_str("purpose").unwrap_or("");
-            match kind {
-                ToolKind::TerminalRead => {
-                    if name != "terminal_list" {
-                        let lines = state.arg_u64("lines").unwrap_or(200);
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_read").as_ref(),
-                            t!("ai_panel.tool_field_read_lines", lines = lines).to_string(),
-                            false,
-                        ));
-                    }
-                }
-                ToolKind::Fetch => {
-                    body = body.child(tool_card_field(
-                        t!("ai_panel.tool_field_url").as_ref(),
-                        state.arg_str("url").unwrap_or("").to_string(),
-                        true,
-                    ));
-                    if let Some(proxy) = state.arg_str("proxy") {
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_proxy").as_ref(),
-                            proxy.to_string(),
-                            true,
-                        ));
-                    }
-                    if let Some(method) = state.arg_str("method")
-                        && !method.eq_ignore_ascii_case("GET")
-                    {
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_method").as_ref(),
-                            method.to_string(),
-                            false,
-                        ));
-                    }
-                    if let Some(req_body) = state.arg_str("body") {
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_body").as_ref(),
-                            req_body.to_string(),
-                            true,
-                        ));
-                    }
-                    if let Some(expected) = state.arg_str("expected")
-                        && !expected.is_empty()
-                    {
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_expected").as_ref(),
-                            expected.to_string(),
-                            false,
-                        ));
-                    }
-                }
-                ToolKind::LocalFs => {
-                    let label = if name == "read_file" {
-                        t!("ai_panel.tool_field_local_file")
-                    } else {
-                        t!("ai_panel.tool_field_local_dir")
-                    };
-                    body = body.child(tool_card_field(
-                        label.as_ref(),
-                        state.arg_str("path").unwrap_or("").to_string(),
-                        true,
-                    ));
-                }
-                ToolKind::Tunnel => {
-                    if let Some(t_desc) = tunnel {
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_tunnel").as_ref(),
-                            t_desc,
-                            false,
-                        ));
-                    }
-                    if name == "tunnel_create" {
-                        let kind_arg = state.arg_str("kind").unwrap_or("dynamic");
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_tunnel_kind").as_ref(),
-                            kind_arg.to_string(),
-                            false,
-                        ));
-                        let bind = format!(
-                            "{}:{}",
-                            state.arg_str("bind_addr").unwrap_or("127.0.0.1"),
-                            state.arg_u64("bind_port").unwrap_or(0)
-                        );
-                        body = body.child(tool_card_field(
-                            t!("ai_panel.tool_field_bind").as_ref(),
-                            bind,
-                            true,
-                        ));
-                        if kind_arg != "dynamic" {
-                            let target = format!(
-                                "{}:{}",
-                                state.arg_str("target_host").unwrap_or("?"),
-                                state.arg_u64("target_port").unwrap_or(0)
-                            );
-                            body = body.child(tool_card_field(
-                                t!("ai_panel.tool_field_target").as_ref(),
-                                target,
-                                true,
-                            ));
-                        }
-                        if let Some(expected) = state.arg_str("expected")
-                            && !expected.is_empty()
-                        {
-                            body = body.child(tool_card_field(
-                                t!("ai_panel.tool_field_expected").as_ref(),
-                                expected.to_string(),
-                                false,
-                            ));
-                        }
-                    }
-                }
-                ToolKind::Sftp => {
-                    let (label, value) = match name.as_str() {
-                        "sftp_list" => (
-                            t!("ai_panel.tool_field_remote_dir"),
-                            state.arg_str("path").unwrap_or("").to_string(),
-                        ),
-                        "sftp_download" => (
-                            t!("ai_panel.tool_field_remote_path"),
-                            state.arg_str("remote_path").unwrap_or("").to_string(),
-                        ),
-                        _ => (
-                            t!("ai_panel.tool_field_local_path"),
-                            state.arg_str("local_path").unwrap_or("").to_string(),
-                        ),
-                    };
-                    body = body.child(tool_card_field(label.as_ref(), value, true));
-                    let second = match name.as_str() {
-                        "sftp_download" => Some((
-                            t!("ai_panel.tool_field_local_path"),
-                            state.arg_str("local_path").unwrap_or("").to_string(),
-                        )),
-                        "sftp_upload" => Some((
-                            t!("ai_panel.tool_field_remote_path"),
-                            state.arg_str("remote_path").unwrap_or("").to_string(),
-                        )),
-                        _ => None,
-                    };
-                    if let Some((lbl, val)) = second {
-                        body = body.child(tool_card_field(lbl.as_ref(), val, true));
-                    }
-                }
-                ToolKind::ExecCapture | ToolKind::Run | ToolKind::Unknown => {}
-            }
-            if !purpose.is_empty() {
-                body = body.child(tool_card_field(
-                    t!("ai_panel.tool_field_purpose").as_ref(),
-                    purpose.to_string(),
-                    false,
-                ));
-            }
-        }
-
-        if state.args.is_none() {
-            body = body.child(
-                SelectableText::new(
-                    ElementId::Name(format!("{id_prefix}-bad-args").into()),
-                    t!("ai_panel.tool_bad_args").to_string(),
-                )
-                .size(px(12.0))
-                .color(input_border_error()),
-            );
-        }
-
-        if state.cancelled {
-            let caption = match kind {
-                ToolKind::ExecCapture => t!("ai_panel.tool_capture_cancelled").to_string(),
-                _ => t!("ai_panel.tool_run_cancelled").to_string(),
-            };
-            body = body.child(
-                SelectableText::new(
-                    ElementId::Name(format!("{id_prefix}-cancelled").into()),
-                    caption,
-                )
-                .size(px(12.0))
-                .color(text_muted()),
-            );
-        } else if state.timed_out {
-            body = body.child(
-                SelectableText::new(
-                    ElementId::Name(format!("{id_prefix}-timeout").into()),
-                    t!(
-                        "ai_panel.tool_capture_timed_out",
-                        secs = EXEC_CAPTURE_TIMEOUT.as_secs()
-                    )
-                    .to_string(),
-                )
-                .size(px(12.0))
-                .color(term_yellow()),
-            );
-        } else if let Some(code) = state.exit_code.filter(|code| *code != 0) {
-            body = body.child(
-                SelectableText::new(
-                    ElementId::Name(format!("{id_prefix}-exit").into()),
-                    t!("ai_panel.tool_exit_code", code = code.to_string()).to_string(),
-                )
-                .size(px(12.0))
-                .color(term_red()),
-            );
-        }
-
-        match state.decision {
-            ToolDecision::Pending => {
-                let h_deny = entity.clone();
-                let h_always = entity.clone();
-                let h_allow = entity.clone();
-                body = body.child(
-                    div()
-                        .pt_1()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .justify_end()
-                        .child(
-                            Button::new(ElementId::Name(format!("{id_prefix}-deny").into()))
-                                .child(t!("ai_panel.tool_deny").to_string())
-                                .w_auto()
-                                .px_2()
-                                .centered(true)
-                                .on_click(move |_e, _w, cx| {
-                                    cx.stop_propagation();
-                                    let _ = h_deny.update(cx, |v, cx| {
-                                        v.resolve_tool(msg_ix, call_ix, false, false, cx)
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new(ElementId::Name(format!("{id_prefix}-always").into()))
-                                .child(t!("terminal.blocks_agent_always_allow").to_string())
-                                .w_auto()
-                                .px_2()
-                                .centered(true)
-                                .on_click(move |_e, _w, cx| {
-                                    cx.stop_propagation();
-                                    let _ = h_always.update(cx, |v, cx| {
-                                        v.resolve_tool(msg_ix, call_ix, true, true, cx)
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new(ElementId::Name(format!("{id_prefix}-allow").into()))
-                                .child(t!("ai_panel.tool_allow").to_string())
-                                .primary()
-                                .w_auto()
-                                .px_2()
-                                .centered(true)
-                                .on_click(move |_e, _w, cx| {
-                                    cx.stop_propagation();
-                                    let _ = h_allow.update(cx, |v, cx| {
-                                        v.resolve_tool(msg_ix, call_ix, true, false, cx)
-                                    });
-                                }),
-                        ),
-                );
-            }
-            ToolDecision::Allowed | ToolDecision::Denied | ToolDecision::Unavailable => {
-                let result = state
-                    .result
-                    .clone()
-                    .unwrap_or_else(|| t!("ai_panel.tool_exec_running").to_string());
-                let result_view: AnyElement = match &state.table {
-                    Some(table) if !table.rows.is_empty() => {
-                        tool_result_table(table, format!("{id_prefix}-tbl"))
-                    }
-                    _ if result.trim().is_empty() => div().into_any_element(),
-                    _ => {
-                        let border_color = match state.decision {
-                            ToolDecision::Allowed => rgb(border()),
-                            _ => rgba((term_red() << 8) | 0x66),
-                        };
-                        div()
-                            .w_full()
-                            .text_size(px(CONVERSATION_TEXT_SIZE))
-                            .border_l_1()
-                            .border_color(border_color)
-                            .pl_2()
-                            .child(
-                                TextView::markdown(
-                                    ElementId::Name(format!("{id_prefix}-res").into()),
-                                    {
-                                        let fence = code_fence(&result);
-                                        format!("{fence}\n{}\n{fence}", result.trim())
-                                    },
-                                )
-                                .selectable(true)
-                                .h_auto()
-                                .style(md_style.clone()),
-                            )
-                            .into_any_element()
-                    }
-                };
-                body = body.child(result_view);
-                if state.running {
-                    let red = term_red();
-                    let h = entity.clone();
-                    body = body.child(
-                        div().flex().flex_row().justify_end().child(
-                            Button::new(ElementId::Name(format!("{id_prefix}-stop").into()))
-                                .icon("icons/square.svg")
-                                .icon_color(red)
-                                .bg((red << 8) | 0x33)
-                                .bg_hover((red << 8) | 0x4d)
-                                .bg_selected((red << 8) | 0x66)
-                                .border_color((red << 8) | 0x99)
-                                .size_6()
-                                .centered(true)
-                                .on_click(move |_e, _w, cx| {
-                                    cx.stop_propagation();
-                                    let _ = h.update(cx, |v, cx| {
-                                        v.stop_tool_call(msg_ix, call_ix, cx)
-                                    });
-                                }),
-                        ),
-                    );
-                }
-            }
-        }
-
-        div()
-            .w_full()
-            .rounded(RADIUS_MD)
-            .border_1()
-            .border_color(rgba((accent << 8) | 0x66))
-            .bg(rgba((accent << 8) | 0x14))
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .text_size(px(CONVERSATION_TEXT_SIZE))
-            .child(header)
-            .when(expanded, |el| el.child(body))
-            .into_any_element()
+        render_shared_tool_card(
+            id_prefix,
+            state,
+            cwd,
+            target_terminal.as_deref(),
+            tunnel.as_deref(),
+            md_style,
+            ToolCardCallbacks {
+                on_toggle: Rc::new(move |cx| {
+                    let _ = e_toggle.update(cx, |v, cx| v.toggle_tool_card(msg_ix, call_ix, cx));
+                }),
+                on_allow: Rc::new(move |cx| {
+                    let _ = e_allow.update(cx, |v, cx| {
+                        v.resolve_tool(msg_ix, call_ix, true, false, cx)
+                    });
+                }),
+                on_always_allow: Some(Rc::new(move |cx| {
+                    let _ = e_always.update(cx, |v, cx| {
+                        v.resolve_tool(msg_ix, call_ix, true, true, cx)
+                    });
+                })),
+                on_deny: Rc::new(move |cx| {
+                    let _ = e_deny.update(cx, |v, cx| {
+                        v.resolve_tool(msg_ix, call_ix, false, false, cx)
+                    });
+                }),
+                on_stop: Rc::new(move |cx| {
+                    let _ = e_stop.update(cx, |v, cx| v.stop_tool_call(msg_ix, call_ix, cx));
+                }),
+            },
+            window,
+            cx,
+        )
     }
 }
 
@@ -1811,15 +1514,54 @@ impl Render for BlockAgentView {
             .collect();
 
         let mut thread = div().w_full().min_w_0().flex().flex_col().gap_2p5();
+        let search_query = self.search.query.clone();
+        let search_active = !search_query.is_empty();
+        let filter_only = search_active && self.search.filter_only;
+        let active_occ = self.search.active_occ;
+        let mut occ_cursor = 0usize;
+        let mut matched_turn_count = 0usize;
+        let total_turn_count = self.messages.len();
         let mut user_turn_seen = 0usize;
+
+        let match_ring = |is_active: bool, match_count: usize| -> (Hsla, Hsla, SharedString) {
+            let border_col: Hsla = if is_active {
+                rgba((term_yellow() << 8) | 0xCC).into()
+            } else {
+                rgba((term_yellow() << 8) | 0x55).into()
+            };
+            let bg_col: Hsla = if is_active {
+                rgba((term_yellow() << 8) | 0x16).into()
+            } else {
+                rgba((term_yellow() << 8) | 0x0A).into()
+            };
+            (border_col, bg_col, format!("{match_count}").into())
+        };
+
+        let mut turn_elements: Vec<AnyElement> = Vec::with_capacity(self.messages.len());
 
         for (msg_ix, msg) in self.messages.iter().enumerate() {
             match msg.role {
                 TurnRole::User => {
                     let is_followup = user_turn_seen > 0;
                     user_turn_seen += 1;
-                    if is_followup {
-                        thread = thread.child(
+                    let turn_matches = if search_active {
+                        find_case_insensitive_ranges(msg.content.as_ref(), &search_query).len()
+                    } else {
+                        0
+                    };
+                    let turn_start_occ = occ_cursor;
+                    occ_cursor += turn_matches;
+                    let turn_is_active = active_occ
+                        .is_some_and(|a| a >= turn_start_occ && a < turn_start_occ + turn_matches);
+                    if turn_matches > 0 {
+                        matched_turn_count += 1;
+                    }
+                    if filter_only && turn_matches == 0 {
+                        continue;
+                    }
+                    let mut user_col = div().w_full().min_w_0().flex().flex_col().gap_1p5();
+                    if is_followup && !filter_only {
+                        user_col = user_col.child(
                             div()
                                 .w_full()
                                 .pt_1()
@@ -1835,24 +1577,19 @@ impl Render for BlockAgentView {
                             .flex_wrap()
                             .gap_1()
                             .children(msg.context_chips.iter().map(|chip| {
-                                let accent = if chip.is_agent {
-                                    term_magenta()
+                                let (icon_path, accent, bg_alpha, border_alpha) = if chip.is_agent {
+                                    ("icons/sparkles.svg", AGENT_PINK, 0x1E, 0x5A)
                                 } else {
-                                    term_cyan()
-                                };
-                                let icon_path = if chip.is_agent {
-                                    "icons/sparkles.svg"
-                                } else {
-                                    "icons/square-terminal.svg"
+                                    ("icons/square-terminal.svg", term_cyan(), 0x18, 0x4E)
                                 };
                                 div()
                                     .max_w(px(220.0))
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded(RADIUS_SM)
-                                    .bg(rgba((accent << 8) | 0x1C))
+                                    .bg(rgba((accent << 8) | bg_alpha))
                                     .border_1()
-                                    .border_color(rgba((accent << 8) | 0x4D))
+                                    .border_color(rgba((accent << 8) | border_alpha))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -1860,7 +1597,7 @@ impl Render for BlockAgentView {
                                     .child(
                                         svg()
                                             .path(icon_path)
-                                            .size(px(10.0))
+                                            .size(px(10.5))
                                             .flex_shrink_0()
                                             .text_color(rgb(accent)),
                                     )
@@ -1874,156 +1611,307 @@ impl Render for BlockAgentView {
                                             .child(chip.label.clone()),
                                     )
                             }));
-                        thread = thread.child(chips);
+                        user_col = user_col.child(chips);
                     }
-                    thread = thread.child(user_bubble(
+                    // The initial single-line short prompt is already shown
+                    // verbatim in the `/agent` block header right above; only
+                    // render an inline user bubble for follow-ups, multi-line /
+                    // long prompts, prompts with attached context chips, or
+                    // when a search match hits this prompt.
+                    let (file_badges, body_text) =
+                        crate::views::panel::ai::parse_local_file_links(msg.content.as_ref());
+                    let show_inline_bubble = is_followup
+                        || !msg.context_chips.is_empty()
+                        || !file_badges.is_empty()
+                        || msg.content.contains('\n')
+                        || msg.content.chars().count() > 80
+                        || turn_matches > 0;
+                    if show_inline_bubble {
+                        let (b_border, b_bg) = if turn_matches > 0 {
+                            let (bc, bg, _) = match_ring(turn_is_active, turn_matches);
+                            (bc, bg)
+                        } else {
+                            (
+                                rgba((border() << 8) | 0x66).into(),
+                                rgba((surface_hover() << 8) | 0xB8).into(),
+                            )
+                        };
+                        let mut bubble = div()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(RADIUS_MD)
+                            .bg(b_bg)
+                            .border_1()
+                            .border_color(b_border)
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .text_size(px(CONVERSATION_TEXT_SIZE));
+                        if !file_badges.is_empty() {
+                            bubble = bubble.child(crate::views::panel::ai::render_file_badge_strip(
+                                &format!("blk-agent-{pane_id}-{block_id}-uf-{msg_ix}"),
+                                &file_badges,
+                            ));
+                        }
+                        if !body_text.is_empty() {
+                            bubble = bubble.child(
+                                TextView::markdown(
+                                    ElementId::Name(
+                                        format!("blk-agent-{pane_id}-{block_id}-u-{msg_ix}")
+                                            .into(),
+                                    ),
+                                    SharedString::from(body_text),
+                                )
+                                .selectable(true)
+                                .h_auto()
+                                .style(md_style.clone()),
+                            );
+                        }
+                        user_col = user_col.child(div().w_full().max_w(px(680.0)).child(bubble));
+                    }
+                    turn_elements.push(user_col.into_any_element());
+                }
+                TurnRole::Summary => {
+                    let turn_matches = if search_active {
+                        find_case_insensitive_ranges(msg.content.as_ref(), &search_query).len()
+                    } else {
+                        0
+                    };
+                    let turn_start_occ = occ_cursor;
+                    occ_cursor += turn_matches;
+                    let turn_is_active = active_occ
+                        .is_some_and(|a| a >= turn_start_occ && a < turn_start_occ + turn_matches);
+                    if turn_matches > 0 {
+                        matched_turn_count += 1;
+                    }
+                    if filter_only && turn_matches == 0 {
+                        continue;
+                    }
+                    let h = weak.clone();
+                    let expanded = msg.reasoning_expanded || turn_matches > 0;
+                    let mut el = div().w_full().min_w_0().child(animated_disclosure(
+                        format!("blk-agent-{pane_id}-{block_id}-sum-{msg_ix}"),
+                        "icons/history.svg",
+                        t!("ai_panel.context_summary").to_string(),
                         msg.content.clone(),
-                        format!("blk-agent-{pane_id}-{block_id}-u-{msg_ix}"),
+                        expanded,
+                        move |cx| {
+                            let _ = h.update(cx, |v, cx| v.toggle_thinking(msg_ix, cx));
+                        },
                         &md_style,
                         window,
                         cx,
                     ));
-                }
-                TurnRole::Summary => {
-                    let h = weak.clone();
-                    let expanded = msg.reasoning_expanded;
-                    let mut col = div().flex().flex_col().gap_1().w_full().child(
-                        div()
-                            .id(ElementId::Name(
-                                format!("blk-agent-{pane_id}-{block_id}-sum-hdr-{msg_ix}").into(),
-                            ))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .cursor_pointer()
-                            .on_click(move |_e, _w, cx| {
-                                cx.stop_propagation();
-                                let _ = h.update(cx, |v, cx| v.toggle_thinking(msg_ix, cx));
-                            })
-                            .child(
-                                svg()
-                                    .path("icons/history.svg")
-                                    .size(px(12.0))
-                                    .text_color(rgb(text_muted())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(text_muted()))
-                                    .child(t!("ai_panel.context_summary").to_string()),
-                            ),
-                    );
-                    if expanded {
-                        col = col.child(
-                            div()
-                                .ml_1p5()
-                                .pl_3()
-                                .border_l_1()
-                                .border_color(rgb(border()))
-                                .text_xs()
-                                .text_color(rgb(text_muted()))
-                                .child(
-                                    TextView::markdown(
-                                        ElementId::Name(
-                                            format!("blk-agent-{pane_id}-{block_id}-sum-{msg_ix}")
-                                                .into(),
-                                        ),
-                                        msg.content.clone(),
-                                    )
-                                    .selectable(true)
-                                    .h_auto()
-                                    .style(md_style.clone()),
-                                ),
-                        );
+                    if turn_matches > 0 {
+                        let (bc, bg, _) = match_ring(turn_is_active, turn_matches);
+                        el = el
+                            .px_2()
+                            .py_1()
+                            .rounded(RADIUS_SM)
+                            .bg(bg)
+                            .border_1()
+                            .border_color(bc);
                     }
-                    thread = thread.child(col);
+                    turn_elements.push(el.into_any_element());
                 }
                 TurnRole::Assistant => {
-                    let mut block_col = div().w_full().min_w_0().flex().flex_col().gap_2();
-                    if !msg.reasoning.is_empty() {
-                        let expanded = msg.reasoning_expanded;
-                        let h = weak.clone();
-                        let grp: SharedString =
-                            format!("blk-agent-{pane_id}-{block_id}-tgrp-{msg_ix}").into();
-                        let think_hdr = div()
-                            .id(ElementId::Name(
-                                format!("blk-agent-{pane_id}-{block_id}-thdr-{msg_ix}").into(),
-                            ))
-                            .group(grp.clone())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .on_click(move |_e, _w, cx| {
-                                cx.stop_propagation();
-                                let _ = h.update(cx, |v, cx| v.toggle_thinking(msg_ix, cx));
-                            })
-                            .child(thinking_header_label())
-                            .child(
-                                div()
-                                    .id(ElementId::Name(
-                                        format!("blk-agent-{pane_id}-{block_id}-tchev-{msg_ix}")
-                                            .into(),
-                                    ))
-                                    .opacity(0.55)
-                                    .group_hover(grp, |s| s.opacity(1.0))
-                                    .child(
-                                        svg()
-                                            .path("icons/chevron-down.svg")
-                                            .size(px(12.0))
-                                            .text_color(rgb(text_muted()))
-                                            .with_transformation(Transformation::rotate(radians(
-                                                if expanded { std::f32::consts::PI } else { 0.0 },
-                                            ))),
-                                    ),
-                            );
-                        let mut think_col = div().flex().flex_col().w_full().child(think_hdr);
-                        if expanded {
-                            think_col = think_col.child(thinking_body(
-                                msg.reasoning.clone(),
-                                format!("blk-agent-{pane_id}-{block_id}-think-{msg_ix}"),
-                                &md_style,
-                                window,
-                                cx,
-                            ));
-                        }
-                        block_col = block_col.child(think_col);
+                    let think_matches = if search_active && !msg.reasoning.trim().is_empty() {
+                        find_case_insensitive_ranges(msg.reasoning.as_ref(), &search_query).len()
+                    } else {
+                        0
+                    };
+                    let think_start = occ_cursor;
+                    occ_cursor += think_matches;
+                    let think_active = active_occ
+                        .is_some_and(|a| a >= think_start && a < think_start + think_matches);
+
+                    let content_matches = if search_active && !msg.content.trim().is_empty() {
+                        find_case_insensitive_ranges(msg.content.as_ref(), &search_query).len()
+                    } else {
+                        0
+                    };
+                    let content_start = occ_cursor;
+                    occ_cursor += content_matches;
+                    let content_active = active_occ
+                        .is_some_and(|a| a >= content_start && a < content_start + content_matches);
+
+                    let mut tool_match_info: Vec<(usize, bool, bool)> =
+                        Vec::with_capacity(msg.tool_calls.len());
+                    let mut total_tool_matches = 0usize;
+                    for call in &msg.tool_calls {
+                        let m = if search_active {
+                            Self::count_tool_call_matches(call, &search_query)
+                        } else {
+                            0
+                        };
+                        let res_has_match = search_active
+                            && call.result.as_deref().is_some_and(|r| {
+                                !find_case_insensitive_ranges(r, &search_query).is_empty()
+                            });
+                        let start = occ_cursor;
+                        occ_cursor += m;
+                        let is_act = active_occ.is_some_and(|a| a >= start && a < start + m);
+                        total_tool_matches += m;
+                        tool_match_info.push((m, is_act, res_has_match));
                     }
-                    if !msg.content.is_empty() {
-                        block_col = block_col.child(
-                            div()
+
+                    let turn_total_matches = think_matches + content_matches + total_tool_matches;
+                    if turn_total_matches > 0 {
+                        matched_turn_count += 1;
+                    }
+                    if filter_only && turn_total_matches == 0 {
+                        continue;
+                    }
+
+                    let mut block_col = div().w_full().min_w_0().flex().flex_col().gap_2();
+                    if !msg.reasoning.trim().is_empty()
+                        && (!filter_only || think_matches > 0)
+                    {
+                        let expanded = msg.reasoning_expanded || think_matches > 0;
+                        let h = weak.clone();
+                        let mut think_el = div().w_full().min_w_0().child(animated_disclosure(
+                            format!("blk-agent-{pane_id}-{block_id}-think-{msg_ix}"),
+                            "icons/sparkles.svg",
+                            t!("ai_panel.thinking").to_string(),
+                            msg.reasoning.clone(),
+                            expanded,
+                            move |cx| {
+                                let _ = h.update(cx, |v, cx| v.toggle_thinking(msg_ix, cx));
+                            },
+                            &md_style,
+                            window,
+                            cx,
+                        ));
+                        if think_matches > 0 {
+                            let (bc, bg, _) = match_ring(think_active, think_matches);
+                            think_el = think_el
+                                .px_2()
+                                .py_1()
+                                .rounded(RADIUS_SM)
+                                .bg(bg)
+                                .border_1()
+                                .border_color(bc);
+                        }
+                        block_col = block_col.child(think_el);
+                    }
+                    if !msg.content.trim().is_empty()
+                        && (!filter_only || content_matches > 0)
+                    {
+                        let mut reply_el = div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(CONVERSATION_TEXT_SIZE))
+                            .child(
+                                TextView::markdown(
+                                    ElementId::Name(
+                                        format!("blk-agent-{pane_id}-{block_id}-a-{msg_ix}").into(),
+                                    ),
+                                    msg.content.clone(),
+                                )
+                                .selectable(true)
+                                .h_auto()
+                                .style(md_style.clone()),
+                            );
+                        if content_matches > 0 {
+                            let (bc, bg, badge) = match_ring(content_active, content_matches);
+                            reply_el = div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(CONVERSATION_TEXT_SIZE))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(RADIUS_SM)
+                                .bg(bg)
+                                .border_1()
+                                .border_color(bc)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
                                 .child(
-                                    TextView::markdown(
-                                        ElementId::Name(
-                                            format!("blk-agent-{pane_id}-{block_id}-a-{msg_ix}")
-                                                .into(),
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_end()
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(RADIUS_SM)
+                                                .bg(rgba((term_yellow() << 8)
+                                                    | if content_active { 0x44 } else { 0x22 }))
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(term_yellow()))
+                                                .child(badge),
                                         ),
-                                        msg.content.clone(),
-                                    )
-                                    .selectable(true)
-                                    .h_auto()
-                                    .style(md_style.clone()),
-                                ),
-                        );
+                                )
+                                .child(reply_el);
+                        }
+                        block_col = block_col.child(reply_el);
                     }
                     for (call_ix, call) in msg.tool_calls.iter().enumerate() {
-                        block_col = block_col.child(self.render_tool_card(
+                        let (t_matches, t_active, res_has_match) = tool_match_info[call_ix];
+                        if filter_only && t_matches == 0 {
+                            continue;
+                        }
+                        // Temporarily show output expanded when a search hit
+                        // resides inside this tool card's output.
+                        let card_state = if res_has_match && !call.expanded {
+                            let mut cloned = (**call).clone();
+                            cloned.expanded = true;
+                            Rc::new(cloned)
+                        } else {
+                            Rc::clone(call)
+                        };
+                        let card_el = self.render_tool_card(
                             msg_ix,
                             call_ix,
-                            Rc::clone(call),
+                            card_state,
                             &terminals,
                             &md_style,
                             &weak,
-                        ));
+                            window,
+                            cx,
+                        );
+                        if t_matches > 0 {
+                            let (bc, _, _) = match_ring(t_active, t_matches);
+                            block_col = block_col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .rounded(RADIUS_MD)
+                                    .border_1()
+                                    .border_color(bc)
+                                    .child(card_el),
+                            );
+                        } else {
+                            block_col = block_col.child(card_el);
+                        }
                     }
-                    thread = thread.child(block_col);
+                    turn_elements.push(block_col.into_any_element());
                 }
             }
+        }
+
+        if filter_only {
+            thread = thread.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(10.5))
+                    .text_color(rgb(input_border_focused()))
+                    .truncate()
+                    .child(
+                        t!(
+                            "terminal.blocks_search_matched_lines",
+                            matched = matched_turn_count,
+                            total = total_turn_count
+                        )
+                        .to_string(),
+                    ),
+            );
+        }
+        for el in turn_elements {
+            thread = thread.child(el);
         }
 
         if self.stream.is_some() || self.finish_pending.is_some() {
@@ -2100,7 +1988,12 @@ impl Render for BlockAgentView {
             .w_full()
             .min_w_0()
             .px_3()
-            .py_2p5()
+            .pb_2p5()
+            .pt(if self.search.bar_open {
+                px(44.0)
+            } else {
+                px(10.0)
+            })
             .flex()
             .flex_col()
             .gap_2()
@@ -2110,13 +2003,16 @@ impl Render for BlockAgentView {
                 // `Cmd/Ctrl+C` copies selected Agent output instead of being
                 // intercepted by the empty composer, without clobbering any
                 // child `SelectableText` / `TextView` that already focused itself.
-                if !focus_for_click.contains_focused(window, cx) {
+                // Do NOT call `cx.stop_propagation()`: `gpui-component`'s
+                // `TextView::markdown(...).selectable(true)` relies on
+                // `MouseDownEvent` bubbling up to `Root`'s `TextSelection`
+                // handler to begin drag / double-click / triple-click selection.
+                if !focus_for_click.contains_focused(window, cx) && !window.default_prevented() {
                     window.focus(&focus_for_click, cx);
                 }
                 if let Some(cb) = on_focused_click.clone() {
                     cb(cx);
                 }
-                cx.stop_propagation();
             })
             .child(thread)
             .when_some(queue_el, |el, q| el.child(q))

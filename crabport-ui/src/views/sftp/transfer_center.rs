@@ -36,7 +36,7 @@ use gpui_animation::preset::popover::{
     Popover, PopoverAlign, PopoverConfig, PopoverExt, PopoverSample,
 };
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::components::scroll::ScrollbarOverlay;
 use crate::color::*;

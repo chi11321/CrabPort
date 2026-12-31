@@ -1,0 +1,98 @@
+# Nord — Arctic north-bluish frost palette with calm 5-step elevation
+# (`#232832` → `#2e3440` → `#353c4a` → `#3f4758` → `#4a5468`).
+
+name = "nord"
+
+[base]
+bg_base = "#2e3440"
+bg_sidebar = "#272c36"
+bg_tab_bar = "#232832"
+
+[border]
+border = "#434c5e"
+
+[surface]
+surface_hover = "#3f4758"
+surface_active = "#4a5468"
+
+[text]
+text_primary = "#eceff4"
+text_muted = "#9aa5b8"
+
+[button]
+bg = "#394150"
+bg_hover = "#444e61"
+bg_selected = "#4e596e"
+bg_pressed = "#58647c"
+bg_disabled = "#2e3440"
+border = "#4c566a"
+text_disabled = "#6c778c"
+
+[button_primary]
+bg = "#5278a8"
+bg_hover = "#5e88be"
+bg_selected = "#466894"
+bg_disabled = "#32445c"
+border = "#81a1c1"
+text_disabled = "#b4c7de"
+
+[button_ghost]
+bg = "#00000000"
+bg_hover = "#444e61ff"
+bg_selected = "#3f4758ff"
+bg_disabled = "#00000000"
+border = "#00000000"
+text_disabled = "#6c778cff"
+
+[tab_button]
+bg = "#232832"
+bg_hover = "#313745"
+bg_selected = "#3b4252"
+bg_pressed = "#444e61"
+bg_disabled = "#1e222b"
+border = "#434c5e"
+text_disabled = "#545e73"
+
+[input]
+bg = "#232832"
+bg_focused = "#292f3b"
+bg_disabled = "#1e222b"
+text_disabled = "#545e73"
+border = "#434c5e"
+border_hover = "#56627a"
+border_focused = "#88c0d0"
+border_error = "#bf616a"
+placeholder = "#707c91"
+selection = "#88c0d036"
+
+[command]
+overlay = "#00000054"
+bg = "#353c4a"
+border = "#495366"
+item_hover = "#3f4758"
+item_active = "#4a5468"
+group_label = "#8490a6"
+
+[terminal]
+fg = "#e5e9f0"
+bg = "#2e3440"
+cursor = "#d8dee9"
+black = "#3b4252"
+red = "#bf616a"
+green = "#a3be8c"
+yellow = "#ebcb8b"
+blue = "#81a1c1"
+magenta = "#b48ead"
+cyan = "#88c0d0"
+white = "#e5e9f0"
+bright_black = "#616e88"
+bright_red = "#d07880"
+bright_green = "#b5cfa0"
+bright_yellow = "#f2d8a2"
+bright_blue = "#96b4d1"
+bright_magenta = "#c5a3bf"
+bright_cyan = "#9fd0de"
+bright_white = "#eceff4"
+
+[selection]
+bg = "#4c566a"

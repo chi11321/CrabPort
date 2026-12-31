@@ -7,7 +7,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_component::input::InputState;
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
-use rust_i18n::t;
+use crabport_core::t;
 use rustc_hash::FxHashSet;
 
 use crate::color::*;
@@ -791,20 +791,6 @@ impl Render for SftpPanel {
                                         let is_parent = name == "..";
                                         let is_hidden = !is_parent && name.starts_with('.');
                                         let entry_size = entry.size;
-                                        let icon_path = if is_parent {
-                                            "icons/arrow-left.svg"
-                                        } else if is_dir {
-                                            "icons/folder.svg"
-                                        } else {
-                                            "icons/file.svg"
-                                        };
-                                        let icon_color = if is_parent {
-                                            text_muted()
-                                        } else if is_dir {
-                                            term_blue()
-                                        } else {
-                                            file_icon_accent(&name)
-                                        };
                                         let size_label = (!is_dir && !is_parent)
                                             .then(|| entry_size.map(format_compact_size))
                                             .flatten();
@@ -1234,20 +1220,27 @@ impl Render for SftpPanel {
                                                 format!("sftp-bar-{i}"),
                                                 is_selected,
                                             ))
-                                            .child(
+                                            .child(if is_parent {
                                                 svg()
-                                                    .path(icon_path)
+                                                    .path("icons/arrow-left.svg")
                                                     .size(px(14.0))
                                                     .flex_shrink_0()
                                                     .text_color(rgb(if is_selected {
                                                         term_blue()
                                                     } else {
-                                                        icon_color
+                                                        text_muted()
                                                     }))
-                                                    .when(is_hidden && !is_selected, |el| {
-                                                        el.opacity(0.6)
-                                                    }),
-                                            )
+                                                    .into_any_element()
+                                            } else {
+                                                crate::icons::color_icon(
+                                                    crate::icons::file_type_icon(&name, is_dir),
+                                                    px(15.0),
+                                                )
+                                                .when(is_hidden && !is_selected, |el| {
+                                                    el.opacity(0.6)
+                                                })
+                                                .into_any_element()
+                                            })
                                             // Inline rename editor or filename + right-side metadata.
                                             .when_some(
                                                 if is_renaming { row_rename_input } else { None },
@@ -1362,20 +1355,6 @@ impl Render for SftpPanel {
                 entry_count,
                 selected_count,
             ))
-    }
-}
-
-/// Subtle accent color by file extension so code/config/archive files are
-/// scannable at a glance without turning the list into a rainbow.
-fn file_icon_accent(name: &str) -> u32 {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "sh" | "bash" | "zsh" | "rs" | "py" | "js" | "ts" | "go" | "c" | "cpp" | "h" => {
-            term_cyan()
-        }
-        "json" | "toml" | "yaml" | "yml" | "conf" | "ini" | "env" => term_yellow(),
-        "gz" | "tar" | "zip" | "xz" | "zst" | "7z" => term_magenta(),
-        _ => text_muted(),
     }
 }
 

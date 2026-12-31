@@ -42,7 +42,7 @@ use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::presence::Presence;
 
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::color::*;
 use crate::components::context_menu::{ContextMenuController, ContextMenuItem, ContextMenuState};

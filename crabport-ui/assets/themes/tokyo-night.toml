@@ -1,78 +1,78 @@
-# Tokyo Night — a popular cool-toned blue/indigo dark palette.
-# Structure mirrors `crabport_core::config::ThemeConfig`; see modern-dark.toml
-# for the group layout.
+# Tokyo Night — cool indigo-night palette with 5-step elevation
+# (`#12131b` → `#1a1b26` → `#202333` → `#292e42` → `#343b54`) and high-contrast
+# text & primary controls.
 
 name = "tokyo-night"
 
 [base]
 bg_base = "#1a1b26"
-bg_sidebar = "#16161e"
-bg_tab_bar = "#16161e"
+bg_sidebar = "#15161f"
+bg_tab_bar = "#12131b"
 
 [border]
-border = "#2a2b3d"
+border = "#2f344d"
 
 [surface]
-surface_hover = "#1f2335"
-surface_active = "#292e42"
+surface_hover = "#292e42"
+surface_active = "#343b54"
 
 [text]
-text_primary = "#c0caf5"
-text_muted = "#565f89"
+text_primary = "#c8d3f5"
+text_muted = "#828bb8"
 
 [button]
-bg = "#292e42"
-bg_hover = "#3b4261"
-bg_selected = "#414868"
-bg_pressed = "#4c5375"
+bg = "#25293b"
+bg_hover = "#31374f"
+bg_selected = "#3b4261"
+bg_pressed = "#464f73"
 bg_disabled = "#1a1b26"
-border = "#3b4261"
+border = "#383f5c"
 text_disabled = "#565f89"
 
 [button_primary]
-bg = "#7aa2f7"
-bg_hover = "#89b4fa"
-bg_selected = "#6183bb"
-bg_disabled = "#2e3a5f"
+bg = "#3d59a1"
+bg_hover = "#4c6ec2"
+bg_selected = "#334b8a"
+bg_disabled = "#232f52"
 border = "#7aa2f7"
-text_disabled = "#b4c5e8"
+text_disabled = "#9ab4e8"
 
 [button_ghost]
 bg = "#00000000"
-bg_hover = "#3b4261ff"
+bg_hover = "#31374fff"
 bg_selected = "#292e42ff"
 bg_disabled = "#00000000"
 border = "#00000000"
 text_disabled = "#565f89ff"
 
 [tab_button]
-bg = "#16161e"
-bg_hover = "#1f2335"
-bg_selected = "#292e42"
-bg_pressed = "#3b4261"
-bg_disabled = "#101014"
-border = "#2a2b3d"
+bg = "#12131b"
+bg_hover = "#1e2130"
+bg_selected = "#262b3e"
+bg_pressed = "#31374f"
+bg_disabled = "#0e0f15"
+border = "#2f344d"
 text_disabled = "#3b4261"
 
 [input]
-bg = "#16161e"
-bg_focused = "#1a1b26"
-bg_disabled = "#101014"
+bg = "#12131b"
+bg_focused = "#171824"
+bg_disabled = "#0e0f15"
 text_disabled = "#3b4261"
-border = "#2a2b3d"
-border_hover = "#3b4261"
+border = "#2f344d"
+border_hover = "#444d70"
 border_focused = "#7aa2f7"
 border_error = "#f7768e"
-placeholder = "#565f89"
-selection = "#7aa2f733"
+placeholder = "#5d6791"
+selection = "#7aa2f738"
 
 [command]
-overlay = "#00000050"
-bg = "#1a1b26"
-border = "#2a2b3d"
-item_hover = "#1f2335"
-item_active = "#292e42"
-group_label = "#565f89"
+overlay = "#0000005c"
+bg = "#202333"
+border = "#333954"
+item_hover = "#292e42"
+item_active = "#343b54"
+group_label = "#6e78a8"
 
 [terminal]
 fg = "#c0caf5"
@@ -86,14 +86,14 @@ blue = "#7aa2f7"
 magenta = "#bb9af7"
 cyan = "#7dcfff"
 white = "#a9b1d6"
-bright_black = "#565f89"
-bright_red = "#f7768e"
-bright_green = "#9ece6a"
-bright_yellow = "#e0af68"
-bright_blue = "#7aa2f7"
-bright_magenta = "#bb9af7"
-bright_cyan = "#7dcfff"
-bright_white = "#c0caf5"
+bright_black = "#616b96"
+bright_red = "#ff8fa4"
+bright_green = "#b4de85"
+bright_yellow = "#edc282"
+bright_blue = "#96b8fa"
+bright_magenta = "#ccaefa"
+bright_cyan = "#99daff"
+bright_white = "#dce3fa"
 
 [selection]
-bg = "#33467c"
+bg = "#364a82"

@@ -202,6 +202,7 @@ async fn connect_tls_over(tcp: TcpStream, server_name: &str) -> std::io::Result<
     // shipping our own webpki root list — this matches what browsers do.
     let config = rustls::ClientConfig::builder()
         .with_platform_verifier()
+        .map_err(std::io::Error::other)?
         .with_no_client_auth();
     let config = Arc::new(config);
     let connector = TlsConnector::from(config);

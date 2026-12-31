@@ -6,7 +6,7 @@ use crate::motion::{
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
 use crate::components::scroll::ScrollView;
-use rust_i18n::t;
+use crabport_core::t;
 use std::cell::Cell;
 use std::f32::consts::PI;
 use std::rc::Rc;
@@ -63,6 +63,8 @@ pub struct DropdownItem {
     pub label: SharedString,
     /// Opaque value the caller can match on in `on_change`.
     pub value: SharedString,
+    /// Optional embedded multicolor SVG icon path rendered before the label.
+    pub color_icon: Option<&'static str>,
 }
 
 impl DropdownItem {
@@ -71,11 +73,17 @@ impl DropdownItem {
         Self {
             value: label.clone(),
             label,
+            color_icon: None,
         }
     }
 
     pub fn value(mut self, value: impl Into<SharedString>) -> Self {
         self.value = value.into();
+        self
+    }
+
+    pub fn color_icon(mut self, icon: Option<&'static str>) -> Self {
+        self.color_icon = icon;
         self
     }
 }
@@ -166,6 +174,16 @@ impl Dropdown {
 
     pub fn item(mut self, label: impl Into<SharedString>) -> Self {
         self.items.push(DropdownItem::new(label));
+        self
+    }
+
+    pub fn item_with_color_icon(
+        mut self,
+        label: impl Into<SharedString>,
+        color_icon: Option<&'static str>,
+    ) -> Self {
+        self.items
+            .push(DropdownItem::new(label).color_icon(color_icon));
         self
     }
 
@@ -267,10 +285,11 @@ impl RenderOnce for Dropdown {
 
         let trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
 
-        let selected_label = selected
-            .and_then(|i| items.get(i))
+        let selected_item = selected.and_then(|i| items.get(i));
+        let selected_label = selected_item
             .map(|it| it.label.clone())
             .unwrap_or(placeholder);
+        let selected_icon = selected_item.and_then(|it| it.color_icon);
 
         // ------------------------------------------------------------------
         // Trigger
@@ -334,14 +353,29 @@ impl RenderOnce for Dropdown {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .when_else(compact, |el| el.text_xs(), |el| el.text_sm())
-                    .text_color(rgb(if disabled {
-                        input_text_disabled()
-                    } else {
-                        text_primary()
-                    }))
-                    .child(selected_label),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .when_some(selected_icon, |el, icon_path| {
+                        el.child(crate::icons::color_icon(
+                            icon_path,
+                            if compact { px(13.0) } else { px(15.0) },
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when_else(compact, |el| el.text_xs(), |el| el.text_sm())
+                            .text_color(rgb(if disabled {
+                                input_text_disabled()
+                            } else {
+                                text_primary()
+                            }))
+                            .child(selected_label),
+                    ),
             )
             .child(chevron)
             .child(
@@ -482,7 +516,8 @@ impl RenderOnce for Dropdown {
                 let selected_color = text_primary();
                 let unselected_color = text_muted();
 
-                menu_row(item_id, item_h, compact, |d| d)
+                let row_icon = item.color_icon;
+                menu_row(item_id, item_h, compact, |d| d.gap_1p5())
                     .transition_when_else(
                         is_selected,
                         duration_fast(),
@@ -490,7 +525,13 @@ impl RenderOnce for Dropdown {
                         move |state| state.text_color(rgb(selected_color)),
                         move |state| state.text_color(rgb(unselected_color)),
                     )
-                    .child(item.label.clone())
+                    .when_some(row_icon, |el, icon_path| {
+                        el.child(crate::icons::color_icon(
+                            icon_path,
+                            if compact { px(13.0) } else { px(15.0) },
+                        ))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
                     .on_click(move |_e, w, cx| {
                         if let Some(ref f) = cb {
                             f(orig_i, w, cx);

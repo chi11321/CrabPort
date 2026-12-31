@@ -1,6 +1,6 @@
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
@@ -8,14 +8,17 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::transition::Transition;
 use parking_lot::Mutex;
-use rust_i18n::t;
+use crabport_core::t;
 use tokio::sync::oneshot;
 
 use crabport_ssh::backend::{HostKeyInfo, HostKeyVerifier};
 use crabport_terminal::terminal::RemoteStatus;
 
-use crate::color::{term_bg, term_fg, term_green, term_red, term_yellow};
+use crate::color::{input_border_focused, term_bg, term_fg, term_green, term_red, term_yellow};
 use crate::components::button::Button;
+use crate::components::progress::{
+    RailState, connection_beacon_animated, connection_shimmer_rail_animated, shimmer_text_rgba,
+};
 use crate::motion::{EASE_FLUID, EASE_STANDARD, Spring};
 
 /// Gentle, unhurried fade-out for the SSH connecting screen once connected.
@@ -33,11 +36,6 @@ const SPRING_LOG_ROW: Spring = Spring::new(360.0, 28.0);
 pub struct ConnectionLogEntry {
     pub message: String,
     pub level: ConnectionLogLevel,
-    /// When this entry was pushed. Used by the terminal frame pump to
-    /// keep repainting while any row is still mid-fade-in, so that
-    /// the gpui-animation transition on each row actually gets to
-    /// play out instead of being skipped due to a lack of redraws.
-    pub added_at: std::time::Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,11 +89,6 @@ pub struct ConnectionOverlayState {
     /// `needs_repaint` flag — that way we get a repaint without needing
     /// an `AsyncApp` (which is not `Send`) inside the verifier closure.
     pub dirty: Arc<AtomicBool>,
-    /// Current spinner rotation in milliradians (0..2π*1000). Advanced by
-    /// the terminal frame pump while the overlay is visible and the status
-    /// is `Connecting`, so the loader icon spins smoothly. Read by the
-    /// render method and converted to `Radians` for the SVG transform.
-    pub spinner_rotation: Arc<AtomicU32>,
 }
 
 /// A pending host-key confirmation request from the SSH backend.
@@ -124,7 +117,6 @@ impl ConnectionOverlayState {
             hidden: false,
             pending_host_key: None,
             dirty: Arc::new(AtomicBool::new(false)),
-            spinner_rotation: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -151,7 +143,6 @@ impl ConnectionOverlayState {
         self.logs.push(ConnectionLogEntry {
             message: message.into(),
             level,
-            added_at: std::time::Instant::now(),
         });
     }
 
@@ -469,7 +460,6 @@ pub(crate) fn render_connection_overlay(
     status: RemoteStatus,
     logs: &[ConnectionLogEntry],
     count: u64,
-    spinner_rotation_mrad: u32,
     on_reconnect: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
 ) -> AnyElement {
     if !overlay_visible {
@@ -482,6 +472,13 @@ pub(crate) fn render_connection_overlay(
         _ => "connected",
     };
 
+    let accent = input_border_focused();
+    let rail_state = match status {
+        RemoteStatus::Connecting => RailState::Active,
+        RemoteStatus::Disconnected => RailState::Error,
+        _ => RailState::Success,
+    };
+
     div()
         .id(ElementId::Name(
             format!("connection-overlay-{}", count).into(),
@@ -490,6 +487,7 @@ pub(crate) fn render_connection_overlay(
         .top_0()
         .left_0()
         .size_full()
+        .occlude()
         .flex()
         .cursor_default()
         .items_center()
@@ -509,7 +507,7 @@ pub(crate) fn render_connection_overlay(
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_5()
+                .gap_4()
                 .w_full()
                 .max_w(px(400.0))
                 .px_6()
@@ -521,24 +519,57 @@ pub(crate) fn render_connection_overlay(
                         .items_center()
                         .gap_3()
                         .child(match status {
-                            RemoteStatus::Connecting => render_spinner(spinner_rotation_mrad),
-                            RemoteStatus::Disconnected => {
-                                div().size(px(12.0)).rounded_full().bg(rgb(term_red()))
-                            }
-                            _ => div().size(px(12.0)).rounded_full().bg(rgb(term_green())),
+                            RemoteStatus::Connecting => connection_beacon_animated(
+                                ElementId::Name(format!("conn-beacon-{}", count).into()),
+                                18.0,
+                                14.0,
+                                accent,
+                            ),
+                            RemoteStatus::Disconnected => render_status_dot(term_red()),
+                            _ => render_status_dot(term_green()),
                         })
-                        .child(
-                            div()
+                        .child(match status {
+                            RemoteStatus::Connecting => {
+                                let fg: Rgba = rgb(term_fg());
+                                let bg: Rgba = rgb(term_bg());
+                                let muted = Rgba {
+                                    r: bg.r + (fg.r - bg.r) * 0.56,
+                                    g: bg.g + (fg.g - bg.g) * 0.56,
+                                    b: bg.b + (fg.b - bg.b) * 0.56,
+                                    a: 1.0,
+                                };
+                                shimmer_text_rgba(
+                                    ElementId::Name(format!("conn-title-shimmer-{}", count).into()),
+                                    "Connecting…",
+                                    px(14.0),
+                                    muted,
+                                    fg,
+                                    0.20,
+                                )
+                            }
+                            RemoteStatus::Disconnected => div()
                                 .text_sm()
                                 .text_color(rgb(term_fg()))
-                                .child(match status {
-                                    RemoteStatus::Connecting => "Connecting…",
-                                    RemoteStatus::Disconnected => "Connection failed",
-                                    _ => "Connected",
-                                }),
-                        )
+                                .child("Connection failed")
+                                .into_any_element(),
+                            _ => div()
+                                .text_sm()
+                                .text_color(rgb(term_fg()))
+                                .child("Connected")
+                                .into_any_element(),
+                        })
                         .into_any_element(),
                 })
+                .child(
+                    div()
+                        .w_full()
+                        .px_1()
+                        .child(connection_shimmer_rail_animated(
+                            ElementId::Name(format!("conn-rail-{}", count).into()),
+                            accent,
+                            rail_state,
+                        )),
+                )
                 .child(
                     // Log list: each newly pushed entry unfolds its height
                     // (`0 -> natural_h`) with a subtle spring glide-up and
@@ -594,14 +625,17 @@ pub(crate) fn render_connection_overlay(
         .into_any_element()
 }
 
-fn render_spinner(rotation_mrad: u32) -> Div {
-    // Convert milliradians → radians (0..2π).
-    let rad = (rotation_mrad as f32) / 1000.0;
-    div().child(
-        svg()
-            .path("icons/loader-circle.svg")
-            .size(px(14.0))
-            .text_color(rgb(term_fg()))
-            .with_transformation(gpui::Transformation::rotate(gpui::radians(rad))),
-    )
+/// Settled status indicator dot with a soft outer halo ring for `Connected` /
+/// `Connection failed`, visually echoing the active signal beacon's luminescence.
+fn render_status_dot(color: u32) -> AnyElement {
+    div()
+        .size(px(14.0))
+        .rounded_full()
+        .bg(rgba((color << 8) | 0x26))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(div().size(px(7.0)).rounded_full().bg(rgb(color)))
+        .into_any_element()
 }

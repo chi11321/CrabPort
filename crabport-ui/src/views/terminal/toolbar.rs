@@ -26,7 +26,7 @@ use crabport_terminal::terminal::{
     CpuStats, DiskStats, MemoryStats, NetworkStats, RemoteMetrics, RemoteStatus, SftpTransferBytes,
     SftpTransferKind, SftpTransferStage,
 };
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::color::*;
 use crate::components::context_menu::ContextMenuController;

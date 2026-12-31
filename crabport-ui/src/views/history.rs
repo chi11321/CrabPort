@@ -32,7 +32,7 @@ use gpui::*;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::transition::Transition;
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crabport_core::credential::HostKind;
 use crabport_core::store::{ConnectionEvent, ConnectionStatus};

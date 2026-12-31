@@ -1,6 +1,6 @@
 use gpui::*;
 use gpui_component::input::InputState;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::components::form::text_field;
 use crate::components::tabs::{TabPane, Tabs};

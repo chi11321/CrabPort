@@ -513,6 +513,138 @@ pub struct RemoteMetrics {
     pub network: Option<NetworkStats>,
     pub cpu: Option<CpuStats>,
     pub disk: Option<DiskStats>,
+    /// Canonical OS / Linux distribution identifier (e.g. `"ubuntu"`,
+    /// `"debian"`, `"macos"`, `"windows"`, `"alpinelinux"`, `"openwrt"`),
+    /// probed once per connection and shared via `Arc<str>` for cheap clones.
+    pub os_id: Option<Arc<str>>,
+}
+
+/// Normalize a `uname -s` line plus `/etc/os-release` lines into a canonical
+/// OS / Linux distribution slug matching bundled OS icons.
+pub fn detect_os_id_from_probe(uname_s: &str, os_release: &str) -> Option<&'static str> {
+    let uname = uname_s.trim().to_ascii_lowercase();
+    if uname.contains("darwin") {
+        return Some("macos");
+    }
+    if uname.contains("freebsd") {
+        return Some("freebsd");
+    }
+    if uname.contains("openbsd") {
+        return Some("openbsd");
+    }
+    if uname.contains("mingw") || uname.contains("msys") || uname.contains("cygwin") || uname.contains("windows") {
+        return Some("windows");
+    }
+
+    let mut id = String::new();
+    let mut id_like = String::new();
+    let mut name = String::new();
+    for raw_line in os_release.lines() {
+        let line = raw_line.trim();
+        if let Some(val) = line.strip_prefix("ID=") {
+            id = val.trim_matches(['"', '\'', ' ']).to_ascii_lowercase();
+        } else if let Some(val) = line.strip_prefix("ID_LIKE=") {
+            id_like = val.trim_matches(['"', '\'', ' ']).to_ascii_lowercase();
+        } else if let Some(val) = line.strip_prefix("NAME=") {
+            name = val.trim_matches(['"', '\'', ' ']).to_ascii_lowercase();
+        }
+    }
+
+    let map_token = |tok: &str| -> Option<&'static str> {
+        match tok {
+            "ubuntu" => Some("ubuntu"),
+            "debian" => Some("debian"),
+            "centos" => Some("centos"),
+            "rocky" | "rockylinux" => Some("rockylinux"),
+            "almalinux" | "alma" => Some("almalinux"),
+            "fedora" => Some("fedora"),
+            "arch" | "archlinux" => Some("archlinux"),
+            "alpine" | "alpinelinux" => Some("alpinelinux"),
+            "rhel" | "redhat" => Some("redhat"),
+            "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" | "sles" | "suse" => {
+                Some("opensuse")
+            }
+            "kali" | "kalilinux" => Some("kalilinux"),
+            "nixos" => Some("nixos"),
+            "freebsd" => Some("freebsd"),
+            "openbsd" => Some("openbsd"),
+            "openwrt" | "immortalwrt" | "lede" => Some("openwrt"),
+            "raspbian" | "raspberrypi" => Some("raspberrypi"),
+            "manjaro" => Some("manjaro"),
+            "linuxmint" | "mint" => Some("linuxmint"),
+            "gentoo" => Some("gentoo"),
+            "ol" | "oracle" => Some("oracle"),
+            "amzn" | "amazon" => Some("amazon"),
+            _ => None,
+        }
+    };
+
+    if !id.is_empty()
+        && let Some(found) = map_token(id.as_str())
+    {
+        return Some(found);
+    }
+    for tok in id_like.split_whitespace() {
+        if let Some(found) = map_token(tok) {
+            return Some(found);
+        }
+    }
+    if name.contains("ubuntu") {
+        return Some("ubuntu");
+    }
+    if name.contains("debian") {
+        return Some("debian");
+    }
+    if name.contains("openwrt") || name.contains("immortalwrt") {
+        return Some("openwrt");
+    }
+    if name.contains("alpine") {
+        return Some("alpinelinux");
+    }
+    if name.contains("centos") {
+        return Some("centos");
+    }
+    if name.contains("rocky") {
+        return Some("rockylinux");
+    }
+    if name.contains("alma") {
+        return Some("almalinux");
+    }
+    if name.contains("fedora") {
+        return Some("fedora");
+    }
+    if name.contains("arch") {
+        return Some("archlinux");
+    }
+    if name.contains("red hat") {
+        return Some("redhat");
+    }
+    if name.contains("suse") {
+        return Some("opensuse");
+    }
+    if name.contains("amazon") {
+        return Some("amazon");
+    }
+    if uname.contains("linux") || !os_release.trim().is_empty() {
+        return Some("linux");
+    }
+    None
+}
+
+/// Detect the canonical OS slug for the local machine (fast, cached by callers).
+pub fn detect_local_os_id() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "freebsd") {
+        "freebsd"
+    } else if cfg!(target_os = "openbsd") {
+        "openbsd"
+    } else {
+        let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        detect_os_id_from_probe("Linux", &os_release).unwrap_or("linux")
+    }
 }
 
 pub trait CrabPortMonitor: Send + Sync {

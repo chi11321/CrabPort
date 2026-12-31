@@ -15,7 +15,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 # does its own crypto.
 tokio-rustls = "0.26"
 rustls-pki-types = "1"
-rustls-platform-verifier = "0.5"
+rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
 # Async runtime for loopback proxy-handshake tests.

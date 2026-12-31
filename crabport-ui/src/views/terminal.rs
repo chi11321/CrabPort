@@ -29,7 +29,7 @@ use crabport_terminal::terminal::{
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use parking_lot::Mutex;
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app::{
     CrabPortTab, TerminalDecreaseFont, TerminalIncreaseFont, TerminalResetFont, TerminalShiftTab,
@@ -187,6 +187,14 @@ pub struct TerminalView {
     /// `None` for local terminals (their history is in-memory only, not
     /// persisted, and they have no host to filter tunnels by).
     host_id: Option<i64>,
+    /// Last known OS/distro slug for this host — seeded from the SQLite
+    /// `hosts.os_id` cache on tab open and refreshed automatically when the
+    /// live backend monitor reports a detected OS on connect.
+    cached_os_id: Option<Arc<str>>,
+    /// Fired when a live connection detects an OS slug that differs from the
+    /// cached value so `CrabportApp` can update its in-memory host list and
+    /// repaint Home cards / Tab bar.
+    on_os_detected: Option<Rc<dyn Fn(i64, String, &mut App)>>,
     count: u64,
     ssh_info: Option<SshConnectionInfo>,
     telnet_info: Option<TelnetConnectionInfo>,
@@ -727,6 +735,8 @@ impl TerminalView {
             serial_info,
             on_backend_closed: None,
             on_connection_result: None,
+            cached_os_id: None,
+            on_os_detected: None,
             on_focused: None,
             on_split_request: None,
             on_close_request: None,
@@ -1042,6 +1052,20 @@ impl TerminalView {
                         return;
                     }
                     if let Some(m) = this.session.monitor() {
+                        if let Some(live_os) = m.metrics().os_id
+                            && this.cached_os_id.as_deref() != Some(live_os.as_ref())
+                        {
+                            this.cached_os_id = Some(live_os.clone());
+                            if let Some(hid) = this.host_id {
+                                let _ = crate::app_state::AppState::store(cx)
+                                    .lock()
+                                    .update_host_os_id(hid, &live_os);
+                                if let Some(cb) = this.on_os_detected.clone() {
+                                    cb(hid, live_os.to_string(), cx);
+                                }
+                            }
+                            cx.notify();
+                        }
                         let new_status = m.status();
                         let mut ov = this.overlay.lock();
                         if new_status != ov.status {
@@ -1171,51 +1195,30 @@ impl TerminalView {
         }
     }
 
-    /// Spawn the ~120 Hz frame pump: notifies the entity at most ~120
-    /// times a second and only when the dirty flag is set, advances the
-    /// connecting spinner's rotation, and keeps repainting while overlay
-    /// log rows are mid-fade-in. Constructor-only — see
-    /// [`Self::spawn_backend_listeners`] for why `reconnect` must not
-    /// spawn another pump. The loop exits when the entity is dropped.
+    /// Spawn the background dirty-flag pump: folds non-GPUI dirty flags
+    /// (`ov.dirty` from SSH verifier threads and `needs_repaint` from
+    /// selection/backend paths) into `cx.notify()`. All UI animations on the
+    /// connection overlay (signal beacon, comet rail, log row reveals, and
+    /// overlay fade-out) drive themselves natively via
+    /// `window.request_animation_frame()`. Constructor-only — see
+    /// [`Self::spawn_backend_listeners`] for why `reconnect` must not spawn
+    /// another pump. The loop exits when the entity is dropped.
     fn spawn_frame_pump(
         overlay: &SharedOverlayState,
         needs_repaint: &Arc<AtomicBool>,
         in_background: &Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
-        // Frame pump: at most ~120Hz, notify only when dirty.
         let dirty_pump = needs_repaint.clone();
         let bg_pump = in_background.clone();
         let overlay_dirty_pump = overlay.clone();
         let pump_entity = cx.entity().downgrade();
         cx.spawn(async move |_this, cx| {
-            // One full revolution per ~1.4s feels calm and unhurried on the
-            // SSH connecting screen. At 120Hz that's ~2π/168 rad per tick,
-            // encoded as milliradians to keep the atomic integer-friendly.
-            const TWO_PI_MRAD: u32 = (std::f32::consts::TAU * 1000.0) as u32;
-            const TICKS_PER_REV: u32 = 168;
-            const STEP_MRAD: u32 = TWO_PI_MRAD / TICKS_PER_REV;
-            // Log row fade-in duration. Must match `LOG_ROW_FADE_IN` in
-            // `connection_overlay::render_connection_overlay` (with a little
-            // slack) so the repaint loop keeps ticking for the full transition.
-            const LOG_FADE_MS: u128 = 460;
-            // The 120 Hz cadence exists for animations (the spinner, log
-            // fades). Once nothing is animating the pump drops to a slow tick:
-            // it no longer needs to catch anything quickly, because every
-            // path that dirties the view calls `cx.notify()` itself (terminal
-            // data through the wakeup listener below, input handlers on the
-            // spot). Polling at full speed while idle cost every open tab 120
-            // task wakeups and overlay locks per second, forever.
-            const ANIM_TICK: std::time::Duration = std::time::Duration::from_micros(8333);
             const IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
             const BACKGROUND_TICK: std::time::Duration = std::time::Duration::from_millis(500);
-            let mut fast_tick = true;
             loop {
-                let is_bg = bg_pump.load(Ordering::Relaxed);
-                let tick = if is_bg {
+                let tick = if bg_pump.load(Ordering::Relaxed) {
                     BACKGROUND_TICK
-                } else if fast_tick {
-                    ANIM_TICK
                 } else {
                     IDLE_TICK
                 };
@@ -1233,35 +1236,7 @@ impl TerminalView {
                 if ov.dirty.swap(false, Ordering::AcqRel) {
                     dirty_pump.store(true, Ordering::Release);
                 }
-                // While the connecting spinner is on screen, advance its
-                // rotation and keep the view dirty so it repaints every
-                // tick for a smooth spin.
-                let spin = !ov.hidden
-                    && ov.status == RemoteStatus::Connecting
-                    && ov.pending_host_key.is_none();
-                // Also keep repainting while any log row is still
-                // mid-fade-in, so each entry's gpui-animation transition
-                // actually plays out (without this, only the last row of a
-                // batch gets visible animation because earlier rows' redraws
-                // stop before their transition finishes).
-                let now = std::time::Instant::now();
-                let logs_animating = ov
-                    .logs
-                    .iter()
-                    .any(|e| now.duration_since(e.added_at).as_millis() < LOG_FADE_MS);
-                let fading_out = ov.is_fading_out();
-                let spinner_rotation = ov.spinner_rotation.clone();
                 drop(ov);
-                if spin {
-                    let prev = spinner_rotation.load(Ordering::Relaxed);
-                    let next = prev.wrapping_add(STEP_MRAD) % TWO_PI_MRAD;
-                    spinner_rotation.store(next, Ordering::Relaxed);
-                    dirty_pump.store(true, Ordering::Release);
-                }
-                if logs_animating || fading_out {
-                    dirty_pump.store(true, Ordering::Release);
-                }
-                fast_tick = spin || logs_animating || fading_out;
                 if dirty_pump.swap(false, Ordering::AcqRel) {
                     if pump_entity.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
@@ -1956,6 +1931,28 @@ impl TerminalView {
         self.tunnel_source.clone()
     }
 
+    /// Canonical OS / Linux distribution slug detected for this terminal
+    /// session (`"ubuntu"`, `"debian"`, `"macos"`, `"windows"`, `"openwrt"`, …).
+    /// Prefers the live monitor's detected value and falls back to the cached
+    /// DB value seeded at tab creation so the icon renders immediately while
+    /// connecting.
+    pub fn detected_os_id(&self) -> Option<Arc<str>> {
+        self.session
+            .monitor()
+            .and_then(|m| m.metrics().os_id)
+            .or_else(|| self.cached_os_id.clone())
+    }
+
+    pub fn set_cached_os_id(&mut self, os_id: Option<String>) {
+        self.cached_os_id = os_id
+            .filter(|s| !s.trim().is_empty())
+            .map(Arc::<str>::from);
+    }
+
+    pub fn set_on_os_detected(&mut self, cb: impl Fn(i64, String, &mut App) + 'static) {
+        self.on_os_detected = Some(Rc::new(cb));
+    }
+
     /// Cx-free handles into this session, snapshotted for work that must run
     /// off the UI thread (the AI agent's tools — see
     /// [`crate::views::panel::ai`]).
@@ -2441,10 +2438,11 @@ impl TerminalView {
         self.blocks.clear_output_selection();
         self.blocks.engine.reset_history_cursor();
 
-        // Typing `/agent ` promotes directly into pinned Agent mode (fixed
-        // `/agent` badge on the left of the input + animated model/context bar).
+        // Typing `/agent ` (exact `/agent` token followed by whitespace)
+        // promotes directly into pinned Agent mode; `/agent1` or bare `/agent`
+        // without trailing space never triggers it.
         if !self.blocks.agent_mode
-            && let Some(rest) = text.trim_start().strip_prefix("/agent ")
+            && let Some(rest) = blocks::strip_agent_trigger(&text)
         {
             let rest_owned = rest.to_string();
             let end = rest_owned.len();
@@ -2571,7 +2569,7 @@ impl TerminalView {
         // into the single active Agent block until the user exits Agent mode.
         if self.blocks.agent_mode {
             let trimmed = cmd.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() && self.blocks.agent_attached_files.is_empty() {
                 if let Some(agent_ent) = self
                     .blocks
                     .active_agent_block_id
@@ -2594,10 +2592,11 @@ impl TerminalView {
             });
             self.syncing_blocks_draft = false;
 
-            let prompt = match blocks::parse_slash_command(trimmed) {
+            let raw_prompt = match blocks::parse_slash_command(trimmed) {
                 Some(blocks::BlockSlashCommand::Agent { prompt }) => prompt,
                 None => trimmed.to_string(),
             };
+            let prompt = self.blocks.agent_attached_files.take_as_markdown(&raw_prompt);
             if !prompt.trim().is_empty() {
                 self.send_blocks_agent_prompt(prompt, cx);
             }
@@ -2605,7 +2604,7 @@ impl TerminalView {
             return;
         }
 
-        if cmd.trim().is_empty() {
+        if cmd.trim().is_empty() && self.blocks.agent_attached_files.is_empty() {
             return;
         }
         self.blocks.completion.reset();
@@ -2628,8 +2627,9 @@ impl TerminalView {
                 match slash_cmd {
                     blocks::BlockSlashCommand::Agent { prompt } => {
                         self.blocks.enter_agent_mode();
-                        if !prompt.trim().is_empty() {
-                            self.send_blocks_agent_prompt(prompt, cx);
+                        let combined = self.blocks.agent_attached_files.take_as_markdown(&prompt);
+                        if !combined.trim().is_empty() {
+                            self.send_blocks_agent_prompt(combined, cx);
                         }
                     }
                 }
@@ -2638,6 +2638,53 @@ impl TerminalView {
             return;
         }
         self.run_blocks_command(&cmd, cx);
+    }
+
+    /// Exit Blocks Agent mode and convert any attached file badges back into
+    /// shell-quoted filesystem paths in the composer input box.
+    fn exit_blocks_agent_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let attached = self.blocks.agent_attached_files.take_all();
+        self.blocks.exit_agent_mode();
+        self.restore_agent_files_into_input(attached, window, cx);
+        blocks::focus_blocks_input(&mut self.blocks, window, cx);
+    }
+
+    /// Convert local file badges back into shell-quoted paths inside the
+    /// Blocks composer input (used whenever leaving Agent mode).
+    fn restore_agent_files_into_input(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(input_state) = self.blocks.input_state.clone() else {
+            return;
+        };
+        let formatted = crate::clipboard::format_paths_for_paste(
+            &paths,
+            crate::clipboard::PasteContext::Shell,
+        );
+        if formatted.is_empty() {
+            return;
+        }
+        self.syncing_blocks_draft = true;
+        input_state.update(cx, |state, cx| {
+            let cur = state.value().to_string();
+            let next = if cur.is_empty() {
+                formatted
+            } else if cur.ends_with([' ', '\t', '\n']) {
+                format!("{cur}{formatted}")
+            } else {
+                format!("{cur} {formatted}")
+            };
+            let end = next.len();
+            state.set_value(next, window, cx);
+            state.set_selected_range(end..end, cx);
+        });
+        self.syncing_blocks_draft = false;
     }
 
     /// Build the wire payload & typed display chips for any terminal blocks
@@ -2750,7 +2797,19 @@ impl TerminalView {
             return;
         }
 
-        let header_cmd = format!("/agent {prompt}");
+        let (badges, clean_body) = crate::views::panel::ai::parse_local_file_links(&prompt);
+        let header_summary = if !clean_body.is_empty() {
+            clean_body
+        } else if !badges.is_empty() {
+            badges
+                .iter()
+                .map(|b| b.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            prompt.clone()
+        };
+        let header_cmd = format!("/agent {header_summary}");
         self.launch_inline_agent_block(header_cmd, prompt, wire_text, context_chips, cx);
     }
 
@@ -3039,7 +3098,7 @@ impl TerminalView {
     pub fn toggle_blocks_search_filter(&mut self, cx: &mut Context<Self>) {
         self.blocks_search_filter = !self.blocks_search_filter;
         if self.is_blocks_ui_active() {
-            self.recompute_matches();
+            self.recompute_matches(cx);
             self.blocks_search_active = if self.blocks_search_matches.is_empty() {
                 None
             } else {
@@ -3060,26 +3119,12 @@ impl TerminalView {
     }
 
     /// Resolve the block id that a Blocks-mode search should target: the
-    /// currently selected shell block, falling back to the latest shell block
-    /// (inline `/agent` blocks host their own interactive conversation view).
+    /// currently selected block (Shell OR Agent), falling back to the latest block.
     fn resolve_blocks_search_target(&self) -> Option<u64> {
-        let is_searchable = |b: &&blocks::CommandBlock| !self.blocks.agent_blocks.contains_key(&b.id);
         self.blocks
             .selected_block()
-            .filter(|id| {
-                self.blocks
-                    .blocks()
-                    .iter()
-                    .any(|b| b.id == *id && is_searchable(&b))
-            })
-            .or_else(|| {
-                self.blocks
-                    .blocks()
-                    .iter()
-                    .rev()
-                    .find(is_searchable)
-                    .map(|b| b.id)
-            })
+            .filter(|id| self.blocks.blocks().iter().any(|b| b.id == *id))
+            .or_else(|| self.blocks.blocks().last().map(|b| b.id))
     }
 
     /// Toggle the search overlay open/closed.
@@ -3126,7 +3171,12 @@ impl TerminalView {
             {
                 b.collapsed = false;
             }
-            self.blocks.scroll_to_block(target_id);
+            // Only scroll to the target block if it is currently off-screen;
+            // if the user is already reading partway down a tall block, keep
+            // their scroll position and let the sticky Ctrl+F bar pin at top.
+            if !self.blocks.is_block_visible_in_viewport(target_id) {
+                self.blocks.scroll_to_block(target_id);
+            }
         } else {
             self.blocks_search_block_id = None;
         }
@@ -3243,7 +3293,7 @@ impl TerminalView {
     /// Run the search for the current query and select the first match
     /// closest to the cursor.
     fn select_initial_match(&mut self, cx: &mut Context<Self>) {
-        self.recompute_matches();
+        self.recompute_matches(cx);
         if self.is_blocks_ui_active() {
             self.blocks_search_active = if self.blocks_search_matches.is_empty() {
                 None
@@ -3275,20 +3325,30 @@ impl TerminalView {
         self.select_initial_match(cx);
     }
 
-    fn current_blocks_sig(&self) -> (usize, u64) {
+    fn current_blocks_sig(&self, cx: &App) -> (usize, u64) {
         let len = self.blocks.blocks().len();
         let target_rev = self
             .blocks_search_block_id
-            .and_then(|id| self.blocks.blocks().iter().find(|b| b.id == id))
-            .map_or(0, |b| b.output_rev);
+            .map(|id| {
+                if let Some(agent_ent) = self.blocks.agent_blocks.get(&id) {
+                    agent_ent.read(cx).search_content_rev()
+                } else {
+                    self.blocks
+                        .blocks()
+                        .iter()
+                        .find(|b| b.id == id)
+                        .map_or(0, |b| b.output_rev)
+                }
+            })
+            .unwrap_or(0);
         (len, target_rev)
     }
 
     /// Re-run the search against the current terminal grid (or the single
-    /// targeted block in Blocks mode).
-    fn recompute_matches(&mut self) {
+    /// targeted block — Shell or Agent — in Blocks mode).
+    fn recompute_matches(&mut self, cx: &App) {
         if self.is_blocks_ui_active() {
-            self.blocks_search_sig = self.current_blocks_sig();
+            self.blocks_search_sig = self.current_blocks_sig(cx);
             if self.search_query.is_empty() {
                 self.blocks_search_matches.clear();
                 self.blocks_search_active = None;
@@ -3299,16 +3359,23 @@ impl TerminalView {
                 self.blocks_search_active = None;
                 return;
             };
-            let Some(target_block) = self.blocks.blocks().iter().find(|b| b.id == target_id) else {
+            if let Some(agent_ent) = self.blocks.agent_blocks.get(&target_id) {
+                self.blocks_search_matches = agent_ent
+                    .read(cx)
+                    .search_match_hits(&self.search_query, self.blocks_search_filter);
+            } else if let Some(target_block) =
+                self.blocks.blocks().iter().find(|b| b.id == target_id)
+            {
+                self.blocks_search_matches = blocks::compute_block_search_hits(
+                    std::slice::from_ref(target_block),
+                    &self.search_query,
+                    self.blocks_search_filter,
+                );
+            } else {
                 self.blocks_search_matches.clear();
                 self.blocks_search_active = None;
                 return;
-            };
-            self.blocks_search_matches = blocks::compute_block_search_hits(
-                std::slice::from_ref(target_block),
-                &self.search_query,
-                self.blocks_search_filter,
-            );
+            }
             if let Some(idx) = self.blocks_search_active
                 && idx >= self.blocks_search_matches.len()
             {
@@ -3409,8 +3476,14 @@ impl TerminalView {
                 {
                     b.collapsed = false;
                 }
-                self.blocks
-                    .scroll_to_block_line(hit.block_id, Some(hit.display_line_idx));
+                if self.blocks.agent_blocks.contains_key(&hit.block_id) {
+                    if !self.blocks.is_block_visible_in_viewport(hit.block_id) {
+                        self.blocks.scroll_to_block(hit.block_id);
+                    }
+                } else {
+                    self.blocks
+                        .scroll_to_block_line(hit.block_id, Some(hit.display_line_idx));
+                }
             }
             cx.notify();
             return;
@@ -3653,7 +3726,6 @@ impl Render for TerminalView {
             Vec::new()
         };
         let current_status = ov.status;
-        let spinner_rotation_mrad = ov.spinner_rotation.load(Ordering::Relaxed);
         drop(ov);
 
         // Blocks Block Mode: when enabled in config and no full-screen TUI
@@ -3807,6 +3879,14 @@ impl Render for TerminalView {
                         move |block_id, cx| {
                             ent.update(cx, |this, cx| {
                                 this.notify_pane_focused(cx);
+                                if this
+                                    .blocks
+                                    .output_selection
+                                    .as_ref()
+                                    .is_some_and(|s| s.block_id != block_id)
+                                {
+                                    this.blocks.clear_output_selection();
+                                }
                                 this.blocks.set_selected_block(Some(block_id));
                                 cx.notify();
                             });
@@ -4053,11 +4133,11 @@ impl Render for TerminalView {
                         move |window, cx| {
                             ent.update(cx, |this, cx| {
                                 if this.blocks.agent_mode {
-                                    this.blocks.exit_agent_mode();
+                                    this.exit_blocks_agent_mode(window, cx);
                                 } else {
                                     this.blocks.enter_agent_mode();
+                                    blocks::focus_blocks_input(&mut this.blocks, window, cx);
                                 }
-                                blocks::focus_blocks_input(&mut this.blocks, window, cx);
                                 cx.notify();
                             });
                         }
@@ -4152,17 +4232,46 @@ impl Render for TerminalView {
                             }
                         }
                     }),
+                    on_add_agent_files: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |paths, _window, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.blocks.agent_attached_files.add(paths) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_remove_agent_file: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |path, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.blocks.agent_attached_files.remove(&path) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_pick_agent_files: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |_window, cx| {
+                            let weak = ent.downgrade();
+                            crate::views::panel::ai::pick_local_files(cx, move |paths, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.blocks.agent_attached_files.add(paths) {
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    }),
                 };
 
                 // Initialize model search input & lazily fetch `/models` once
                 // per configured provider whenever Agent controls are visible
-                // (typing `/agent`, in Agent mode, or context blocks attached).
+                // (in Agent mode, after `/agent `, or context blocks attached).
                 let show_agent_bar = self.blocks.agent_mode
-                    || input_state
-                        .read(cx)
-                        .value()
-                        .trim_start()
-                        .starts_with("/agent")
+                    || blocks::strip_agent_trigger(input_state.read(cx).value().as_ref()).is_some()
                     || !self.blocks.agent_context_block_ids.is_empty();
                 if show_agent_bar {
                     blocks::ensure_blocks_model_search(&mut self.blocks, _window, cx);
@@ -4207,9 +4316,9 @@ impl Render for TerminalView {
 
                 if self.search_visible
                     && !self.search_query.is_empty()
-                    && self.current_blocks_sig() != self.blocks_search_sig
+                    && self.current_blocks_sig(cx) != self.blocks_search_sig
                 {
-                    self.recompute_matches();
+                    self.recompute_matches(cx);
                 }
 
                 let active_hit = self
@@ -4227,9 +4336,30 @@ impl Render for TerminalView {
                     blocks::BlocksSearchState::default()
                 };
 
+                // Sync active search state into inline Agent blocks so Ctrl+F
+                // highlights, filters, and reserves top spacing inside Agent
+                // blocks just like Shell blocks.
+                for (&bid, agent_ent) in &self.blocks.agent_blocks {
+                    let is_target = self.search_visible && self.blocks_search_block_id == Some(bid);
+                    let next_search = if is_target {
+                        block_agent::AgentSearchState {
+                            bar_open: true,
+                            query: self.search_query.clone(),
+                            filter_only: self.blocks_search_filter,
+                            active_occ: active_hit.filter(|(b, _)| *b == bid).map(|(_, o)| o),
+                        }
+                    } else {
+                        block_agent::AgentSearchState::default()
+                    };
+                    agent_ent.update(cx, |v, cx| v.set_search_state(next_search, cx));
+                }
+
+                // Keep the Blocks search bar mounted (with a stable ID per pane)
+                // once `search_state` exists so closing smoothly animates its
+                // height & opacity down to 0 instead of vanishing abruptly.
+                let blocks_search_visible =
+                    blocks_ui_active && self.search_visible && self.blocks_search_block_id.is_some();
                 let blocks_search_bar = if blocks_ui_active
-                    && self.search_visible
-                    && let Some(target_id) = self.blocks_search_block_id
                     && let Some(state) = &self.search_state
                 {
                     let ent_filter = entity_for_blocks.clone();
@@ -4244,9 +4374,9 @@ impl Render for TerminalView {
                     });
                     Some(
                         search::render_search_bar(
-                            format!("block-search-{}-{}", self.count, target_id),
+                            format!("block-search-{}", self.count),
                             state,
-                            true,
+                            blocks_search_visible,
                             self.blocks_search_active,
                             self.blocks_search_matches.len(),
                             filter_toggle,
@@ -4266,6 +4396,7 @@ impl Render for TerminalView {
                 let blocks_focused = input_state.read(cx).focus_handle(cx).is_focused(_window);
                 let top_pad = px(self.blocks.sample_top_pad(_window));
                 let pane_active = !self.multi_pane || self.pane_active;
+                let detected_os = self.detected_os_id();
                 let blocks_body = blocks::render_blocks_view(
                     self.count,
                     &mut self.blocks,
@@ -4282,6 +4413,7 @@ impl Render for TerminalView {
                     top_pad,
                     &cwd_label,
                     &host_label,
+                    detected_os.as_deref(),
                     font_size,
                     self.tooltip.clone(),
                     callbacks,
@@ -4425,8 +4557,7 @@ impl Render for TerminalView {
                             cx.notify();
                             cx.stop_propagation();
                         } else if this.blocks.agent_mode {
-                            this.blocks.exit_agent_mode();
-                            blocks::focus_blocks_input(&mut this.blocks, _window, cx);
+                            this.exit_blocks_agent_mode(_window, cx);
                             cx.notify();
                             cx.stop_propagation();
                         }
@@ -5499,7 +5630,6 @@ impl Render for TerminalView {
                     current_status,
                     &log_entries,
                     self.count,
-                    spinner_rotation_mrad,
                     Some(on_reconnect),
                 ))
             })

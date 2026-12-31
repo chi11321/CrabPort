@@ -19,7 +19,7 @@ impl Store {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id, name, host, port, username, credential_id, kind, last_login, favorite, proxy_id, group_id, startup_command, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control, jump_host_id FROM hosts ORDER BY favorite DESC, last_login DESC, id",
+                "SELECT id, name, host, port, username, credential_id, kind, last_login, favorite, proxy_id, group_id, startup_command, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control, jump_host_id, os_id FROM hosts ORDER BY favorite DESC, last_login DESC, id",
             )
             .map_err(|e| StoreError::Db(e.to_string()))?;
 
@@ -37,6 +37,8 @@ impl Store {
                 let serial_stop_bits: Option<i64> = row.get(15)?;
                 let serial_flow_control: Option<String> = row.get(16)?;
                 let jump_host_id: Option<i64> = row.get(17)?;
+                let os_id_raw: String = row.get::<_, Option<String>>(18)?.unwrap_or_default();
+                let os_id = (!os_id_raw.trim().is_empty()).then_some(os_id_raw);
                 Ok(HostEntry {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -56,6 +58,7 @@ impl Store {
                     serial_stop_bits: serial_stop_bits.map(|v| v as u8),
                     serial_flow_control,
                     jump_host_id,
+                    os_id,
                 })
             })
             .map_err(|e| StoreError::Db(e.to_string()))?;
@@ -70,7 +73,7 @@ impl Store {
     pub fn add_host(&self, host: &HostEntry) -> Result<i64, StoreError> {
         self.db
             .execute(
-                "INSERT INTO hosts (name, host, port, username, credential_id, kind, last_login, favorite, proxy_id, group_id, startup_command, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control, jump_host_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                "INSERT INTO hosts (name, host, port, username, credential_id, kind, last_login, favorite, proxy_id, group_id, startup_command, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control, jump_host_id, os_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     host.name,
                     host.host,
@@ -89,6 +92,7 @@ impl Store {
                     host.serial_stop_bits.map(|v| v as i64),
                     host.serial_flow_control,
                     host.jump_host_id,
+                    host.os_id.as_deref().unwrap_or(""),
                 ],
             )
             .map_err(|e| StoreError::Db(e.to_string()))?;
@@ -105,7 +109,7 @@ impl Store {
     pub fn update_host(&self, host: &HostEntry) -> Result<(), StoreError> {
         self.db
             .execute(
-                "UPDATE hosts SET name=?1, host=?2, port=?3, username=?4, credential_id=?5, kind=?6, last_login=?7, favorite=?8, proxy_id=?9, group_id=?10, startup_command=?11, serial_baud_rate=?12, serial_data_bits=?13, serial_parity=?14, serial_stop_bits=?15, serial_flow_control=?16, jump_host_id=?17 WHERE id=?18",
+                "UPDATE hosts SET name=?1, host=?2, port=?3, username=?4, credential_id=?5, kind=?6, last_login=?7, favorite=?8, proxy_id=?9, group_id=?10, startup_command=?11, serial_baud_rate=?12, serial_data_bits=?13, serial_parity=?14, serial_stop_bits=?15, serial_flow_control=?16, jump_host_id=?17, os_id=COALESCE(NULLIF(?18, ''), os_id) WHERE id=?19",
                 params![
                     host.name,
                     host.host,
@@ -124,6 +128,7 @@ impl Store {
                     host.serial_stop_bits.map(|v| v as i64),
                     host.serial_flow_control,
                     host.jump_host_id,
+                    host.os_id.as_deref().unwrap_or(""),
                     host.id,
                 ],
             )
@@ -135,7 +140,7 @@ impl Store {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id, name, host, port, username, credential_id, kind, last_login, favorite, proxy_id, group_id, startup_command, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control, jump_host_id FROM hosts WHERE id=?1",
+                "SELECT id, name, host, port, username, credential_id, kind, last_login, favorite, proxy_id, group_id, startup_command, serial_baud_rate, serial_data_bits, serial_parity, serial_stop_bits, serial_flow_control, jump_host_id, os_id FROM hosts WHERE id=?1",
             )
             .map_err(|e| StoreError::Db(e.to_string()))?;
 
@@ -152,6 +157,8 @@ impl Store {
             let serial_stop_bits: Option<i64> = row.get(15)?;
             let serial_flow_control: Option<String> = row.get(16)?;
             let jump_host_id: Option<i64> = row.get(17)?;
+            let os_id_raw: String = row.get::<_, Option<String>>(18)?.unwrap_or_default();
+            let os_id = (!os_id_raw.trim().is_empty()).then_some(os_id_raw);
             Ok(HostEntry {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -171,6 +178,7 @@ impl Store {
                 serial_stop_bits: serial_stop_bits.map(|v| v as u8),
                 serial_flow_control,
                 jump_host_id,
+                os_id,
             })
         })
         .optional()
@@ -180,6 +188,19 @@ impl Store {
     // -------------------------------------------------------------------
     // Host login / favorite helpers
     // -------------------------------------------------------------------
+
+    /// Persist the cached OS / Linux distribution slug detected for a host
+    /// (`"ubuntu"`, `"debian"`, `"openwrt"`, …) so Home cards, tabs, and
+    /// quick-switchers can render its OS icon immediately on future startups.
+    pub fn update_host_os_id(&self, id: i64, os_id: &str) -> Result<(), StoreError> {
+        self.db
+            .execute(
+                "UPDATE hosts SET os_id = ?1 WHERE id = ?2",
+                params![os_id, id],
+            )
+            .map_err(|e| StoreError::Db(e.to_string()))?;
+        Ok(())
+    }
 
     /// Update the last_login timestamp for a host to the current time (unix epoch seconds).
     pub fn touch_host_login(&self, id: i64) -> Result<(), StoreError> {

@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{InputState, TextareaState};
-use rust_i18n::t;
+use crabport_core::t;
 
 use crate::app::CrabportApp;
 use crate::color::*;
