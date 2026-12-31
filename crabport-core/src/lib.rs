@@ -6,3 +6,4 @@ pub mod keybind;
 pub mod log;
 pub mod ssh_import;
 pub mod store;
+pub mod sync;

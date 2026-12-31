@@ -1199,6 +1199,41 @@ impl Default for BlocksConfig {
     }
 }
 
+/// S3-compatible configuration sync settings, stored under `[sync]` in
+/// `config.toml`. Sensitive values (`s3_secret_key` and `sync_passphrase`)
+/// are NOT written here — they are encrypted at rest in `crabport.db`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SyncConfig {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub object_key: String,
+    pub access_key_id: String,
+    /// Use path-style URLs (`https://endpoint/bucket/key`). Recommended for
+    /// MinIO, Cloudflare R2, and self-hosted S3; turn off for virtual-hosted
+    /// endpoints such as Aliyun OSS / Tencent COS.
+    pub path_style: bool,
+    /// Automatically check and sync on startup when enabled and configured.
+    pub auto_sync_on_startup: bool,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            region: "auto".to_string(),
+            bucket: String::new(),
+            object_key: "crabport/sync-snapshot.enc".to_string(),
+            access_key_id: String::new(),
+            path_style: true,
+            auto_sync_on_startup: false,
+        }
+    }
+}
+
 /// Top-level config root, serialized to `config.toml` and reachable via the
 /// [`CONFIG`] `LazyLock`.
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -1217,6 +1252,10 @@ pub struct CrabPortConfig {
     /// Blocks command-block mode settings, stored under `[blocks]`.
     #[serde(default, alias = "warp")]
     pub blocks: BlocksConfig,
+
+    /// S3-compatible cloud sync settings, stored under `[sync]`.
+    #[serde(default)]
+    pub sync: SyncConfig,
 }
 
 // ---------------------------------------------------------------------------

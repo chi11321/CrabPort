@@ -34,9 +34,14 @@ mod migrations;
 mod proxies;
 mod snippets;
 mod ssh_import;
+mod sync_store;
 mod tunnels;
 
 pub use history::{ConnectionEvent, ConnectionStatus};
+pub use sync_store::{
+    META_DEVICE_ID, META_LAST_ETAG, META_LAST_HASH, META_LAST_SYNCED_AT, SECRET_S3_ACCESS_SECRET,
+    SECRET_SYNC_PASSPHRASE,
+};
 #[cfg(test)]
 mod tests;
 
