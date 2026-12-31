@@ -187,6 +187,14 @@ pub struct TerminalView {
     /// `None` for local terminals (their history is in-memory only, not
     /// persisted, and they have no host to filter tunnels by).
     host_id: Option<i64>,
+    /// Last known OS/distro slug for this host — seeded from the SQLite
+    /// `hosts.os_id` cache on tab open and refreshed automatically when the
+    /// live backend monitor reports a detected OS on connect.
+    cached_os_id: Option<Arc<str>>,
+    /// Fired when a live connection detects an OS slug that differs from the
+    /// cached value so `CrabportApp` can update its in-memory host list and
+    /// repaint Home cards / Tab bar.
+    on_os_detected: Option<Rc<dyn Fn(i64, String, &mut App)>>,
     count: u64,
     ssh_info: Option<SshConnectionInfo>,
     telnet_info: Option<TelnetConnectionInfo>,
@@ -727,6 +735,8 @@ impl TerminalView {
             serial_info,
             on_backend_closed: None,
             on_connection_result: None,
+            cached_os_id: None,
+            on_os_detected: None,
             on_focused: None,
             on_split_request: None,
             on_close_request: None,
@@ -1042,6 +1052,20 @@ impl TerminalView {
                         return;
                     }
                     if let Some(m) = this.session.monitor() {
+                        if let Some(live_os) = m.metrics().os_id
+                            && this.cached_os_id.as_deref() != Some(live_os.as_ref())
+                        {
+                            this.cached_os_id = Some(live_os.clone());
+                            if let Some(hid) = this.host_id {
+                                let _ = crate::app_state::AppState::store(cx)
+                                    .lock()
+                                    .update_host_os_id(hid, &live_os);
+                                if let Some(cb) = this.on_os_detected.clone() {
+                                    cb(hid, live_os.to_string(), cx);
+                                }
+                            }
+                            cx.notify();
+                        }
                         let new_status = m.status();
                         let mut ov = this.overlay.lock();
                         if new_status != ov.status {
@@ -1956,6 +1980,28 @@ impl TerminalView {
         self.tunnel_source.clone()
     }
 
+    /// Canonical OS / Linux distribution slug detected for this terminal
+    /// session (`"ubuntu"`, `"debian"`, `"macos"`, `"windows"`, `"openwrt"`, …).
+    /// Prefers the live monitor's detected value and falls back to the cached
+    /// DB value seeded at tab creation so the icon renders immediately while
+    /// connecting.
+    pub fn detected_os_id(&self) -> Option<Arc<str>> {
+        self.session
+            .monitor()
+            .and_then(|m| m.metrics().os_id)
+            .or_else(|| self.cached_os_id.clone())
+    }
+
+    pub fn set_cached_os_id(&mut self, os_id: Option<String>) {
+        self.cached_os_id = os_id
+            .filter(|s| !s.trim().is_empty())
+            .map(Arc::<str>::from);
+    }
+
+    pub fn set_on_os_detected(&mut self, cb: impl Fn(i64, String, &mut App) + 'static) {
+        self.on_os_detected = Some(Rc::new(cb));
+    }
+
     /// Cx-free handles into this session, snapshotted for work that must run
     /// off the UI thread (the AI agent's tools — see
     /// [`crate::views::panel::ai`]).
@@ -2572,7 +2618,7 @@ impl TerminalView {
         // into the single active Agent block until the user exits Agent mode.
         if self.blocks.agent_mode {
             let trimmed = cmd.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() && self.blocks.agent_attached_files.is_empty() {
                 if let Some(agent_ent) = self
                     .blocks
                     .active_agent_block_id
@@ -2595,10 +2641,11 @@ impl TerminalView {
             });
             self.syncing_blocks_draft = false;
 
-            let prompt = match blocks::parse_slash_command(trimmed) {
+            let raw_prompt = match blocks::parse_slash_command(trimmed) {
                 Some(blocks::BlockSlashCommand::Agent { prompt }) => prompt,
                 None => trimmed.to_string(),
             };
+            let prompt = self.blocks.agent_attached_files.take_as_markdown(&raw_prompt);
             if !prompt.trim().is_empty() {
                 self.send_blocks_agent_prompt(prompt, cx);
             }
@@ -2606,7 +2653,7 @@ impl TerminalView {
             return;
         }
 
-        if cmd.trim().is_empty() {
+        if cmd.trim().is_empty() && self.blocks.agent_attached_files.is_empty() {
             return;
         }
         self.blocks.completion.reset();
@@ -2629,8 +2676,9 @@ impl TerminalView {
                 match slash_cmd {
                     blocks::BlockSlashCommand::Agent { prompt } => {
                         self.blocks.enter_agent_mode();
-                        if !prompt.trim().is_empty() {
-                            self.send_blocks_agent_prompt(prompt, cx);
+                        let combined = self.blocks.agent_attached_files.take_as_markdown(&prompt);
+                        if !combined.trim().is_empty() {
+                            self.send_blocks_agent_prompt(combined, cx);
                         }
                     }
                 }
@@ -2639,6 +2687,53 @@ impl TerminalView {
             return;
         }
         self.run_blocks_command(&cmd, cx);
+    }
+
+    /// Exit Blocks Agent mode and convert any attached file badges back into
+    /// shell-quoted filesystem paths in the composer input box.
+    fn exit_blocks_agent_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let attached = self.blocks.agent_attached_files.take_all();
+        self.blocks.exit_agent_mode();
+        self.restore_agent_files_into_input(attached, window, cx);
+        blocks::focus_blocks_input(&mut self.blocks, window, cx);
+    }
+
+    /// Convert local file badges back into shell-quoted paths inside the
+    /// Blocks composer input (used whenever leaving Agent mode).
+    fn restore_agent_files_into_input(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(input_state) = self.blocks.input_state.clone() else {
+            return;
+        };
+        let formatted = crate::clipboard::format_paths_for_paste(
+            &paths,
+            crate::clipboard::PasteContext::Shell,
+        );
+        if formatted.is_empty() {
+            return;
+        }
+        self.syncing_blocks_draft = true;
+        input_state.update(cx, |state, cx| {
+            let cur = state.value().to_string();
+            let next = if cur.is_empty() {
+                formatted
+            } else if cur.ends_with([' ', '\t', '\n']) {
+                format!("{cur}{formatted}")
+            } else {
+                format!("{cur} {formatted}")
+            };
+            let end = next.len();
+            state.set_value(next, window, cx);
+            state.set_selected_range(end..end, cx);
+        });
+        self.syncing_blocks_draft = false;
     }
 
     /// Build the wire payload & typed display chips for any terminal blocks
@@ -2751,7 +2846,19 @@ impl TerminalView {
             return;
         }
 
-        let header_cmd = format!("/agent {prompt}");
+        let (badges, clean_body) = crate::views::panel::ai::parse_local_file_links(&prompt);
+        let header_summary = if !clean_body.is_empty() {
+            clean_body
+        } else if !badges.is_empty() {
+            badges
+                .iter()
+                .map(|b| b.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            prompt.clone()
+        };
+        let header_cmd = format!("/agent {header_summary}");
         self.launch_inline_agent_block(header_cmd, prompt, wire_text, context_chips, cx);
     }
 
@@ -4076,11 +4183,11 @@ impl Render for TerminalView {
                         move |window, cx| {
                             ent.update(cx, |this, cx| {
                                 if this.blocks.agent_mode {
-                                    this.blocks.exit_agent_mode();
+                                    this.exit_blocks_agent_mode(window, cx);
                                 } else {
                                     this.blocks.enter_agent_mode();
+                                    blocks::focus_blocks_input(&mut this.blocks, window, cx);
                                 }
-                                blocks::focus_blocks_input(&mut this.blocks, window, cx);
                                 cx.notify();
                             });
                         }
@@ -4173,6 +4280,39 @@ impl Render for TerminalView {
                             if let Some(agent_ent) = active_agent {
                                 agent_ent.update(cx, |v, cx| v.cancel_active_stream(cx));
                             }
+                        }
+                    }),
+                    on_add_agent_files: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |paths, _window, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.blocks.agent_attached_files.add(paths) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_remove_agent_file: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |path, cx| {
+                            ent.update(cx, |this, cx| {
+                                if this.blocks.agent_attached_files.remove(&path) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }),
+                    on_pick_agent_files: Rc::new({
+                        let ent = entity_for_blocks.clone();
+                        move |_window, cx| {
+                            let weak = ent.downgrade();
+                            crate::views::panel::ai::pick_local_files(cx, move |paths, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.blocks.agent_attached_files.add(paths) {
+                                        cx.notify();
+                                    }
+                                });
+                            });
                         }
                     }),
                 };
@@ -4306,6 +4446,7 @@ impl Render for TerminalView {
                 let blocks_focused = input_state.read(cx).focus_handle(cx).is_focused(_window);
                 let top_pad = px(self.blocks.sample_top_pad(_window));
                 let pane_active = !self.multi_pane || self.pane_active;
+                let detected_os = self.detected_os_id();
                 let blocks_body = blocks::render_blocks_view(
                     self.count,
                     &mut self.blocks,
@@ -4322,6 +4463,7 @@ impl Render for TerminalView {
                     top_pad,
                     &cwd_label,
                     &host_label,
+                    detected_os.as_deref(),
                     font_size,
                     self.tooltip.clone(),
                     callbacks,
@@ -4465,8 +4607,7 @@ impl Render for TerminalView {
                             cx.notify();
                             cx.stop_propagation();
                         } else if this.blocks.agent_mode {
-                            this.blocks.exit_agent_mode();
-                            blocks::focus_blocks_input(&mut this.blocks, _window, cx);
+                            this.exit_blocks_agent_mode(_window, cx);
                             cx.notify();
                             cx.stop_propagation();
                         }

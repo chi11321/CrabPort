@@ -270,6 +270,10 @@ pub fn attach_input_paste(
     })
 }
 
+/// Callback invoked when file path(s) (or a resolved image path) are pasted
+/// into a surface that renders attachments as interactive badges (e.g. AI panel).
+pub type FilePasteHandler = Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>;
+
 /// Attach CrabPort's file-path (and optional reserved image-path) paste
 /// interception to any `gpui-component` multi-line [`Textarea`].
 pub fn attach_textarea_paste(
@@ -278,7 +282,37 @@ pub fn attach_textarea_paste(
     context: PasteContext,
     image_resolver: Option<ImagePastePathResolver>,
 ) -> Textarea {
+    attach_textarea_paste_with_files(textarea, state, context, image_resolver, None)
+}
+
+/// Like [`attach_textarea_paste`], but when `on_files` is `Some`, pasted
+/// filesystem paths (and resolved clipboard images) are handed to `on_files`
+/// instead of being inserted as raw text into `TextareaState`.
+pub fn attach_textarea_paste_with_files(
+    textarea: Textarea,
+    state: Entity<TextareaState>,
+    context: PasteContext,
+    image_resolver: Option<ImagePastePathResolver>,
+    on_files: Option<FilePasteHandler>,
+) -> Textarea {
     textarea.on_paste(move |clipboard, window, cx| {
+        if let Some(ref cb) = on_files {
+            match extract_paste_payload(clipboard) {
+                Some(ClipboardPastePayload::FilePaths(paths)) if !paths.is_empty() => {
+                    cb(paths, window, cx);
+                    return true;
+                }
+                Some(ClipboardPastePayload::Image(img)) => {
+                    if let Some(resolver) = image_resolver.as_ref()
+                        && let Some(path) = resolver(&img, window, cx)
+                    {
+                        cb(vec![path], window, cx);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
         let Some(text) =
             resolve_special_paste_text(clipboard, context, image_resolver.as_ref(), window, cx)
         else {

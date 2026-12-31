@@ -630,6 +630,7 @@ impl CrabportApp {
                         } else {
                             None
                         },
+                        os_id: None,
                     };
                     tracing::info!(
                         "edit_host: on_connect — editing_proxy_id={:?}, resolved_entry.proxy_id={:?}",

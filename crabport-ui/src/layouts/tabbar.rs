@@ -553,6 +553,7 @@ fn render_animated_tab_slot(
     slot: &TabSlot,
     is_active: bool,
     is_drag_placeholder: bool,
+    tab_os_icon: Option<&'static str>,
     handle: &Entity<CrabportApp>,
     on_close: &Rc<dyn Fn(u64, &mut Window, &mut App) + 'static>,
     drop_ctx: &TabBarDropCtx,
@@ -615,10 +616,15 @@ fn render_animated_tab_slot(
             .tab()
             .selected(is_active)
             .icon(tab_icon)
+            .icon_size(px(14.0))
             .bg_selected(surface_active())
             .child(slot.title.clone())
             .h_8()
-            .w(px(base_w))
+            .w(px(base_w));
+        if let Some(os_path) = tab_os_icon {
+            btn = btn.color_icon(os_path);
+        }
+        let mut btn = btn
             .border_1()
             .border_color(if is_drag_placeholder {
                 input_border_focused()
@@ -978,10 +984,22 @@ impl RenderOnce for TabBarElement {
                 )
                 .children(display_slots.into_iter().map(|(slot, is_drag_placeholder)| {
                     let is_active = !slot.exiting && slot.id == active_tab_id;
+                    let is_synthetic_pane = (slot.id & DETACH_PREVIEW_ID_BIT) != 0;
+                    let tab_os_icon = if slot.kind == TabKind::Terminal && !is_synthetic_pane {
+                        handle
+                            .read(cx)
+                            .terminal_views
+                            .get(&slot.id)
+                            .and_then(|tv| tv.read(cx).detected_os_id())
+                            .and_then(|id| crate::icons::os_icon(&id))
+                    } else {
+                        None
+                    };
                     render_animated_tab_slot(
                         &slot,
                         is_active,
                         is_drag_placeholder,
+                        tab_os_icon,
                         &handle,
                         &on_close,
                         &drop_ctx,

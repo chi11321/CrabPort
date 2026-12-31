@@ -547,6 +547,10 @@ pub struct BlocksState {
     /// Ordered list of command block IDs selected in the bottom composer as
     /// explicit context for the next Agent prompt.
     pub agent_context_block_ids: Vec<u64>,
+    /// Local files attached or pasted while in Agent Mode (rendered via the
+    /// same `AttachedFilesState` helper as `AiPanel`; converted back to
+    /// shell-quoted paths in the input box upon exiting Agent Mode).
+    pub(crate) agent_attached_files: crate::views::panel::ai::AttachedFilesState,
     /// Whether the upward context-block selector popover above the composer is
     /// currently open.
     pub context_picker_open: bool,
@@ -660,6 +664,7 @@ impl BlocksState {
             placeholder_is_agent: false,
             active_agent_block_id: None,
             agent_context_block_ids: Vec::new(),
+            agent_attached_files: crate::views::panel::ai::AttachedFilesState::default(),
             context_picker_open: false,
             context_picker_filter: ContextBlockFilter::All,
             model_combo_open: false,
@@ -1330,6 +1335,9 @@ pub struct BlocksRenderCallbacks {
     pub on_toggle_model_combo: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_select_model: Rc<dyn Fn(String, String, &mut Window, &mut App)>,
     pub on_stop_agent: Rc<dyn Fn(&mut App)>,
+    pub on_add_agent_files: Rc<dyn Fn(Vec<std::path::PathBuf>, &mut Window, &mut App)>,
+    pub on_remove_agent_file: Rc<dyn Fn(std::path::PathBuf, &mut App)>,
+    pub on_pick_agent_files: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
 /// Ensure the bottom composer's model picker search input is initialized.
@@ -1430,6 +1438,7 @@ pub fn render_blocks_view(
     top_pad: Pixels,
     cwd_label: &str,
     host_label: &str,
+    os_id: Option<&str>,
     font_size: Pixels,
     tooltip: Option<Entity<TooltipController>>,
     callbacks: BlocksRenderCallbacks,
@@ -2082,6 +2091,9 @@ pub fn render_blocks_view(
     let on_clear_ctx = callbacks.on_clear_context_blocks.clone();
     let on_toggle_model_combo = callbacks.on_toggle_model_combo.clone();
     let on_select_model = callbacks.on_select_model.clone();
+    let on_add_agent_files = callbacks.on_add_agent_files.clone();
+    let on_remove_agent_file = callbacks.on_remove_agent_file.clone();
+    let on_pick_agent_files = callbacks.on_pick_agent_files.clone();
     let input_for_right = input_state.clone();
     let input_for_keys = input_state.clone();
     let comp_open_for_keys = !agent_mode
@@ -2155,19 +2167,31 @@ pub fn render_blocks_view(
             .map(|p| p.id.clone())
             .unwrap_or_default();
         let mut items: Vec<(String, String)> = Vec::new();
-        let mut labels: Vec<String> = Vec::new();
+        let mut labels: Vec<(String, Option<&'static str>)> = Vec::new();
         for entry in &ai_cfg.providers {
             let prefix = picker_prefix(entry);
             let mut pushed = false;
             if let Some(models) = blocks.models_by_provider.get(&entry.id) {
                 for model in models {
-                    labels.push(format!("{prefix}: {model}"));
+                    let icon = crate::icons::ai_model_icon(
+                        model,
+                        &entry.name,
+                        &entry.provider_type,
+                        &entry.base_url,
+                    );
+                    labels.push((format!("{prefix}: {model}"), icon));
                     items.push((entry.id.clone(), model.clone()));
                     pushed = true;
                 }
             }
             if !pushed && entry.id == active_id && !ai_cfg.model.trim().is_empty() {
-                labels.push(format!("{prefix}: {}", ai_cfg.model));
+                let icon = crate::icons::ai_model_icon(
+                    &ai_cfg.model,
+                    &entry.name,
+                    &entry.provider_type,
+                    &entry.base_url,
+                );
+                labels.push((format!("{prefix}: {}", ai_cfg.model), icon));
                 items.push((entry.id.clone(), ai_cfg.model.clone()));
             }
         }
@@ -2191,8 +2215,8 @@ pub fn render_blocks_view(
         if let Some(search_in) = blocks.model_combo_search.clone() {
             combo = combo.searchable(search_in);
         }
-        for label in &labels {
-            combo = combo.item(label.clone());
+        for (label, icon) in &labels {
+            combo = combo.item_with_color_icon(label.clone(), *icon);
         }
         let on_toggle_cb = on_toggle_model_combo.clone();
         let on_select_cb = on_select_model.clone();
@@ -2773,6 +2797,17 @@ pub fn render_blocks_view(
             None
         };
 
+    let attached_files_row = blocks.agent_attached_files.render_row(
+        &format!("blocks-agent-file-{pane_id}"),
+        agent_visual_active,
+        composer_inner_px,
+        on_remove_agent_file,
+        window,
+        cx,
+    );
+    let can_submit = !draft_text.trim().is_empty()
+        || (agent_visual_active && !blocks.agent_attached_files.is_empty());
+
     let stop_visible = has_running || active_agent_busy;
     let stop_rest_bg = rgba((term_red() << 8) | 0x24);
     let stop_hover_bg = rgba((term_red() << 8) | 0x3D);
@@ -2794,7 +2829,6 @@ pub fn render_blocks_view(
     } else {
         t!("terminal.blocks_run").to_string()
     };
-    let draft_empty = draft_text.trim().is_empty();
 
     let agent_btn_tooltip = tooltip.clone();
     let agent_btn_tooltip_click = tooltip.clone();
@@ -2926,11 +2960,22 @@ pub fn render_blocks_view(
                                                 .flex_shrink_0()
                                                 .overflow_hidden()
                                                 .child(
-                                                    svg()
-                                                        .path("icons/square-terminal.svg")
-                                                        .size(px(11.0))
-                                                        .flex_shrink_0()
-                                                        .text_color(rgb(text_muted())),
+                                                    if let Some(os_icon_path) =
+                                                        os_id.and_then(crate::icons::os_icon)
+                                                    {
+                                                        crate::icons::color_icon(
+                                                            os_icon_path,
+                                                            px(12.0),
+                                                        )
+                                                        .into_any_element()
+                                                    } else {
+                                                        svg()
+                                                            .path("icons/square-terminal.svg")
+                                                            .size(px(11.0))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgb(text_muted()))
+                                                            .into_any_element()
+                                                    },
                                                 )
                                         .child(
                                             div()
@@ -3189,6 +3234,8 @@ pub fn render_blocks_view(
                 })
                 // Removable pills for explicitly attached context blocks
                 .when_some(attached_chips_row, |el, row| el.child(row))
+                // Removable badges for local files attached/pasted in Agent mode
+                .when_some(attached_files_row, |el, row| el.child(row))
                 // Main command input row
                 .child(
                     div()
@@ -3554,19 +3601,38 @@ pub fn render_blocks_view(
                                 .min_w_0()
                                 .overflow_hidden()
                                 .when(!agent_mode, |el| el.font_family(mono_family.clone()))
-                                .child(crate::clipboard::attach_textarea_paste(
+                                .child(crate::clipboard::attach_textarea_paste_with_files(
                                     Textarea::new(input_state)
                                         .appearance(false)
                                         .bordered(false)
                                         .with_size(Size::Small),
                                     input_state.clone(),
-                                    if agent_mode || draft_starts_agent {
+                                    if agent_visual_active {
                                         crate::clipboard::PasteContext::AiChat
                                     } else {
                                         crate::clipboard::PasteContext::Shell
                                     },
                                     None,
+                                    agent_visual_active.then_some(on_add_agent_files),
                                 )),
+                        )
+                        .child(
+                            Reveal::new(
+                                ElementId::Name(format!("blocks-attach-rev-{pane_id}").into()),
+                                agent_visual_active,
+                            )
+                            .collapse_inline()
+                            .slide_x(px(4.0))
+                            .enter(duration_fast(), EASE_FLUID)
+                            .exit(duration_fast(), EASE_STANDARD)
+                            .child(block_action_icon(
+                                ElementId::Name(format!("blocks-attach-btn-{pane_id}").into()),
+                                "icons/paperclip.svg",
+                                AGENT_PINK,
+                                t!("ai_panel.attach_file").to_string(),
+                                tooltip.clone(),
+                                move |w, cx| on_pick_agent_files(w, cx),
+                            )),
                         )
                         .child({
                             let mut send_btn = Button::new(run_id)
@@ -3575,7 +3641,7 @@ pub fn render_blocks_view(
                                 .size_6()
                                 .flex_shrink_0()
                                 .centered(true)
-                                .disabled(draft_empty)
+                                .disabled(!can_submit)
                                 .on_hover(move |hovered, w, cx| {
                                     if let Some(t) = &run_tooltip {
                                         if *hovered {
@@ -3604,7 +3670,7 @@ pub fn render_blocks_view(
                                     .bg_selected((AGENT_PINK << 8) | 0xA8)
                                     .bg_disabled((AGENT_PINK << 8) | 0x33)
                                     .border_color((AGENT_PINK << 8) | 0xEE)
-                                    .icon_color(if draft_empty {
+                                    .icon_color(if !can_submit {
                                         (AGENT_PINK << 8) | 0x88
                                     } else {
                                         text_primary()

@@ -26,16 +26,10 @@ pub(crate) fn render_drag_chip(is_dir: bool, name: String) -> Div {
         .border_1()
         .border_color(rgb(border()))
         .shadow_sm()
-        .child(
-            svg()
-                .path(if is_dir {
-                    "icons/folder.svg"
-                } else {
-                    "icons/file.svg"
-                })
-                .size_3()
-                .text_color(rgb(text_muted())),
-        )
+        .child(crate::icons::color_icon(
+            crate::icons::file_type_icon(&name, is_dir),
+            px(13.0),
+        ))
         .child(div().text_xs().text_color(rgb(text_primary())).child(name))
 }
 

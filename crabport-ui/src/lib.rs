@@ -5,6 +5,7 @@ pub mod assets;
 pub mod clipboard;
 pub mod color;
 pub mod components;
+pub mod icons;
 pub mod keybinds;
 pub mod layouts;
 #[cfg(target_os = "macos")]

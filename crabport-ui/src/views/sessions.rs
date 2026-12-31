@@ -66,6 +66,9 @@ pub struct ConnectionHost {
     pub proxy_id: Option<i64>,
     /// FK into the `groups` table. `None` means ungrouped.
     pub group_id: Option<i64>,
+    /// Cached canonical OS / Linux distribution slug detected on the last
+    /// connection (e.g. `"ubuntu"`, `"debian"`, `"openwrt"`).
+    pub os_id: Option<String>,
 }
 
 impl From<crabport_core::credential::HostEntry> for ConnectionHost {
@@ -82,6 +85,7 @@ impl From<crabport_core::credential::HostEntry> for ConnectionHost {
             favorite: h.favorite,
             proxy_id: h.proxy_id,
             group_id: h.group_id,
+            os_id: h.os_id,
         }
     }
 }
@@ -491,7 +495,13 @@ fn host_row(
         _ => format!("{}@{}:{}", host.username, host.host, host.port),
     };
 
-    // Termius-style card top row: protocol icon tile + host title & kind tag + actions.
+    // Termius-style card top row: OS/protocol icon tile + host title & kind tag + actions.
+    let cached_os_icon = host.os_id.as_deref().and_then(crate::icons::os_icon);
+    let card_accent = host
+        .os_id
+        .as_deref()
+        .and_then(crate::icons::os_brand_color)
+        .unwrap_or(kind_color);
     let header_row = div()
         .flex()
         .flex_row()
@@ -507,10 +517,18 @@ fn host_row(
                 .flex_shrink_0()
                 .size_8()
                 .rounded(RADIUS_MD)
-                .bg(rgba((kind_color << 8) | 0x16))
+                .bg(rgba((card_accent << 8) | 0x16))
                 .border_1()
-                .border_color(rgba((kind_color << 8) | 0x30))
-                .child(svg().path(kind_icon).size_4().text_color(rgb(kind_color))),
+                .border_color(rgba((card_accent << 8) | 0x30))
+                .child(if let Some(os_path) = cached_os_icon {
+                    crate::icons::color_icon(os_path, px(17.0)).into_any_element()
+                } else {
+                    svg()
+                        .path(kind_icon)
+                        .size_4()
+                        .text_color(rgb(kind_color))
+                        .into_any_element()
+                }),
         )
         .child(
             div()
@@ -571,7 +589,7 @@ fn host_row(
     interactive_card(
         row_id,
         is_highlighted,
-        kind_color,
+        card_accent,
         entity.clone(),
         (host_id, is_favorite_copy),
         |view| &mut view.hovered_host_id,

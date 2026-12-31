@@ -772,17 +772,22 @@ pub(super) fn file_row_visuals(
 ) -> impl IntoElement {
     let is_parent = name == "..";
     let is_hidden = name.starts_with('.') && !is_parent;
-    let icon_path = if is_parent {
-        "icons/arrow-left.svg"
-    } else if is_dir {
-        "icons/folder.svg"
+    let file_icon_el: AnyElement = if is_parent {
+        svg()
+            .path("icons/arrow-left.svg")
+            .size(px(14.0))
+            .flex_shrink_0()
+            .text_color(rgb(if is_selected {
+                term_blue()
+            } else {
+                text_muted()
+            }))
+            .into_any_element()
     } else {
-        "icons/file.svg"
-    };
-    let icon_color = if is_selected || (is_dir && !is_parent) {
-        term_blue()
-    } else {
-        text_muted()
+        let icon_path = crate::icons::file_type_icon(&name, is_dir);
+        crate::icons::color_icon(icon_path, px(15.0))
+            .when(is_hidden && !is_selected, |el| el.opacity(0.6))
+            .into_any_element()
     };
 
     row.border_1()
@@ -828,14 +833,7 @@ pub(super) fn file_row_visuals(
             format!("{id_prefix}-bar-{i}"),
             is_selected,
         ))
-        .child(
-            svg()
-                .path(icon_path)
-                .size(px(14.0))
-                .flex_shrink_0()
-                .text_color(rgb(icon_color))
-                .when(is_hidden && !is_selected, |el| el.opacity(0.6)),
-        )
+        .child(file_icon_el)
         .when_some(
             if is_renaming { rename_input } else { None },
             |el, input| {

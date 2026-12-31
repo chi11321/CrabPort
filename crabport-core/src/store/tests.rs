@@ -70,6 +70,7 @@ fn host(name: &str) -> HostEntry {
         serial_stop_bits: None,
         serial_flow_control: None,
         jump_host_id: None,
+        os_id: None,
     }
 }
 
@@ -736,4 +737,34 @@ fn ai_api_key_survives_reopen() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_os_id_persists_and_survives_host_update() {
+    let t = TempStore::new("host-os-id");
+    let id = t.store.add_host(&host("prod-web")).unwrap();
+    assert_eq!(t.store.find_host(id).unwrap().unwrap().os_id, None);
+
+    t.store.update_host_os_id(id, "ubuntu").unwrap();
+    assert_eq!(
+        t.store.find_host(id).unwrap().unwrap().os_id.as_deref(),
+        Some("ubuntu")
+    );
+
+    // Editing a host with `os_id: None` preserves the cached OS slug.
+    let mut edited = t.store.find_host(id).unwrap().unwrap();
+    edited.name = "prod-web-2".into();
+    edited.os_id = None;
+    t.store.update_host(&edited).unwrap();
+    assert_eq!(
+        t.store.find_host(id).unwrap().unwrap().os_id.as_deref(),
+        Some("ubuntu")
+    );
+
+    // Detecting a different OS on a later connection updates the cached slug.
+    t.store.update_host_os_id(id, "debian").unwrap();
+    assert_eq!(
+        t.store.find_host(id).unwrap().unwrap().os_id.as_deref(),
+        Some("debian")
+    );
 }

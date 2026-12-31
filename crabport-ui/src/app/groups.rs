@@ -276,6 +276,7 @@ impl CrabportApp {
                     favorite: h.favorite,
                     proxy_id: h.proxy_id,
                     group_id: h.group_id,
+                    os_id: h.os_id,
                 })
                 .collect();
         }

@@ -33,6 +33,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -68,6 +69,7 @@ use crate::components::button::Button;
 use crate::components::dropdown::Dropdown;
 use gpui_animation::animation::TransitionExt;
 use gpui_animation::presence::Presence;
+use gpui_animation::preset::reveal::Reveal;
 use crate::motion::{
     EASE_FLUID, EASE_STANDARD, RADIUS_MD, RADIUS_SM, duration_fast, duration_moderate,
 };
@@ -574,6 +576,18 @@ impl AgentSession for UiAgentSession {
     }
 }
 
+/// Interaction mode of [`AiPanel`]'s bottom composer:
+/// - [`Self::Agent`]: full tool suite enabled (terminal inspection, command
+///   execution with approval, SFTP, tunnels).
+/// - [`Self::Ask`]: read-only answer mode — no tool calls are attached to the
+///   model request, so the assistant answers directly without running commands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum AiPanelMode {
+    #[default]
+    Agent,
+    Ask,
+}
+
 /// One entry in the combined provider·model picker.
 #[derive(Clone)]
 struct ComboItem {
@@ -674,6 +688,15 @@ pub struct AiPanel {
     fetching_count: usize,
     /// Combined picker open flag.
     combo_open: bool,
+    /// Target host/pane selector popover open flag (when 2+ split panes exist).
+    host_picker_open: bool,
+    /// Active composer interaction mode (`Agent` vs read-only `Ask`).
+    mode: AiPanelMode,
+    /// Tracks which mode's placeholder is currently applied to `self.input`.
+    placeholder_mode: AiPanelMode,
+    /// Local files/directories attached via the paperclip picker or pasted
+    /// from Finder/Explorer, rendered via the shared [`AttachedFilesState`].
+    attached_files: AttachedFilesState,
     /// Session id for this conversation, sent as `x-opencode-session` to
     /// gateways that route by session (OpenCode's Zen / Go endpoints reject
     /// chat requests without one). Generated once per panel — the panel
@@ -762,6 +785,10 @@ impl AiPanel {
             fetch_attempts: HashSet::new(),
             fetching_count: 0,
             combo_open: false,
+            host_picker_open: false,
+            mode: AiPanelMode::Agent,
+            placeholder_mode: AiPanelMode::Agent,
+            attached_files: AttachedFilesState::default(),
             session_id: new_session_id(),
             session,
             agent: Agent::new(),
@@ -798,6 +825,18 @@ impl AiPanel {
                 input.update(cx, |state, cx| state.set_value("", window, cx));
             }
             self.pending_clear = false;
+        }
+        if self.placeholder_mode != self.mode {
+            self.placeholder_mode = self.mode;
+            let next_ph = match self.mode {
+                AiPanelMode::Agent => t!("ai_panel.placeholder").to_string(),
+                AiPanelMode::Ask => t!("ai_panel.placeholder_ask").to_string(),
+            };
+            if let Some(input) = self.input.clone() {
+                input.update(cx, |state, cx| {
+                    state.set_placeholder(next_ph, window, cx);
+                });
+            }
         }
 
         // Auto-fetch each provider's model list once per endpoint so the
@@ -869,7 +908,7 @@ impl AiPanel {
             // lands in the editor's text while it is being composed. Keep it
             // short: the library never wraps a placeholder.
             TextareaState::new(window, cx)
-                .auto_grow(6, 12)
+                .auto_grow(2, 8)
                 .submit_on_enter(true)
                 .placeholder(t!("ai_panel.placeholder").to_string())
         });
@@ -902,12 +941,29 @@ impl AiPanel {
     /// send would leave that newline sitting there. With messages queued,
     /// the bare Enter instead means "stop what is running, send the queue"
     /// (see [`Self::send_queued_cancel_run`]).
+    fn add_attached_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.attached_files.add(paths) {
+            cx.notify();
+        }
+    }
+
+    fn remove_attached_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.attached_files.remove(path) {
+            cx.notify();
+        }
+    }
+
+    fn take_submission_text(&mut self, draft: &str) -> String {
+        self.attached_files.take_as_markdown(draft)
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let empty = self
+        let draft_empty = self
             .input
             .as_ref()
             .map(|state| state.read(cx).value().trim().is_empty())
             .unwrap_or(true);
+        let empty = draft_empty && self.attached_files.is_empty();
         if empty {
             if self.queue.is_empty() {
                 self.pending_clear = true;
@@ -921,11 +977,12 @@ impl AiPanel {
         // tools): the draft joins the queue instead of interrupting anything,
         // and goes out on its own once the panel is idle again.
         if self.is_busy() {
-            let text = self
+            let draft = self
                 .input
                 .as_ref()
-                .map(|state| state.read(cx).value().trim().to_string())
+                .map(|state| state.read(cx).value().to_string())
                 .unwrap_or_default();
+            let text = self.take_submission_text(&draft);
             if !text.is_empty() {
                 self.queue.push(text);
                 self.pending_clear = true;
@@ -964,8 +1021,8 @@ impl AiPanel {
         let Some(input) = self.input.clone() else {
             return;
         };
-        let text = input.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        let draft = input.read(cx).value().to_string();
+        if draft.trim().is_empty() && self.attached_files.is_empty() {
             return;
         }
         // A turn that asked for tools is not over until every call has been
@@ -981,6 +1038,7 @@ impl AiPanel {
             cx.notify();
             return;
         }
+        let text = self.take_submission_text(&draft);
         // Commit the user turn for display (and history) before building
         // the wire request, so it is included exactly once. Sending always
         // lands the view on the newest content — their message and the reply
@@ -1466,9 +1524,13 @@ impl AiPanel {
     /// is pending.
     fn wire_history(&self) -> Vec<ChatMessage> {
         let mut wire: Vec<ChatMessage> = Vec::with_capacity(self.messages.len() + 1);
-        wire.push(ChatMessage::system(system_prompt_with_terminals(
-            &self.cached_terminals,
-        )));
+        let mut sys_prompt = system_prompt_with_terminals(&self.cached_terminals);
+        if self.mode == AiPanelMode::Ask {
+            sys_prompt.push_str(
+                "\n\nYou are currently in Ask mode (read-only chat). Answer the user's question directly without attempting or claiming to execute commands or tools.",
+            );
+        }
+        wire.push(ChatMessage::system(sys_prompt));
         for msg in &self.messages {
             match msg.role {
                 DisplayRole::User => wire.push(ChatMessage::user(msg.content.to_string())),
@@ -1899,10 +1961,20 @@ impl AiPanel {
             .map(|(_, d, _)| d)
             .collect();
         let model = config::snapshot().ai.model;
-        let request = ChatRequest::new(model)
-            .with_messages(self.wire_history())
-            .with_tools(agent_tools());
+        let mut request = ChatRequest::new(model).with_messages(self.wire_history());
+        if self.mode == AiPanelMode::Agent {
+            request = request.with_tools(agent_tools());
+        }
         self.start_stream(provider, request, cx);
+    }
+
+    /// Open a native file picker and attach the chosen path(s) as badges in
+    /// the composer.
+    fn attach_files(&mut self, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        pick_local_files(cx, move |paths, cx| {
+            let _ = weak.update(cx, |panel, cx| panel.add_attached_files(paths, cx));
+        });
     }
 
     /// The context window to budget against: what the endpoint advertised
@@ -1923,9 +1995,10 @@ impl AiPanel {
     /// frame.
     fn refresh_context_used(&mut self) {
         let model = config::snapshot().ai.model;
-        let request = ChatRequest::new(model)
-            .with_messages(self.wire_history())
-            .with_tools(agent_tools());
+        let mut request = ChatRequest::new(model).with_messages(self.wire_history());
+        if self.mode == AiPanelMode::Agent {
+            request = request.with_tools(agent_tools());
+        }
         self.context_used = request.estimated_tokens();
     }
 
@@ -2479,14 +2552,20 @@ impl Render for AiPanel {
             .map(|p| p.id.clone())
             .unwrap_or_default();
         let mut items: Vec<ComboItem> = Vec::new();
-        let mut labels: Vec<String> = Vec::new();
+        let mut labels: Vec<(String, Option<&'static str>)> = Vec::new();
         for entry in &ai_cfg.providers {
             let prefix = picker_prefix(entry);
             let models = self.models_by_provider.get(&entry.id);
             let mut pushed = false;
             if let Some(models) = models {
                 for model in models {
-                    labels.push(format!("{}: {}", prefix, model));
+                    let icon = crate::icons::ai_model_icon(
+                        model,
+                        &entry.name,
+                        &entry.provider_type,
+                        &entry.base_url,
+                    );
+                    labels.push((format!("{}: {}", prefix, model), icon));
                     items.push(ComboItem {
                         provider_id: entry.id.clone(),
                         model: model.clone(),
@@ -2496,7 +2575,13 @@ impl Render for AiPanel {
             }
             // Keep the selection visible even before/without a fetch.
             if !pushed && entry.id == active_id && !ai_cfg.model.trim().is_empty() {
-                labels.push(format!("{}: {}", prefix, ai_cfg.model));
+                let icon = crate::icons::ai_model_icon(
+                    &ai_cfg.model,
+                    &entry.name,
+                    &entry.provider_type,
+                    &entry.base_url,
+                );
+                labels.push((format!("{}: {}", prefix, ai_cfg.model), icon));
                 items.push(ComboItem {
                     provider_id: entry.id.clone(),
                     model: ai_cfg.model.clone(),
@@ -2524,8 +2609,8 @@ impl Render for AiPanel {
         if let Some(search) = self.combo_search.clone() {
             combo = combo.searchable(search);
         }
-        for label in &labels {
-            combo = combo.item(label.clone());
+        for (label, icon) in &labels {
+            combo = combo.item_with_color_icon(label.clone(), *icon);
         }
         let combo = combo
             .on_toggle({
@@ -2533,6 +2618,9 @@ impl Render for AiPanel {
                 move |_w, cx| {
                     h.update(cx, |panel, cx| {
                         panel.combo_open = !panel.combo_open;
+                        if panel.combo_open {
+                            panel.host_picker_open = false;
+                        }
                         cx.notify();
                     });
                 }
@@ -2623,10 +2711,27 @@ impl Render for AiPanel {
         // The list's render closure cannot borrow the view, so rows are
         // built from a per-frame snapshot plus a weak handle (used by the
         // thinking disclosures).
-        // Snapshot the tab's live terminals (id, label, cwd, active) so tool
-        // approval cards show the exact target host and working directory.
-        let terminals: Vec<TerminalDescriptor> = self
-            .snapshot_terminals(cx)
+        // Snapshot the tab's live terminals (id, label, cwd, active, OS) once
+        // per frame for both tool cards and the composer's target host chip.
+        let snapped_terminals = self.snapshot_terminals(cx);
+        let pane_choices: Vec<(u64, String, Option<String>, Option<&'static str>, bool)> =
+            snapped_terminals
+                .iter()
+                .map(|(pane_id, d, handles)| {
+                    let os_icon = handles
+                        .session
+                        .monitor()
+                        .and_then(|m| m.metrics().os_id)
+                        .and_then(|id| crate::icons::os_icon(&id));
+                    (*pane_id, d.label.clone(), d.cwd.clone(), os_icon, d.is_active)
+                })
+                .collect();
+        let active_host_info = pane_choices
+            .iter()
+            .find(|(_, _, _, _, active)| *active)
+            .or_else(|| pane_choices.first())
+            .cloned();
+        let terminals: Vec<TerminalDescriptor> = snapped_terminals
             .into_iter()
             .map(|(_, d, _)| d)
             .collect();
@@ -2637,44 +2742,52 @@ impl Render for AiPanel {
             render_list_item(ix, items.as_slice(), &item_entity, &item_style, window, cx)
         });
 
-        // --- Bottom controls ---
-        // The input area sits directly on the panel background (no box
-        // chrome, no padding) and uses a smaller text size than the default
-        // input — `Size::XSmall` = text_xs at zero padding. The library
-        // forces its own root to `height: auto` for multi-line inputs; our
-        // refinements run after that, so `h_full` (empty state only) makes
-        // the editor take the whole input area instead of hugging its rows.
+        // --- Bottom floating composer card ---
+        let input_focused = self
+            .input
+            .as_ref()
+            .is_some_and(|state| state.read(cx).focus_handle(cx).is_focused(_window));
         let input_el: AnyElement = match &self.input {
-            Some(state) => crate::clipboard::attach_textarea_paste(
-                Textarea::new(state)
-                    .appearance(false)
-                    .bordered(false)
-                    .with_size(Size::XSmall)
-                    .when(!has_conversation, |el| el.h_full()),
-                state.clone(),
-                crate::clipboard::PasteContext::AiChat,
-                self.image_paste_resolver.clone(),
-            )
-            .into_any_element(),
+            Some(state) => {
+                let h_paste = handle.clone();
+                let on_files: crate::clipboard::FilePasteHandler =
+                    Rc::new(move |paths, _w, cx| {
+                        h_paste.update(cx, |panel, cx| {
+                            panel.add_attached_files(paths, cx);
+                        });
+                    });
+                crate::clipboard::attach_textarea_paste_with_files(
+                    Textarea::new(state)
+                        .appearance(false)
+                        .bordered(false)
+                        .with_size(Size::XSmall),
+                    state.clone(),
+                    crate::clipboard::PasteContext::AiChat,
+                    self.image_paste_resolver.clone(),
+                    Some(on_files),
+                )
+                .into_any_element()
+            }
             None => div().into_any_element(),
         };
-        // The input draws its own placeholder at the text origin (see
-        // `ensure_input`), so the panel adds no overlay here: anything drawn
-        // separately would be a few pixels off the caret, and would have to
-        // duplicate the "hide while composing" rule by hand.
-        let input_empty = self.input_empty;
-        // Queued messages between the controls and the input: one muted row
-        // each, in send order. The tail (last entry) gets an edit button;
-        // every row can be dropped.
+        let send_disabled = self.input_empty && self.attached_files.is_empty();
+        let h_remove_file = handle.clone();
+        let attached_files_row = self.attached_files.render_row(
+            "ai-composer-file",
+            true,
+            px(10.0),
+            Rc::new(move |path, cx| {
+                h_remove_file.update(cx, |panel, cx| panel.remove_attached_file(&path, cx));
+            }),
+            _window,
+            cx,
+        );
         let queue_rows: AnyElement = if self.queue.is_empty() {
             div().into_any_element()
         } else {
             let count = self.queue.len();
-            let mut col = div().flex().flex_col().gap_0p5();
+            let mut col = div().flex().flex_col().gap_0p5().pb_1();
             for (index, text) in self.queue.iter().enumerate() {
-                // The tail (last entry — the one that can be edited back into
-                // the input) sits right over the input; every row can be
-                // dropped from the queue.
                 let is_tail = index + 1 == count;
                 let h_edit = handle.clone();
                 let h_del = handle.clone();
@@ -2683,6 +2796,10 @@ impl Render for AiPanel {
                     .flex_row()
                     .items_center()
                     .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(RADIUS_SM)
+                    .bg(rgba((surface_hover() << 8) | 0x80))
                     .child(
                         svg()
                             .path("icons/clock.svg")
@@ -2732,88 +2849,455 @@ impl Render for AiPanel {
             }
             col.into_any_element()
         };
-        let input_area = div()
-            // With no conversation the input area *is* the panel: it takes
-            // every pixel the controls row doesn't need, and the editor
-            // element (`height: 100%` + `flex_grow` in the library) fills
-            // it. Once there are messages it goes back to its natural
-            // height — 6 rows, auto-growing to 12.
-            .when(!has_conversation, |el| el.flex_1().min_h_0())
-            .child(input_el);
-        // Send / Stop. One slot, icon-only, three states:
-        //
-        // - idle → send (disabled until there is something to send);
-        // - busy with no messages queued → stop (the only way to stop — Esc
-        //   isn't wired);
-        // - busy with a queue → send-as-advance: the click cancels what is
-        //   running and sends the queue head, mirroring the bare-Enter rule.
-        //   Typing while busy queues via Enter; getting the stop slot back
-        //   is a matter of emptying the queue.
-        // A busy agent with pending tool calls but nothing queued still gets
-        // the stop slot — `busy_tools` doesn't change the button, the queue
-        // head cannot go out while a card waits anyway.
+
+        // Target host / split-pane selector pill at the top of the composer card.
+        let can_switch_pane = pane_choices.len() > 1;
+        let host_picker_open = self.host_picker_open && can_switch_pane;
+        let host_picker_presence = Presence::new(
+            ElementId::Name("ai-host-picker-presence".into()),
+            host_picker_open,
+            duration_fast(),
+            EASE_FLUID,
+        )
+        .sample(_window, cx);
+        let host_picker_popup: Option<AnyElement> = if host_picker_presence.is_mounted() {
+            let p = host_picker_presence.progress.clamp(0.0, 1.0);
+            let app_weak = self.session.app.clone();
+            let tab_id = self.session.tab_id;
+            let mut rows = div().flex().flex_col().gap_0p5().p_1();
+            for (pane_id, label, cwd, os_icon, is_active) in &pane_choices {
+                let pane_id = *pane_id;
+                let is_active = *is_active;
+                let os_icon = *os_icon;
+                let h = handle.clone();
+                let app_weak = app_weak.clone();
+                let row_id = ElementId::Name(format!("ai-host-opt-{pane_id}").into());
+                let rest_bg = if is_active {
+                    rgba((surface_active() << 8) | 0xA0)
+                } else {
+                    rgba(0x00000000)
+                };
+                let hover_bg = rgb(surface_active());
+                rows = rows.child(
+                    div()
+                        .id(row_id.clone())
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(RADIUS_SM)
+                        .bg(rest_bg)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .with_transition(row_id)
+                        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+                            if *hovered {
+                                el.bg(hover_bg)
+                            } else {
+                                el.bg(rest_bg)
+                            }
+                        })
+                        .on_click(move |_e, _w, cx| {
+                            cx.stop_propagation();
+                            if let Some(app) = app_weak.upgrade() {
+                                app.update(cx, |app, cx| {
+                                    app.focus_pane(tab_id, pane_id, cx);
+                                });
+                            }
+                            h.update(cx, |panel, cx| {
+                                panel.host_picker_open = false;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .flex_1()
+                                .child(if let Some(icon) = os_icon {
+                                    crate::icons::color_icon(icon, px(13.0)).into_any_element()
+                                } else {
+                                    svg()
+                                        .path("icons/square-terminal.svg")
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(text_muted()))
+                                        .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(text_primary()))
+                                        .child(label.clone()),
+                                )
+                                .when_some(cwd.clone().filter(|c| !c.is_empty()), |el, cwd| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(text_muted()))
+                                            .child(cwd),
+                                    )
+                                }),
+                        )
+                        .when(is_active, |el| {
+                            el.child(
+                                svg()
+                                    .path("icons/check.svg")
+                                    .size(px(11.0))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(input_border_focused())),
+                            )
+                        }),
+                );
+            }
+            Some(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_full()
+                    .mb(px(4.0 - (1.0 - p) * 6.0))
+                    .min_w(px(200.0))
+                    .max_w(px(280.0))
+                    .rounded(RADIUS_MD)
+                    .bg(rgb(command_bg()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .shadow_md()
+                    .opacity(p)
+                    .when(host_picker_open, |el| el.occlude())
+                    .child(rows)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let host_pill_el: Option<AnyElement> =
+            active_host_info.map(|(_, host_label, _, os_icon, _)| {
+                let h = handle.clone();
+                let chip_id = ElementId::Name("ai-composer-host-chip".into());
+                let rest_bg = rgba((surface_hover() << 8) | 0xB8);
+                let hover_bg = rgb(surface_active());
+                div()
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .when_some(host_picker_popup, |el, popup| el.child(popup))
+                    .child(
+                        div()
+                            .id(chip_id.clone())
+                            .max_w(px(220.0))
+                            .h(px(22.0))
+                            .px_2()
+                            .rounded(RADIUS_SM)
+                            .bg(rest_bg)
+                            .border_1()
+                            .border_color(rgba((border() << 8) | 0x99))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .when(can_switch_pane, |el| {
+                                el.cursor_pointer().on_click(move |_e, _w, cx| {
+                                    cx.stop_propagation();
+                                    h.update(cx, |panel, cx| {
+                                        panel.host_picker_open = !panel.host_picker_open;
+                                        if panel.host_picker_open {
+                                            panel.combo_open = false;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            })
+                            .with_transition(chip_id)
+                            .transition_on_hover(
+                                duration_fast(),
+                                EASE_STANDARD,
+                                move |hovered, el| {
+                                    if can_switch_pane && *hovered {
+                                        el.bg(hover_bg)
+                                    } else {
+                                        el.bg(rest_bg)
+                                    }
+                                },
+                            )
+                            .child(if let Some(icon) = os_icon {
+                                crate::icons::color_icon(icon, px(13.0)).into_any_element()
+                            } else {
+                                svg()
+                                    .path("icons/square-terminal.svg")
+                                    .size(px(12.0))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(text_muted()))
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(text_primary()))
+                                    .child(host_label),
+                            )
+                            .when(can_switch_pane, |el| {
+                                el.child(
+                                    svg()
+                                        .path("icons/chevron-down.svg")
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(text_muted())),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            });
+
+        // Animated Mode toggle pill (`Ask` ↔ `Agent`), built on
+        // `Button::animated_label` so label width, cross-fade, background,
+        // border, and text color ease smoothly just like Sync Input.
+        let is_agent_mode = self.mode == AiPanelMode::Agent;
+        let mode_rest_bg = ((surface_hover() & 0x00FF_FFFF) << 8) | 0xB8;
+        let mode_active_bg = ((input_border_focused() & 0x00FF_FFFF) << 8) | 0x24;
+        let mode_hover_bg = if is_agent_mode {
+            ((input_border_focused() & 0x00FF_FFFF) << 8) | 0x3D
+        } else {
+            ((surface_active() & 0x00FF_FFFF) << 8) | 0xFF
+        };
+        let mode_rest_border = ((border() & 0x00FF_FFFF) << 8) | 0x99;
+        let mode_active_border = ((input_border_focused() & 0x00FF_FFFF) << 8) | 0x78;
+        let mode_btn = {
+            let h = handle.clone();
+            Button::new("ai-composer-mode-toggle")
+                .icon(if is_agent_mode {
+                    "icons/bot.svg"
+                } else {
+                    "icons/message-square.svg"
+                })
+                .icon_size(px(12.5))
+                .icon_color(if is_agent_mode {
+                    input_border_focused()
+                } else {
+                    text_muted()
+                })
+                .text_selected_color(input_border_focused())
+                .selected(is_agent_mode)
+                .animated_label(
+                    t!("ai_panel.mode_ask").to_string(),
+                    t!("ai_panel.mode_agent").to_string(),
+                )
+                .bg(mode_rest_bg)
+                .bg_hover(mode_hover_bg)
+                .bg_selected(mode_active_bg)
+                .border_color(mode_rest_border)
+                .border_selected_color(mode_active_border)
+                .centered(true)
+                .w_auto()
+                .h(px(24.0))
+                .px_2()
+                .rounded(RADIUS_SM)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .flex_shrink_0()
+                .on_click(move |_e, _w, cx| {
+                    cx.stop_propagation();
+                    h.update(cx, |panel, cx| {
+                        panel.mode = match panel.mode {
+                            AiPanelMode::Agent => AiPanelMode::Ask,
+                            AiPanelMode::Ask => AiPanelMode::Agent,
+                        };
+                        cx.notify();
+                    });
+                })
+        };
+
+        // Attach local file path button (Lucide `paperclip.svg`), matching the
+        // rounded-rectangle cadence of Blocks composer controls.
+        let attach_btn_id = ElementId::Name("ai-composer-attach-btn".into());
+        let attach_rest_bg = rgba(0x00000000);
+        let attach_hover_bg = rgba((surface_hover() << 8) | 0xD0);
+        let attach_btn = {
+            let h = handle.clone();
+            div()
+                .id(attach_btn_id.clone())
+                .size(px(24.0))
+                .rounded(RADIUS_MD)
+                .bg(attach_rest_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .with_transition(attach_btn_id)
+                .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+                    if *hovered {
+                        el.bg(attach_hover_bg)
+                    } else {
+                        el.bg(attach_rest_bg)
+                    }
+                })
+                .on_click(move |_e, _w, cx| {
+                    cx.stop_propagation();
+                    h.update(cx, |panel, cx| panel.attach_files(cx));
+                })
+                .child(
+                    svg()
+                        .path("icons/paperclip.svg")
+                        .size(px(13.0))
+                        .text_color(rgb(text_muted())),
+                )
+        };
+
+        // Rounded-rectangle Send / Stop button matching the Blocks composer's
+        // translucent tinted button style (`size(24px)`, `RADIUS_MD`).
         let action_btn: AnyElement = if busy && self.queue.is_empty() {
-            // Stop reads as a danger action: the theme's red (`term_red`,
-            // the same accent the danger alerts use) as a translucent fill +
-            // tinted border, mirroring the accent chips used by the list
-            // rows (`(color << 8) | alpha`), but with enough alpha to read
-            // as a red button rather than a quiet badge.
             let red = term_red();
             let h = handle.clone();
-            Button::new("ai-panel-cancel")
-                .icon("icons/square.svg")
-                .icon_color(red)
-                .bg((red << 8) | 0x33)
-                .bg_hover((red << 8) | 0x4d)
-                .bg_selected((red << 8) | 0x66)
-                .border_color((red << 8) | 0x99)
-                .size_6()
+            let id = ElementId::Name("ai-panel-cancel".into());
+            let rest_bg = rgba((red << 8) | 0x24);
+            let hover_bg = rgba((red << 8) | 0x3D);
+            div()
+                .id(id.clone())
+                .size(px(24.0))
+                .rounded(RADIUS_MD)
+                .bg(rest_bg)
+                .border_1()
+                .border_color(rgba((red << 8) | 0x88))
+                .flex()
+                .items_center()
+                .justify_center()
                 .flex_shrink_0()
-                .centered(true)
+                .cursor_pointer()
+                .with_transition(id)
+                .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+                    if *hovered {
+                        el.bg(hover_bg)
+                    } else {
+                        el.bg(rest_bg)
+                    }
+                })
                 .on_click(move |_e, _w, cx| {
+                    cx.stop_propagation();
                     h.update(cx, |panel, _cx| panel.stop());
                 })
+                .child(
+                    svg()
+                        .path("icons/square.svg")
+                        .size(px(10.0))
+                        .text_color(rgb(red)),
+                )
                 .into_any_element()
         } else if busy {
             let h = handle.clone();
-            Button::new("ai-panel-send-queued")
-                .icon("icons/send-horizontal.svg")
-                .primary()
-                .size_6()
+            let id = ElementId::Name("ai-panel-send-queued".into());
+            let accent = input_border_focused();
+            let rest_bg = rgba((accent << 8) | 0x24);
+            let hover_bg = rgba((accent << 8) | 0x44);
+            div()
+                .id(id.clone())
+                .size(px(24.0))
+                .rounded(RADIUS_MD)
+                .bg(rest_bg)
+                .flex()
+                .items_center()
+                .justify_center()
                 .flex_shrink_0()
-                .centered(true)
+                .cursor_pointer()
+                .with_transition(id)
+                .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+                    if *hovered {
+                        el.bg(hover_bg)
+                    } else {
+                        el.bg(rest_bg)
+                    }
+                })
                 .on_click(move |_e, _w, cx| {
+                    cx.stop_propagation();
                     h.update(cx, |panel, cx| panel.send_queued_cancel_run(cx));
                 })
+                .child(
+                    svg()
+                        .path("icons/send-horizontal.svg")
+                        .size(px(12.5))
+                        .text_color(rgb(accent)),
+                )
                 .into_any_element()
         } else {
             let h = handle.clone();
-            Button::new("ai-panel-send")
-                .icon("icons/send-horizontal.svg")
-                .primary()
-                .size_6()
+            let id = ElementId::Name("ai-panel-send".into());
+            let accent = input_border_focused();
+            let rest_bg = if send_disabled {
+                rgba((surface_hover() << 8) | 0x90)
+            } else {
+                rgba((accent << 8) | 0x24)
+            };
+            let hover_bg = if send_disabled {
+                rgba((surface_hover() << 8) | 0x90)
+            } else {
+                rgba((accent << 8) | 0x44)
+            };
+            let icon_col = if send_disabled {
+                rgb(text_muted())
+            } else {
+                rgb(accent)
+            };
+            div()
+                .id(id.clone())
+                .size(px(24.0))
+                .rounded(RADIUS_MD)
+                .bg(rest_bg)
+                .flex()
+                .items_center()
+                .justify_center()
                 .flex_shrink_0()
-                .centered(true)
-                .disabled(input_empty)
-                .on_click(move |_e, _w, cx| {
-                    h.update(cx, |panel, cx| panel.send(cx));
+                .when(!send_disabled, |el| {
+                    el.cursor_pointer().on_click(move |_e, _w, cx| {
+                        cx.stop_propagation();
+                        h.update(cx, |panel, cx| panel.send(cx));
+                    })
                 })
+                .when(send_disabled, |el| el.opacity(0.6))
+                .with_transition(id)
+                .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+                    if !send_disabled && *hovered {
+                        el.bg(hover_bg)
+                    } else {
+                        el.bg(rest_bg)
+                    }
+                })
+                .child(
+                    svg()
+                        .path("icons/send-horizontal.svg")
+                        .size(px(12.5))
+                        .text_color(icon_col),
+                )
                 .into_any_element()
         };
 
-        // Context accounting is deliberately invisible: the panel compacts
-        // on its own and never asks the user to watch a number. The estimate
-        // still feeds `needs_compaction` — it just isn't rendered.
+        let composer_border = if input_focused {
+            rgba((input_border_hover() << 8) | 0xEE)
+        } else {
+            rgba((border() << 8) | 0xCC)
+        };
 
         let mut root = div().size_full().flex().flex_col().min_h_0();
         if has_conversation {
-            // --- Conversation viewport ---
-            //
-            // Structure mirrors gpui-component's `Scrollable`: the
-            // scrollbar layer overlays the (non-scrolling) viewport wrapper
-            // as a sibling of the list. Attaching it to the scrolling
-            // element itself would make it part of the scrolled content —
-            // it would scroll away with the content instead of tracking it.
             root = root.child(
                 div()
                     .flex_1()
@@ -2825,12 +3309,41 @@ impl Render for AiPanel {
                         self.list_state.clone(),
                     )),
             );
+        } else {
+            root = root.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        svg()
+                            .path("icons/sparkles.svg")
+                            .size(px(20.0))
+                            .text_color(rgba((text_muted() << 8) | 0x88)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(text_muted()))
+                            .text_center()
+                            .child(if not_configured {
+                                t!("ai_panel.not_configured").to_string()
+                            } else {
+                                t!("ai_panel.placeholder").to_string()
+                            }),
+                    ),
+            );
         }
         root = root
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     div()
-                        .px_2()
+                        .px_3()
                         .py_1()
                         .text_xs()
                         .text_color(rgb(input_border_error()))
@@ -2840,45 +3353,92 @@ impl Render for AiPanel {
             .when_some(self.status.clone(), |el, status| {
                 el.child(
                     div()
-                        .px_2()
+                        .px_3()
                         .py_1()
                         .text_xs()
                         .text_color(rgb(text_muted()))
                         .child(status),
                 )
             })
-            // --- Composer ---
-            //
-            // Zed's agent-panel pattern: the editor area sits on the toolbar
-            // surface with the controls row underneath. While the conversation
-            // is empty the composer (and with it the input area) fills the
-            // panel; once there are messages it shrinks to its 6-row default.
+            // --- Unified floating composer card ---
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .bg(rgb(bg_tab_bar()))
-                    .when(!has_conversation, |el| el.flex_1().min_h_0())
-                    .when(!has_conversation && not_configured, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(text_muted()))
-                                .child(t!("ai_panel.not_configured").to_string()),
-                        )
-                    })
-                    .child(queue_rows)
-                    .child(input_area)
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .pb_2p5()
+                    .pt_1p5()
                     .child(
                         div()
+                            .w_full()
+                            .rounded(px(12.0))
+                            .bg(rgb(command_bg()))
+                            .border_1()
+                            .border_color(composer_border)
                             .flex()
-                            .flex_row()
-                            .gap_1()
-                            .items_center()
-                            .child(div().flex_1().min_w_0().child(combo))
-                            .child(action_btn),
+                            .flex_col()
+                            // 1. Target host / pane chip row
+                            .when_some(host_pill_el, |el, pill| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .px_2p5()
+                                        .pt_2()
+                                        .pb_0p5()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .child(pill),
+                                )
+                            })
+                            // 1b. Attached / pasted local file badges
+                            .when_some(attached_files_row, |el, row| el.child(row))
+                            // 2. Queued messages + multi-line borderless textarea
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1()
+                                    .min_h(px(46.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(queue_rows)
+                                    .child(input_el),
+                            )
+                            // 3. Bottom controls bar: Mode + Model (left) | Attach + Send/Stop (right)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px_2()
+                                    .pb_2()
+                                    .pt_0p5()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(mode_btn)
+                                            .child(div().flex_1().min_w_0().child(combo)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(attach_btn)
+                                            .child(action_btn),
+                                    ),
+                            ),
                     ),
             );
         root
@@ -4601,6 +5161,7 @@ fn assistant_block(
         ));
     }
     if !content.trim().is_empty() {
+        let (file_badges, _) = parse_local_file_links(content.as_ref());
         col = col.child(
             div().w_full().text_size(px(CONVERSATION_TEXT_SIZE)).child(
                 TextView::markdown(
@@ -4612,6 +5173,12 @@ fn assistant_block(
                 .style(md_style.clone()),
             ),
         );
+        if !file_badges.is_empty() {
+            col = col.child(render_file_badge_strip(
+                &format!("ai-asst-file-{ix}"),
+                &file_badges,
+            ));
+        }
     }
     col.into_any_element()
 }
@@ -4789,26 +5356,39 @@ pub(crate) fn user_bubble(
     _window: &mut Window,
     _cx: &mut App,
 ) -> AnyElement {
+    let (file_badges, body_text) = parse_local_file_links(text.as_ref());
+    let mut inner = div()
+        .max_w_full()
+        .px_3()
+        .py_2()
+        .rounded(px(12.0))
+        .bg(rgba((surface_active() << 8) | 0xE6))
+        .border_1()
+        .border_color(rgba((input_border_hover() << 8) | 0x55))
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .text_size(px(CONVERSATION_TEXT_SIZE));
+
+    if !file_badges.is_empty() {
+        inner = inner.child(render_file_badge_strip(&format!("{id}-file"), &file_badges));
+    }
+    if !body_text.trim().is_empty() {
+        inner = inner.child(
+            TextView::markdown(ElementId::Name(id.into()), SharedString::from(body_text))
+                .selectable(true)
+                .h_auto()
+                .style(md_style.clone()),
+        );
+    }
+
     div()
         .w_full()
-        .pl_6()
-        .child(
-            div()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(RADIUS_MD)
-                .bg(rgba((surface_active() << 8) | 0xD8))
-                .border_1()
-                .border_color(rgba((input_border_hover() << 8) | 0x66))
-                .text_size(px(CONVERSATION_TEXT_SIZE))
-                .child(
-                    TextView::markdown(ElementId::Name(id.into()), text)
-                        .selectable(true)
-                        .h_auto()
-                        .style(md_style.clone()),
-                ),
-        )
+        .pl_8()
+        .flex()
+        .flex_row()
+        .justify_end()
+        .child(inner)
         .into_any_element()
 }
 
@@ -4926,4 +5506,484 @@ pub(crate) fn streaming_block(
         );
     }
     col.into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Local file attachment badges (`file://` / `local://` Markdown links)
+// ---------------------------------------------------------------------------
+
+/// Shared composer attachment state (used by both [`AiPanel`] and Blocks Mode's
+/// inline `/agent` composer) with smooth `Presence` + inline `Reveal` animations.
+#[derive(Default)]
+pub(crate) struct AttachedFilesState {
+    pub(crate) files: Vec<PathBuf>,
+    snapshots: Vec<PathBuf>,
+}
+
+impl AttachedFilesState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub(crate) fn add(&mut self, paths: Vec<PathBuf>) -> bool {
+        let mut changed = false;
+        for path in paths {
+            if !self.files.iter().any(|p| p == &path) {
+                self.files.push(path);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn remove(&mut self, path: &Path) -> bool {
+        let before = self.files.len();
+        self.files.retain(|p| p != path);
+        self.files.len() != before
+    }
+
+    pub(crate) fn take_all(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.files)
+    }
+
+    /// Take all attached files, serialize them as `[basename](file:///...)`
+    /// Markdown links, and join with `draft`.
+    pub(crate) fn take_as_markdown(&mut self, draft: &str) -> String {
+        let trimmed = draft.trim();
+        let attached = self.take_all();
+        if attached.is_empty() {
+            return trimmed.to_string();
+        }
+        let links: String = attached
+            .iter()
+            .map(|p| format_local_file_markdown_link(p))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if trimmed.is_empty() {
+            links
+        } else {
+            format!("{links}\n\n{trimmed}")
+        }
+    }
+
+    /// Render the smoothly animated wrapping strip of removable local file
+    /// badges inside a composer box.
+    pub(crate) fn render_row(
+        &mut self,
+        id_prefix: &str,
+        visible: bool,
+        px_pad: Pixels,
+        on_remove: Rc<dyn Fn(PathBuf, &mut App)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let has_files = visible && !self.files.is_empty();
+        let row_presence = Presence::new(
+            ElementId::Name(format!("{id_prefix}-row-presence").into()),
+            has_files,
+            duration_moderate(),
+            EASE_FLUID,
+        )
+        .sample(window, cx);
+        if !row_presence.is_mounted() {
+            self.snapshots.clear();
+            return None;
+        }
+        if has_files {
+            for p in &self.files {
+                if !self.snapshots.iter().any(|s| s == p) {
+                    self.snapshots.push(p.clone());
+                }
+            }
+            let live_set: HashSet<&Path> = self.files.iter().map(PathBuf::as_path).collect();
+            let mut keep = Vec::with_capacity(self.snapshots.len());
+            for (ix, path) in self.snapshots.iter().enumerate() {
+                let live = live_set.contains(path.as_path());
+                let p = Presence::new(
+                    ElementId::Name(
+                        format!("{id_prefix}-p-{ix}-{}", path.to_string_lossy()).into(),
+                    ),
+                    live,
+                    duration_fast(),
+                    EASE_FLUID,
+                )
+                .sample(window, cx);
+                if live || p.is_mounted() {
+                    keep.push(path.clone());
+                }
+            }
+            self.snapshots = keep;
+        }
+        if self.snapshots.is_empty() {
+            return None;
+        }
+
+        let row_p = row_presence.progress.clamp(0.0, 1.0);
+        let row_settled = has_files && row_p >= 0.999;
+        let live_set: HashSet<&Path> = self.files.iter().map(PathBuf::as_path).collect();
+        let mut badges = div()
+            .w_full()
+            .min_w_0()
+            .px(px_pad)
+            .pt_1()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
+        for (ix, path) in self.snapshots.iter().enumerate() {
+            let live = live_set.contains(path.as_path());
+            let label = file_badge_label(path);
+            let rm_path = path.clone();
+            let rm_cb = on_remove.clone();
+            let badge = render_local_file_badge(
+                format!("{id_prefix}-{ix}-{}", path.to_string_lossy()),
+                &label,
+                path,
+                live.then(|| Rc::new(move |cx: &mut App| rm_cb(rm_path.clone(), cx)) as Rc<dyn Fn(&mut App)>),
+            );
+            badges = badges.child(
+                Reveal::new(
+                    ElementId::Name(
+                        format!("{id_prefix}-rev-{ix}-{}", path.to_string_lossy()).into(),
+                    ),
+                    live || !has_files,
+                )
+                .collapse_inline()
+                .slide_x(px(4.0))
+                .enter(duration_fast(), EASE_FLUID)
+                .exit(duration_fast(), EASE_STANDARD)
+                .child(badge),
+            );
+        }
+        if row_settled {
+            Some(badges.into_any_element())
+        } else {
+            let est_rows = (self.snapshots.len().div_ceil(2)).clamp(1, 3) as f32;
+            let max_h = est_rows * 26.0 + 8.0;
+            Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(max_h * row_p))
+                    .overflow_hidden()
+                    .opacity(row_p)
+                    .child(div().relative().top(px((1.0 - row_p) * 4.0)).child(badges))
+                    .into_any_element(),
+            )
+        }
+    }
+}
+
+/// Open the native OS file/directory picker and pass non-empty selections to `on_picked`.
+pub(crate) fn pick_local_files(cx: &mut App, on_picked: impl FnOnce(Vec<PathBuf>, &mut App) + 'static) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: true,
+        multiple: true,
+        prompt: Some(t!("ai_panel.attach_file").to_string().into()),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = rx.await else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let _ = cx.update(|cx| on_picked(paths, cx));
+    })
+    .detach();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalFileBadge {
+    pub(crate) label: String,
+    pub(crate) path: PathBuf,
+}
+
+pub(crate) fn render_file_badge_strip(id_prefix: &str, badges: &[LocalFileBadge]) -> AnyElement {
+    let mut row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1();
+    for (bix, badge) in badges.iter().enumerate() {
+        row = row.child(render_local_file_badge(
+            format!("{id_prefix}-{bix}"),
+            &badge.label,
+            &badge.path,
+            None,
+        ));
+    }
+    row.into_any_element()
+}
+
+pub(crate) fn file_badge_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn percent_encode_path_for_uri(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if keep {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+fn percent_decode_uri_path(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Serialize a local filesystem path as a standard `[basename](file:///...)`
+/// Markdown link so both the AI model and CrabPort's badge parser can read it.
+pub(crate) fn format_local_file_markdown_link(path: &Path) -> String {
+    let label = file_badge_label(path)
+        .replace('[', "(")
+        .replace(']', ")");
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let encoded = percent_encode_path_for_uri(&raw);
+    if encoded.starts_with('/') {
+        format!("[{label}](file://{encoded})")
+    } else {
+        format!("[{label}](file:///{encoded})")
+    }
+}
+
+fn parse_local_file_uri(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("file://").or_else(|| {
+        trimmed
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("file://"))
+            .map(|_| &trimmed[7..])
+    }) {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("local://").or_else(|| {
+        trimmed
+            .get(..8)
+            .filter(|p| p.eq_ignore_ascii_case("local://"))
+            .map(|_| &trimmed[8..])
+    }) {
+        r
+    } else {
+        return None;
+    };
+
+    let without_host = rest
+        .strip_prefix("localhost/")
+        .map(|s| format!("/{s}"))
+        .unwrap_or_else(|| rest.to_string());
+    let decoded = percent_decode_uri_path(&without_host);
+    if decoded.is_empty() {
+        return None;
+    }
+    // Windows drive URI form `file:///C:/...` -> `C:/...`
+    let b = decoded.as_bytes();
+    let normalized = if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    Some(PathBuf::from(normalized))
+}
+
+/// Extract `[label](file://...)` and `[label](local://...)` Markdown hyperlinks
+/// from `text`, returning the parsed badges and the remaining message text.
+pub(crate) fn parse_local_file_links(text: &str) -> (Vec<LocalFileBadge>, String) {
+    let mut badges: Vec<LocalFileBadge> = Vec::new();
+    let mut remaining = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            // Find matching `]` on the same line (skip nested `[` or newline).
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b']' && bytes[j] != b'\n' && bytes[j] != b'[' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b']' && j + 1 < bytes.len() && bytes[j + 1] == b'(' {
+                // Find matching `)` balancing simple parens inside path.
+                let url_start = j + 2;
+                let mut k = url_start;
+                let mut depth = 0usize;
+                while k < bytes.len() && bytes[k] != b'\n' {
+                    if bytes[k] == b'(' {
+                        depth += 1;
+                    } else if bytes[k] == b')' {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b')' {
+                    let raw_label = &text[i + 1..j];
+                    let raw_url = &text[url_start..k];
+                    if let Some(path) = parse_local_file_uri(raw_url) {
+                        let label = if raw_label.trim().is_empty() {
+                            file_badge_label(&path)
+                        } else {
+                            raw_label.trim().to_string()
+                        };
+                        badges.push(LocalFileBadge { label, path });
+                        i = k + 1;
+                        // Eat a single separator space right after an inline badge.
+                        if i < bytes.len() && bytes[i] == b' ' {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        remaining.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let cleaned = remaining.trim().to_string();
+    (badges, cleaned)
+}
+
+fn open_local_file_badge(path: &Path, cx: &mut App) {
+    let target = crabport_blocks::OutputLinkTarget::LocalPath {
+        path: path.to_path_buf(),
+        is_dir: path.is_dir(),
+    };
+    crate::views::terminal::blocks::open_output_link(&target, cx);
+}
+
+pub(crate) fn render_local_file_badge(
+    id: String,
+    label: &str,
+    path: &Path,
+    on_remove: Option<Rc<dyn Fn(&mut App)>>,
+) -> AnyElement {
+    let is_dir = path.is_dir();
+    let icon_path = crate::icons::file_type_icon(label, is_dir);
+    let open_path = path.to_path_buf();
+    let badge_id = ElementId::Name(id.clone().into());
+    let rest_bg = rgba((command_bg() << 8) | 0xE6);
+    let hover_bg = rgba((surface_hover() << 8) | 0xF0);
+
+    div()
+        .id(badge_id.clone())
+        .h(px(22.0))
+        .max_w(px(200.0))
+        .px_1p5()
+        .rounded(RADIUS_SM)
+        .bg(rest_bg)
+        .border_1()
+        .border_color(rgba((border() << 8) | 0xB8))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .cursor_pointer()
+        .with_transition(badge_id)
+        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+            if *hovered {
+                el.bg(hover_bg)
+            } else {
+                el.bg(rest_bg)
+            }
+        })
+        .on_click(move |_e, _w, cx| {
+            cx.stop_propagation();
+            open_local_file_badge(&open_path, cx);
+        })
+        .child(crate::icons::color_icon(icon_path, px(13.0)))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(TerminalView::mono_font_family())
+                .text_size(px(11.0))
+                .text_color(rgb(text_primary()))
+                .child(label.to_string()),
+        )
+        .when_some(on_remove, |el, remove_cb| {
+            el.child(
+                div()
+                    .id(ElementId::Name(format!("{id}-x").into()))
+                    .size(px(14.0))
+                    .rounded(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba((surface_active() << 8) | 0xCC)))
+                    .on_click(move |_e, _w, cx| {
+                        cx.stop_propagation();
+                        remove_cb(cx);
+                    })
+                    .child(
+                        svg()
+                            .path("icons/x.svg")
+                            .size(px(9.5))
+                            .text_color(rgb(text_muted())),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod file_badge_tests {
+    use super::{PathBuf, format_local_file_markdown_link, parse_local_file_links};
+
+    #[test]
+    fn roundtrips_local_file_markdown_links_with_spaces_and_cjk() {
+        let p = PathBuf::from("/Users/weed/Desktop/测试 目录/my app.rs");
+        let md = format_local_file_markdown_link(&p);
+        assert!(md.starts_with("[my app.rs](file:///"));
+        let (badges, rest) = parse_local_file_links(&format!("{md}\n\n请检查这段代码"));
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].label, "my app.rs");
+        assert_eq!(badges[0].path, p);
+        assert_eq!(rest, "请检查这段代码");
+    }
+
+    #[test]
+    fn parses_both_file_and_local_protocols_and_windows_drive_paths() {
+        let text = "[nginx.conf](local:///etc/nginx/nginx.conf) [main.rs](file:///C:/dev/app/main.rs) inspect both";
+        let (badges, rest) = parse_local_file_links(text);
+        assert_eq!(badges.len(), 2);
+        assert_eq!(badges[0].label, "nginx.conf");
+        assert_eq!(badges[0].path, PathBuf::from("/etc/nginx/nginx.conf"));
+        assert_eq!(badges[1].label, "main.rs");
+        assert_eq!(badges[1].path, PathBuf::from("C:/dev/app/main.rs"));
+        assert_eq!(rest, "inspect both");
+    }
 }

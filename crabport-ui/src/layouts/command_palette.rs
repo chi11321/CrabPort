@@ -397,9 +397,11 @@ fn render_hosts_list(
                 let on_select = on_select_host.clone();
                 let host_id = host.id;
                 let is_favorite = host.favorite;
+                let os_icon = host.os_id.as_deref().and_then(crate::icons::os_icon);
                 command_item(
                     ElementId::Name(format!("cmd-host-{host_id}").into()),
                     "icons/server.svg",
+                    os_icon,
                     host.name.clone(),
                     Some(format!("{}@{}:{}", host.username, host.host, host.port)),
                     is_open,
@@ -426,6 +428,7 @@ fn render_connection_list(
             command_item(
                 ElementId::Name(format!("cmd-conn-{ct:?}").into()),
                 ct.icon(),
+                None,
                 ct.label(),
                 Some(ct.description()),
                 is_open,
@@ -447,6 +450,7 @@ fn render_connection_list(
 fn command_item(
     id: ElementId,
     icon_path: &'static str,
+    color_icon_path: Option<&'static str>,
     label: impl Into<SharedString>,
     description: Option<impl Into<SharedString>>,
     enabled: bool,
@@ -480,13 +484,16 @@ fn command_item(
                 el.bg(rgb(command_bg()))
             }
         })
-        .child(
+        .child(if let Some(path) = color_icon_path {
+            crate::icons::color_icon(path, px(16.0)).into_any_element()
+        } else {
             svg()
                 .path(icon_path)
                 .size_4()
                 .text_color(rgb(text_muted()))
-                .flex_shrink_0(),
-        )
+                .flex_shrink_0()
+                .into_any_element()
+        })
         .child(
             div()
                 .flex_1()

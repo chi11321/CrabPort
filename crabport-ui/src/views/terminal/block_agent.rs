@@ -1618,8 +1618,11 @@ impl Render for BlockAgentView {
                     // render an inline user bubble for follow-ups, multi-line /
                     // long prompts, prompts with attached context chips, or
                     // when a search match hits this prompt.
+                    let (file_badges, body_text) =
+                        crate::views::panel::ai::parse_local_file_links(msg.content.as_ref());
                     let show_inline_bubble = is_followup
                         || !msg.context_chips.is_empty()
+                        || !file_badges.is_empty()
                         || msg.content.contains('\n')
                         || msg.content.chars().count() > 80
                         || turn_matches > 0;
@@ -1633,31 +1636,39 @@ impl Render for BlockAgentView {
                                 rgba((surface_hover() << 8) | 0xB8).into(),
                             )
                         };
-                        user_col = user_col.child(
-                            div().w_full().max_w(px(680.0)).child(
-                                div()
-                                    .w_full()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded(RADIUS_MD)
-                                    .bg(b_bg)
-                                    .border_1()
-                                    .border_color(b_border)
-                                    .text_size(px(CONVERSATION_TEXT_SIZE))
-                                    .child(
-                                        TextView::markdown(
-                                            ElementId::Name(
-                                                format!("blk-agent-{pane_id}-{block_id}-u-{msg_ix}")
-                                                    .into(),
-                                            ),
-                                            msg.content.clone(),
-                                        )
-                                        .selectable(true)
-                                        .h_auto()
-                                        .style(md_style.clone()),
+                        let mut bubble = div()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(RADIUS_MD)
+                            .bg(b_bg)
+                            .border_1()
+                            .border_color(b_border)
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .text_size(px(CONVERSATION_TEXT_SIZE));
+                        if !file_badges.is_empty() {
+                            bubble = bubble.child(crate::views::panel::ai::render_file_badge_strip(
+                                &format!("blk-agent-{pane_id}-{block_id}-uf-{msg_ix}"),
+                                &file_badges,
+                            ));
+                        }
+                        if !body_text.is_empty() {
+                            bubble = bubble.child(
+                                TextView::markdown(
+                                    ElementId::Name(
+                                        format!("blk-agent-{pane_id}-{block_id}-u-{msg_ix}")
+                                            .into(),
                                     ),
-                            ),
-                        );
+                                    SharedString::from(body_text),
+                                )
+                                .selectable(true)
+                                .h_auto()
+                                .style(md_style.clone()),
+                            );
+                        }
+                        user_col = user_col.child(div().w_full().max_w(px(680.0)).child(bubble));
                     }
                     turn_elements.push(user_col.into_any_element());
                 }

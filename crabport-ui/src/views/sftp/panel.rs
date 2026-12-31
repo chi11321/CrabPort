@@ -106,6 +106,7 @@ fn render_host_selector_pill(
     id_prefix: &str,
     icon_path: &'static str,
     icon_color: u32,
+    os_icon_path: Option<&'static str>,
     label: String,
     entity: &WeakEntity<SftpTabView>,
     side: PanelSide,
@@ -138,13 +139,16 @@ fn render_host_selector_pill(
             }
         })
         .on_click(open_host_selector_handler(entity, side))
-        .child(
+        .child(if let Some(os_path) = os_icon_path {
+            crate::icons::color_icon(os_path, px(13.0)).into_any_element()
+        } else {
             svg()
                 .path(icon_path)
                 .size(px(12.0))
                 .flex_shrink_0()
-                .text_color(rgb(icon_color)),
-        )
+                .text_color(rgb(icon_color))
+                .into_any_element()
+        })
         .child(
             div()
                 .text_xs()
@@ -338,6 +342,7 @@ impl SftpTabView {
                         id_prefix,
                         "icons/hard-drive.svg",
                         term_blue(),
+                        None,
                         t!("sftp_tab.local").to_string(),
                         entity,
                         side,
@@ -887,6 +892,10 @@ impl SftpTabView {
 
         // The terminal for rendering (zero-size, keeps frame pump alive)
         let terminal_entity = panel.host.terminal().cloned();
+        let remote_os_icon = terminal_entity
+            .as_ref()
+            .and_then(|t| t.read(cx).detected_os_id())
+            .and_then(|id| crate::icons::os_icon(&id));
 
         let id_prefix = tab_id_prefix(side);
         let cwd_str = cwd.as_deref().map(String::as_str).unwrap_or("/");
@@ -958,6 +967,7 @@ impl SftpTabView {
                         id_prefix,
                         "icons/server.svg",
                         term_green(),
+                        remote_os_icon,
                         host_label,
                         entity,
                         side,

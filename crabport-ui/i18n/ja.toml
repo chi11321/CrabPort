@@ -559,6 +559,10 @@ permission_deny = "拒否"
 
 [ai_panel]
 placeholder = "CrabPort アシスタントに指示して作業を進める"
+mode_agent = "Agent"
+mode_ask = "質問"
+placeholder_ask = "質問モードは回答のみ行います。コマンド実行は Agent に切り替えてください。"
+attach_file = "ファイルパスを添付"
 model = "モデルを選択"
 search_models = "モデルを検索"
 fetching = "モデルを取得中…"
