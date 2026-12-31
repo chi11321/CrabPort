@@ -24,11 +24,11 @@ pub fn encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError("AES key init failed".into()))?;
 
-    let nonce_bytes = random_bytes(NONCE_LEN);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce_bytes = random_nonce();
+    let nonce = Nonce::from(nonce_bytes);
 
     let ciphertext = cipher
-        .encrypt(nonce, plaintext)
+        .encrypt(&nonce, plaintext)
         .map_err(|e| CryptoError(format!("encrypt failed: {e}")))?;
 
     // nonce || ciphertext
@@ -44,15 +44,17 @@ pub fn decrypt(blob: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
         return Err(CryptoError("blob too short".into()));
     }
 
-    let nonce_bytes = &blob[..NONCE_LEN];
+    let nonce_bytes: [u8; NONCE_LEN] = blob[..NONCE_LEN]
+        .try_into()
+        .map_err(|_| CryptoError("invalid nonce length".into()))?;
     let ciphertext = &blob[NONCE_LEN..];
 
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError("AES key init failed".into()))?;
 
-    let nonce = Nonce::from_slice(nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
     cipher
-        .decrypt(nonce, ciphertext)
+        .decrypt(&nonce, ciphertext)
         .map_err(|e| CryptoError(format!("decrypt failed: {e}")))
 }
 
@@ -67,8 +69,8 @@ pub fn generate_key() -> [u8; 32] {
 // Internal
 // ---------------------------------------------------------------------------
 
-fn random_bytes(len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
+fn random_nonce() -> [u8; NONCE_LEN] {
+    let mut buf = [0u8; NONCE_LEN];
     getrandom::fill(&mut buf).expect("rng failure");
     buf
 }

@@ -48,7 +48,7 @@ secrecy = "0.10"
 # data dir. `crabport-core` already depends on `toml` for `config.toml`, but
 # each crate must declare its own direct deps — re-exporting would muddy the
 # public surface.
-toml = "0.8"
+toml = "1.1"
 # Used by the SFTP transfer-history panel to format completion timestamps
 # in the user's local timezone. `crabport-core` also depends on chrono for
 # log timestamps; `crabport-ui` declares its own dep so it doesn't reach
