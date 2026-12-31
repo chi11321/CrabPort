@@ -174,18 +174,17 @@ fn probe_single_mirror(
         (PROBE_BYTES - 1) as u64
     };
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(PROBE_TIMEOUT))
-        .max_redirects(6)
-        .http_status_as_error(false)
+    let client = reqwest::blocking::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(6))
         .build()
-        .into();
+        .ok()?;
 
-    let mut resp = match agent
+    let mut resp = match client
         .get(&url)
         .header("User-Agent", USER_AGENT)
         .header("Range", format!("bytes=0-{range_end}"))
-        .call()
+        .send()
     {
         Ok(r) => r,
         Err(e) => {
@@ -250,7 +249,6 @@ fn probe_single_mirror(
     } else {
         PROBE_BYTES
     };
-    let mut reader = resp.body_mut().as_reader();
     let mut buf = [0u8; 16 * 1024];
     let mut read_total = 0usize;
     while read_total < target_read {
@@ -258,7 +256,7 @@ fn probe_single_mirror(
             return None;
         }
         let want = (target_read - read_total).min(buf.len());
-        match reader.read(&mut buf[..want]) {
+        match resp.read(&mut buf[..want]) {
             Ok(0) => break,
             Ok(n) => read_total += n,
             Err(_) => return None,
