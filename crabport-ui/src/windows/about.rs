@@ -23,6 +23,7 @@ use crate::app_state::AppState;
 use crate::color::*;
 use crate::components::button::Button;
 use crate::components::scroll::ScrollbarOverlay;
+use crate::components::tab_transition::TabContentTransition;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::components::window_layout::{
     SidebarTabEntry, render_sidebar_window, render_tab_sidebar,
@@ -663,6 +664,12 @@ impl Render for AboutWindow {
         } else {
             content
         };
+        let content = TabContentTransition::vertical(
+            "about-tab-content",
+            selected_idx as u64,
+            selected_idx,
+            content,
+        );
 
         render_sidebar_window(
             render_tab_sidebar(
@@ -670,8 +677,9 @@ impl Render for AboutWindow {
                 px(160.0),
                 selected_idx,
                 move |idx, _w, cx| {
-                    handle.update(cx, |view, _| {
+                    handle.update(cx, |view, cx| {
                         view.tab = AboutTab::ALL[idx];
+                        cx.notify();
                     });
                 },
             ),

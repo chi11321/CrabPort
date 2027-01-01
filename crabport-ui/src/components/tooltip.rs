@@ -23,8 +23,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::*;
+use gpui_animation::MotionTrack;
 use gpui_animation::presence::{Presence, PresencePhase};
-use gpui_animation::transition::Transition;
 
 use crate::color::{command_bg, command_border, text_primary};
 use crate::motion::{EASE_FLUID, RADIUS_MD, SPRING_POPOVER};
@@ -91,30 +91,16 @@ struct MeasuredTooltip {
 
 #[derive(Clone)]
 struct TooltipPosAnim {
-    from_x: f32,
-    from_y: f32,
-    to_x: f32,
-    to_y: f32,
-    cur_x: f32,
-    cur_y: f32,
-    start_at: Instant,
+    track: MotionTrack<2>,
     revision: u64,
-    running: bool,
     initialized: bool,
 }
 
 impl Default for TooltipPosAnim {
     fn default() -> Self {
         Self {
-            from_x: 0.0,
-            from_y: 0.0,
-            to_x: 0.0,
-            to_y: 0.0,
-            cur_x: 0.0,
-            cur_y: 0.0,
-            start_at: Instant::now(),
+            track: MotionTrack::new([0.0, 0.0]),
             revision: 0,
-            running: false,
             initialized: false,
         }
     }
@@ -274,7 +260,7 @@ impl Render for TooltipController {
             }
             pos_anim.update(cx, |a, _| {
                 a.initialized = false;
-                a.running = false;
+                a.track.snap([0.0, 0.0]);
             });
             return div().absolute().size_0().into_any_element();
         }
@@ -297,55 +283,47 @@ impl Render for TooltipController {
         // snap cleanly on cold open, far jumps, or first-frame measurement
         // refinement.
         let (cur_x, cur_y, pos_running) = pos_anim.update(cx, |a, _| {
-            if a.running {
-                let raw = SPRING_POPOVER.run(a.start_at, Duration::ZERO);
-                if SPRING_POPOVER.is_finished(a.start_at, Duration::ZERO) {
-                    a.cur_x = a.to_x;
-                    a.cur_y = a.to_y;
-                    a.running = false;
-                } else {
-                    a.cur_x = a.from_x + (a.to_x - a.from_x) * raw;
-                    a.cur_y = a.from_y + (a.to_y - a.from_y) * raw;
-                }
-            }
+            let now = Instant::now();
+            a.track.advance(now);
+            let [cx_cur, cy_cur] = a.track.current();
+            let [tx_cur, ty_cur] = a.track.target();
 
             if !a.initialized {
-                a.cur_x = layout.x;
-                a.cur_y = layout.y;
-                a.to_x = layout.x;
-                a.to_y = layout.y;
+                a.track.snap([layout.x, layout.y]);
                 a.revision = state.revision;
                 a.initialized = true;
-                a.running = false;
             } else if a.revision != state.revision {
-                let dist = (layout.x - a.cur_x).hypot(layout.y - a.cur_y);
+                let dist = (layout.x - cx_cur).hypot(layout.y - cy_cur);
                 a.revision = state.revision;
                 if dist > 1.0 && dist < MAX_GLIDE_DISTANCE_PX {
-                    a.from_x = a.cur_x;
-                    a.from_y = a.cur_y;
-                    a.to_x = layout.x;
-                    a.to_y = layout.y;
-                    a.start_at = Instant::now();
-                    a.running = true;
+                    a.track.retarget(
+                        [layout.x, layout.y],
+                        Duration::from_millis(TOOLTIP_ENTER_MS),
+                        SPRING_POPOVER,
+                        now,
+                        false,
+                    );
                 } else {
-                    a.cur_x = layout.x;
-                    a.cur_y = layout.y;
-                    a.to_x = layout.x;
-                    a.to_y = layout.y;
-                    a.running = false;
+                    a.track.snap([layout.x, layout.y]);
                 }
-            } else if (a.to_x - layout.x).abs() > 0.5 || (a.to_y - layout.y).abs() > 0.5 {
+            } else if (tx_cur - layout.x).abs() > 0.5 || (ty_cur - layout.y).abs() > 0.5 {
                 // Exact prepaint measurement refinement (or window resize) for
                 // the same tooltip revision.
-                a.to_x = layout.x;
-                a.to_y = layout.y;
-                if !a.running {
-                    a.cur_x = layout.x;
-                    a.cur_y = layout.y;
+                if a.track.is_running() {
+                    a.track.retarget(
+                        [layout.x, layout.y],
+                        Duration::from_millis(TOOLTIP_ENTER_MS),
+                        SPRING_POPOVER,
+                        now,
+                        false,
+                    );
+                } else {
+                    a.track.snap([layout.x, layout.y]);
                 }
             }
 
-            (a.cur_x, a.cur_y, a.running)
+            let [x, y] = a.track.current();
+            (x, y, a.track.is_running())
         });
 
         if pos_running {
