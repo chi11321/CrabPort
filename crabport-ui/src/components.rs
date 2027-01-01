@@ -19,6 +19,7 @@ pub mod scroll;
 pub mod segmented_control;
 pub mod settings_section;
 pub mod switch;
+pub mod tab_transition;
 pub mod tabs;
 pub mod tooltip;
 pub mod window_controls;

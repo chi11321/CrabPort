@@ -1,10 +1,11 @@
 use crate::color::*;
 use crate::motion::{
-    EASE_STANDARD, RADIUS_MD, RADIUS_XS, SPRING_POPOVER, duration_fast, duration_moderate,
-    duration_slower,
+    EASE_FLUID, EASE_STANDARD, RADIUS_MD, RADIUS_XS, SPRING_POPOVER, duration_fast,
+    duration_moderate, duration_slower,
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::Presence;
 use crate::components::scroll::ScrollView;
 use crabport_core::t;
 use std::cell::Cell;
@@ -262,7 +263,7 @@ impl Dropdown {
 }
 
 impl RenderOnce for Dropdown {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
             id_str,
@@ -295,25 +296,18 @@ impl RenderOnce for Dropdown {
         // Trigger
         // ------------------------------------------------------------------
         let trigger_id = ElementId::Name(format!("{id_str}-trigger").into());
-        let chevron_anim_id = ElementId::Name(format!("{id_str}-chevron-{}", is_open).into());
+        let chevron_id = ElementId::Name(format!("{id_str}-chevron").into());
+        let chevron_sample =
+            Presence::new(chevron_id, is_open, duration_moderate(), EASE_FLUID).sample(window, cx);
 
         let chevron = svg()
             .path("icons/chevron-down.svg")
             .size_4()
             .flex_shrink_0()
             .text_color(rgb(text_muted()))
-            .with_animation(
-                chevron_anim_id,
-                Animation::new(duration_moderate()).with_easing(ease_in_out),
-                move |this, delta| {
-                    let angle = if is_open {
-                        delta * CHEVRON_OPEN_ROTATION
-                    } else {
-                        (1.0 - delta) * CHEVRON_OPEN_ROTATION
-                    };
-                    this.with_transformation(Transformation::rotate(radians(angle)))
-                },
-            );
+            .with_transformation(Transformation::rotate(radians(
+                chevron_sample.progress * CHEVRON_OPEN_ROTATION,
+            )));
 
         let trigger_border = if is_open {
             input_border_focused()
@@ -417,7 +411,7 @@ impl RenderOnce for Dropdown {
         // Compute the search query (if searchable) and filter items.
         let query: String = search_input
             .as_ref()
-            .map(|s| s.read(_cx).value().to_lowercase())
+            .map(|s| s.read(cx).value().to_lowercase())
             .unwrap_or_default();
         let has_search = search_input.is_some() && !query.is_empty();
 
@@ -574,7 +568,7 @@ impl RenderOnce for Dropdown {
             let on_create = on_create.unwrap();
             let query_str = search_input
                 .as_ref()
-                .map(|s| s.read(_cx).value().to_string())
+                .map(|s| s.read(cx).value().to_string())
                 .unwrap_or_default();
             let on_toggle_close = on_toggle.clone();
             let create_id = ElementId::Name(format!("{id_str}-create").into());

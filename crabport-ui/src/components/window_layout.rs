@@ -8,9 +8,11 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_animation::animation::TransitionExt;
 
 use crate::color::*;
-use crate::components::button::Button;
+use crate::components::active_pill::ActivePill;
+use crate::motion::{EASE_FLUID, RADIUS_MD, duration_moderate};
 
 /// Render the root layout: full-size bg → sidebar (left) → content (right).
 ///
@@ -122,6 +124,11 @@ pub fn render_tab_sidebar(
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let on_select = std::rc::Rc::new(on_select);
+    let rest_bg = rgba((surface_active() << 8) | 0x00);
+    let selected_bg = surface_active_rgba();
+    let hover_bg = rgba((surface_active() << 8) | 0xCC);
+    let selected_hover_bg = btn_bg_hover_rgba();
+
     div()
         .h_full()
         .w(width)
@@ -137,27 +144,86 @@ pub fn render_tab_sidebar(
         .children(entries.into_iter().enumerate().map(|(i, entry)| {
             let is_selected = i == selected_idx;
             let on_select = on_select.clone();
-            let mut btn = Button::new(entry.id)
-                .tab()
-                .bg(tab_btn_bg())
-                .bg_selected(surface_active())
-                .selected(is_selected)
-                .child(entry.label)
-                .on_click(move |_e, w, cx| {
-                    on_select(i, w, cx);
-                })
+            let row_id = entry.id;
+            let pill_id = ElementId::NamedChild(row_id.clone().into(), "pill".into());
+            let rest_text = rgb(if is_selected {
+                text_primary()
+            } else {
+                text_muted()
+            });
+            let hover_text = rgb(text_primary());
+
+            div()
+                .id(row_id.clone())
+                .relative()
+                .w_full()
                 .h_8()
-                .border_0()
                 .px_2p5()
-                .text_sm()
-                .justify_start()
+                .rounded(RADIUS_MD)
+                .bg(if is_selected { selected_bg } else { rest_bg })
+                .text_color(rest_text)
+                .flex()
+                .flex_row()
+                .items_center()
+                .cursor_pointer()
                 // Block the top drag strip (see `render_sidebar_window`)
                 // beneath this sidebar tab so clicking the tab switches
                 // panes instead of starting a window drag on Windows/Linux.
-                .occlude_mouse();
-            if let Some(icon) = entry.icon {
-                btn = btn.icon(icon);
-            }
-            btn
+                .occlude()
+                .with_transition(row_id)
+                .on_click(move |_e, w, cx| {
+                    on_select(i, w, cx);
+                })
+                .transition_when_else(
+                    is_selected,
+                    duration_moderate(),
+                    EASE_FLUID,
+                    move |el| el.bg(selected_bg).text_color(hover_text),
+                    move |el| el.bg(rest_bg).text_color(rest_text),
+                )
+                .transition_on_hover(duration_moderate(), EASE_FLUID, move |hovered, el| {
+                    if is_selected {
+                        if *hovered {
+                            el.bg(selected_hover_bg).text_color(hover_text)
+                        } else {
+                            el.bg(selected_bg).text_color(hover_text)
+                        }
+                    } else if *hovered {
+                        el.bg(hover_bg).text_color(hover_text)
+                    } else {
+                        el.bg(rest_bg).text_color(rest_text)
+                    }
+                })
+                .child(ActivePill::centered(pill_id, is_selected, 14.0, 32.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .when_some(entry.icon, |el, icon| {
+                            el.child(
+                                svg()
+                                    .path(icon)
+                                    .size(px(15.0))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(if is_selected {
+                                        term_blue()
+                                    } else {
+                                        text_muted()
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .when(is_selected, |el| el.font_weight(FontWeight::MEDIUM))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(entry.label),
+                        ),
+                )
         }))
 }

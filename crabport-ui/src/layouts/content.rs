@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::Presence;
 use gpui_animation::preset::reveal::Reveal;
 use gpui_animation::{MotionScalar, MotionTrack};
 use crabport_core::t;
@@ -15,12 +16,12 @@ use crate::app::{CrabportApp, SidebarItem, Tab, TabKind};
 use crate::color::*;
 use crate::components::button::Button;
 use crate::components::dialog::{AlertSeverity, AlertState};
+use crate::components::tab_transition::TabContentTransition;
 use crate::layouts::panel::{render_panel, render_panel_divider, render_panel_drag_canvas};
 use crate::layouts::tabbar::{SessionDrag, SessionDragSource};
 use crate::layouts::toolbar::ToolbarSlideItem;
 use crate::motion::{
     EASE_FLUID, EASE_STANDARD, RADIUS_MD, RADIUS_SM, duration_fast, duration_moderate,
-    speed_multiplier,
 };
 use crate::views::panel::ai::AiPanel;
 use crate::views::panel::sftp::SftpDragValue;
@@ -141,6 +142,10 @@ pub fn render_content(
     let context_menu = &ctx.context_menu;
     let alert_controller = &ctx.alert;
     let active_tab = tabs.iter().find(|t| t.id == active_tab_id);
+    let active_tab_order = tabs
+        .iter()
+        .position(|t| t.id == active_tab_id)
+        .unwrap_or(0);
     // Filter the tunnel list for the panel down to only the tunnels that
     // belong to the active terminal's host. A local PTY tab (`host_id` =
     // `None`) has no host → empty list; an SSH/Telnet tab shows only its own
@@ -157,7 +162,7 @@ pub fn render_content(
 
     let view: AnyElement = match active_tab.map(|t| t.kind) {
         Some(TabKind::Home) => {
-            match selected {
+            let home_inner: AnyElement = match selected {
                 SidebarItem::Sessions => {
                     sessions_view.update(cx, |view, cx| {
                         view.set_state(
@@ -251,7 +256,18 @@ pub fn render_content(
                     });
                     history_view.clone().into_any_element()
                 }
-            }
+            };
+            let sidebar_order = SidebarItem::all()
+                .iter()
+                .position(|&i| i == selected)
+                .unwrap_or(0);
+            TabContentTransition::vertical(
+                "home-sidebar-content",
+                sidebar_order as u64,
+                sidebar_order,
+                home_inner,
+            )
+            .into_any_element()
         }
         Some(TabKind::Terminal) => {
             if let Some(tab) = active_tab {
@@ -773,7 +789,16 @@ pub fn render_content(
                 .flex_row()
                 .overflow_hidden()
                 .relative()
-                .child(view)
+                .child(
+                    TabContentTransition::horizontal(
+                        "main-tab-content",
+                        active_tab_id,
+                        active_tab_order,
+                        view,
+                    )
+                    .flex_1()
+                    .min_w_0(),
+                )
                 .when(
                     panel_show
                         && (cap_sftp || cap_history || cap_snippets || cap_tunnels || cap_ai),
@@ -1061,15 +1086,14 @@ pub fn render_content(
 #[allow(clippy::too_many_arguments)]
 /// Baseline duration (ms) for panes to smoothly glide and fill vacated space
 /// after a split rearrangement (drag-move, detach, or close).
-const SPLIT_LAYOUT_ANIM_MS: f32 = 240.0;
+const SPLIT_LAYOUT_ANIM_MS: u64 = 240;
 
 type PaneBoundsMap = Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>;
 
 struct SplitMoveAnim {
-    /// Latched on the first VSync tick so a heavy drop frame never skips the
-    /// beginning of the glide.
-    started_at: Option<Instant>,
-    duration: Duration,
+    /// Driven by `gpui_animation::MotionScalar` (`0.0 -> 1.0`) with frame-0
+    /// latching so a heavy drop frame never skips the start of the glide.
+    progress: MotionScalar,
     /// Root-relative starting rects for panes that existed before the move.
     from_rects: HashMap<u64, Bounds<Pixels>>,
     /// Pane being moved (painted on top of shifting siblings).
@@ -1211,21 +1235,10 @@ impl RenderOnce for SplitContainer {
                     if s.last_gen != self.tree.layout_gen {
                         s.last_gen = self.tree.layout_gen;
                         if root_valid {
-                            let from_rects = if let Some(prev) = s.anim.take() {
+                            let from_rects = if let Some(mut prev) = s.anim.take() {
                                 // Mid-flight rearrangement: sample current interpolated rects.
-                                let t = prev
-                                    .started_at
-                                    .map(|st| {
-                                        if prev.duration.is_zero() {
-                                            1.0
-                                        } else {
-                                            (now.saturating_duration_since(st).as_secs_f32()
-                                                / prev.duration.as_secs_f32())
-                                            .clamp(0.0, 1.0)
-                                        }
-                                    })
-                                    .unwrap_or(0.0);
-                                let eased = 1.0 - (1.0 - t).powi(3);
+                                prev.progress.advance(now);
+                                let eased = prev.progress.value().clamp(0.0, 1.0);
                                 prev.from_rects
                                     .into_iter()
                                     .map(|(pid, fr)| {
@@ -1255,9 +1268,7 @@ impl RenderOnce for SplitContainer {
                                     })
                                     .collect::<HashMap<_, _>>()
                             };
-                            let dur = Duration::from_secs_f32(
-                                (SPLIT_LAYOUT_ANIM_MS * speed_multiplier() / 1000.0).max(0.0),
-                            );
+                            let dur = Duration::from_millis(SPLIT_LAYOUT_ANIM_MS);
                             let any_delta = target_rects.iter().any(|(pid, to)| {
                                 from_rects.get(pid).is_some_and(|from| {
                                     (f32::from(from.origin.x) - f32::from(to.origin.x)).abs() > 1.5
@@ -1271,10 +1282,11 @@ impl RenderOnce for SplitContainer {
                                             > 1.5
                                 })
                             });
-                            if any_delta && !dur.is_zero() {
+                            if any_delta {
+                                let mut progress = MotionScalar::scalar(0.0);
+                                progress.start_from([0.0], [1.0], dur, EASE_FLUID, now, true);
                                 s.anim = Some(SplitMoveAnim {
-                                    started_at: None,
-                                    duration: dur,
+                                    progress,
                                     from_rects,
                                     moved_pane: self.tree.last_moved_pane,
                                 });
@@ -1283,26 +1295,12 @@ impl RenderOnce for SplitContainer {
                     }
 
                     if let Some(anim) = s.anim.as_mut() {
-                        let t = match anim.started_at {
-                            None => {
-                                anim.started_at = Some(now);
-                                0.0
-                            }
-                            Some(started) => {
-                                let elapsed = now.saturating_duration_since(started);
-                                if anim.duration.is_zero() || elapsed >= anim.duration {
-                                    1.0
-                                } else {
-                                    (elapsed.as_secs_f32() / anim.duration.as_secs_f32())
-                                        .clamp(0.0, 1.0)
-                                }
-                            }
-                        };
-                        if t >= 1.0 {
+                        anim.progress.advance(now);
+                        if !anim.progress.is_running() {
                             s.anim = None;
                             None
                         } else {
-                            let eased = 1.0 - (1.0 - t).powi(3);
+                            let eased = anim.progress.value().clamp(0.0, 1.0);
                             Some((eased, anim.from_rects.clone(), anim.moved_pane))
                         }
                     } else {
@@ -1632,58 +1630,10 @@ fn render_split_child(
 }
 
 /// Baseline duration (ms) for an inactive pane's dimming mask to fade out when activated.
-const PANE_GLOW_FADE_OUT_MS: f32 = 160.0;
+const PANE_GLOW_FADE_OUT_MS: u64 = 160;
 /// Baseline duration (ms) for an inactive pane's dimming mask to fade in.
-const PANE_GLOW_FADE_IN_MS: f32 = 220.0;
+const PANE_GLOW_FADE_IN_MS: u64 = 220;
 
-struct PaneFocusGlowState {
-    target: f32,
-    from: f32,
-    to: f32,
-    cur: f32,
-    started_at: Instant,
-    delay: Duration,
-    duration: Duration,
-    running: bool,
-}
-
-impl PaneFocusGlowState {
-    fn new(target: f32) -> Self {
-        Self {
-            target,
-            from: target,
-            to: target,
-            cur: target,
-            started_at: Instant::now(),
-            delay: Duration::ZERO,
-            duration: Duration::ZERO,
-            running: false,
-        }
-    }
-
-    fn advance(&mut self, now: Instant) {
-        if !self.running {
-            return;
-        }
-        let elapsed = now.saturating_duration_since(self.started_at);
-        if elapsed < self.delay {
-            self.cur = self.from;
-            return;
-        }
-        let move_elapsed = elapsed - self.delay;
-        if self.duration.is_zero() || move_elapsed >= self.duration {
-            self.cur = self.to;
-            self.running = false;
-            return;
-        }
-        let t = (move_elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
-        // EaseOutCubic (`EASE_FLUID`): responsive start, silky decelerating tail.
-        let eased = 1.0 - (1.0 - t).powi(3);
-        self.cur = self.from + (self.to - self.from) * eased;
-    }
-}
-
-/// Smooth sequential perimeter focus glow rendered on top of split panes:
 /// Subtle dark dimming mask painted over **inactive** split panes in
 /// multi-pane mode so the active pane stands out cleanly without noisy
 /// perimeter borders or glowing frames.
@@ -1703,54 +1653,17 @@ struct PaneFocusGlow {
 
 impl RenderOnce for PaneFocusGlow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let target: f32 = if self.multi_pane && !self.active && !self.sync_input {
-            1.0
-        } else {
-            0.0
-        };
-        let state = window.use_keyed_state(self.id, cx, |_, _| PaneFocusGlowState::new(target));
+        let dimmed = self.multi_pane && !self.active && !self.sync_input;
+        let sample = Presence::new(
+            self.id,
+            dimmed,
+            Duration::from_millis(PANE_GLOW_FADE_IN_MS),
+            EASE_FLUID,
+        )
+        .exit(Duration::from_millis(PANE_GLOW_FADE_OUT_MS), EASE_FLUID)
+        .sample(window, cx);
 
-        let (p, running) = {
-            let idle = {
-                let read = state.read(cx);
-                (!read.running && (read.target - target).abs() <= f32::EPSILON).then_some(read.cur)
-            };
-            if let Some(cur) = idle {
-                (cur, false)
-            } else {
-                state.update(cx, |s, _| {
-                    let now = Instant::now();
-                    s.advance(now);
-                    if (s.target - target).abs() > f32::EPSILON {
-                        s.target = target;
-                        s.from = s.cur;
-                        s.to = target;
-                        s.started_at = now;
-                        let mult = speed_multiplier();
-                        let frac = (s.to - s.from).abs().clamp(0.0, 1.0);
-                        s.delay = Duration::ZERO;
-                        let base_ms = if s.to > s.from {
-                            PANE_GLOW_FADE_IN_MS
-                        } else {
-                            PANE_GLOW_FADE_OUT_MS
-                        };
-                        s.duration = Duration::from_secs_f32(
-                            (base_ms * mult * frac.max(0.05) / 1000.0).max(0.0),
-                        );
-                        s.running = frac > f32::EPSILON;
-                        if !s.running {
-                            s.cur = s.to;
-                        }
-                    }
-                    (s.cur.clamp(0.0, 1.0), s.running)
-                })
-            }
-        };
-
-        if running {
-            window.request_animation_frame();
-        }
-        if p <= 0.001 {
+        if !sample.is_mounted() || sample.progress <= 0.001 {
             return div().absolute().size_0().into_any_element();
         }
 
@@ -1759,7 +1672,7 @@ impl RenderOnce for PaneFocusGlow {
             .absolute()
             .inset_0()
             .bg(rgba(0x0000_004A))
-            .opacity(p)
+            .opacity(sample.progress)
             .into_any_element()
     }
 }

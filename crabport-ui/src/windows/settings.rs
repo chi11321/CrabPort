@@ -33,6 +33,7 @@ use crate::components::input::StyledInput;
 use crate::components::number_input::{StyledNumberInput, subscribe_number_filter};
 use crate::components::segmented_control::{Segment, SegmentedControl};
 use crate::components::settings_section::Section;
+use crate::components::tab_transition::TabContentTransition;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::components::window_layout::{
     SidebarTabEntry, render_sidebar_window, render_tab_sidebar,
@@ -2101,6 +2102,18 @@ impl Render for SettingsWindow {
         } else {
             content
         };
+        let sub_key: u64 = match self.ai_sub_page {
+            None => 0,
+            Some(AiSubPage::Providers) => 1,
+            Some(AiSubPage::Agent) => 2,
+        };
+        let page_key = ((selected_idx as u64) << 4) | sub_key;
+        let content = TabContentTransition::vertical(
+            "settings-tab-content",
+            page_key,
+            selected_idx,
+            content,
+        );
 
         render_sidebar_window(
             render_tab_sidebar(
@@ -2108,11 +2121,12 @@ impl Render for SettingsWindow {
                 px(180.0),
                 selected_idx,
                 move |idx, _w, cx| {
-                    handle.update(cx, |view, _| {
+                    handle.update(cx, |view, cx| {
                         view.tab = SettingsTab::ALL[idx];
                         // Switching tabs always lands on the tab's own page,
                         // never on a sub-page opened earlier.
                         view.ai_sub_page = None;
+                        cx.notify();
                     });
                 },
             ),

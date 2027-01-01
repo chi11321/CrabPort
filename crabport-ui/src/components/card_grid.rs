@@ -1491,14 +1491,12 @@ impl RenderOnce for AnimatedUngroupedDropStrip {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SectionEntranceMode {
     Idle,
-    InitialMount,
     PopWithHeight,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntranceTrigger {
     None,
-    InitialMount { delay_ms: u64 },
     PopWithHeight { delay_ms: u64 },
 }
 
@@ -1541,11 +1539,6 @@ impl RenderOnce for AnimatedGroupSection {
         let state = window.use_keyed_state(state_key, cx, |_, _| {
             let now = Instant::now();
             match trigger {
-                EntranceTrigger::InitialMount { delay_ms } => SectionAnimState {
-                    mode: SectionEntranceMode::InitialMount,
-                    started_at: now + scaled_stagger(delay_ms),
-                    measured_height: 0.0,
-                },
                 EntranceTrigger::PopWithHeight { delay_ms } => SectionAnimState {
                     mode: SectionEntranceMode::PopWithHeight,
                     started_at: now + scaled_stagger(delay_ms),
@@ -1608,10 +1601,6 @@ impl RenderOnce for AnimatedGroupSection {
         let (mode, started_at, measured_height) = state.update(cx, |s, _| {
             let now = Instant::now();
             match trigger {
-                EntranceTrigger::InitialMount { delay_ms } => {
-                    s.mode = SectionEntranceMode::InitialMount;
-                    s.started_at = now + scaled_stagger(delay_ms);
-                }
                 EntranceTrigger::PopWithHeight { delay_ms } => {
                     s.mode = SectionEntranceMode::PopWithHeight;
                     s.started_at = now + scaled_stagger(delay_ms);
@@ -1667,35 +1656,6 @@ impl RenderOnce for AnimatedGroupSection {
         };
 
         match mode {
-            SectionEntranceMode::InitialMount => {
-                let finished = SPRING_GROUP_POP.is_finished(started_at, Duration::ZERO);
-                if finished {
-                    state.update(cx, |s, _| {
-                        s.mode = SectionEntranceMode::Idle;
-                    });
-                    return attach_section_drop_handlers(
-                        make_inner(header, body).id(self.id),
-                        section_target,
-                        hit_info,
-                        &drop_ctx,
-                    )
-                    .into_any_element();
-                }
-                window.request_animation_frame();
-                let spring_p = SPRING_GROUP_POP.run(started_at, Duration::ZERO);
-                let opacity = spring_p.clamp(0.0, 1.0);
-                let slide_y = (1.0 - spring_p) * 12.0;
-                attach_section_drop_handlers(
-                    make_inner(header, body)
-                        .id(self.id)
-                        .top(px(slide_y))
-                        .opacity(opacity),
-                    section_target,
-                    hit_info,
-                    &drop_ctx,
-                )
-                .into_any_element()
-            }
             SectionEntranceMode::PopWithHeight => {
                 let height_duration = duration_drawer();
                 let (height_p, height_done) = if presence.phase == PresencePhase::Entering {
@@ -1797,8 +1757,6 @@ impl RenderOnce for AnimatedGroupSection {
 struct ViewEntranceState {
     initialized: bool,
     seen_groups: HashSet<i64>,
-    ungrouped_started_at: Instant,
-    ungrouped_mount_active: bool,
     last_drag_target: Option<CardDropTarget>,
 }
 
@@ -1826,8 +1784,6 @@ impl RenderOnce for AnimatedGroupList {
         let state = window.use_keyed_state(state_key, cx, |_, _| ViewEntranceState {
             initialized: false,
             seen_groups: HashSet::new(),
-            ungrouped_started_at: Instant::now(),
-            ungrouped_mount_active: true,
             last_drag_target: None,
         });
 
@@ -1976,7 +1932,7 @@ impl RenderOnce for AnimatedGroupList {
             }
         }
 
-        let (was_initialized, newly_appeared_groups, ungrouped_anim) = state.update(cx, |s, _| {
+        let (was_initialized, newly_appeared_groups) = state.update(cx, |s, _| {
             let was_init = s.initialized;
             let new_groups: HashSet<i64> = if was_init {
                 current_groups
@@ -1992,18 +1948,7 @@ impl RenderOnce for AnimatedGroupList {
             s.seen_groups = current_groups;
             s.last_drag_target = drag_target;
 
-            let ungrouped_p = if s.ungrouped_mount_active {
-                if SPRING_GROUP_POP.is_finished(s.ungrouped_started_at, Duration::ZERO) {
-                    s.ungrouped_mount_active = false;
-                    None
-                } else {
-                    Some(SPRING_GROUP_POP.run(s.ungrouped_started_at, Duration::ZERO))
-                }
-            } else {
-                None
-            };
-
-            (was_init, new_groups, ungrouped_p)
+            (was_init, new_groups)
         });
 
         let card_min_width = self.card_min_width;
@@ -2097,7 +2042,7 @@ impl RenderOnce for AnimatedGroupList {
                 }
 
                 let bounds_probe_cell = ungrouped_bounds_cell.clone();
-                let mut grid = div()
+                let grid = div()
                     .id(ElementId::Name(format!("{id_prefix}-ungrouped-grid").into()))
                     .relative()
                     .w_full()
@@ -2121,13 +2066,6 @@ impl RenderOnce for AnimatedGroupList {
                     )
                     .children(rendered_slots)
                     .children(card_grid_spacers(spacer_count, card_min_width, card_max_width));
-
-                if let Some(p) = ungrouped_anim {
-                    window.request_animation_frame();
-                    grid = grid
-                        .top(px((1.0 - p) * 12.0))
-                        .opacity(p.clamp(0.0, 1.0));
-                }
 
                 Some(grid.into_any_element())
             } else {
@@ -2155,7 +2093,6 @@ impl RenderOnce for AnimatedGroupList {
             &drop_ctx,
         );
 
-        let mut mount_stagger_idx: u64 = u64::from(!resting_ungrouped_ids.is_empty());
         let mut new_group_stagger_idx: u64 = 0;
 
         // --- Virtual Favorites section ---
@@ -2177,11 +2114,7 @@ impl RenderOnce for AnimatedGroupList {
 
         let fav_newly_appeared =
             fav_present && newly_appeared_groups.contains(&self.favorites_group_id);
-        let fav_trigger = if !was_initialized && fav_present {
-            let delay_ms = (mount_stagger_idx.min(4)) * 22;
-            mount_stagger_idx += 1;
-            EntranceTrigger::InitialMount { delay_ms }
-        } else if fav_newly_appeared {
+        let fav_trigger = if fav_newly_appeared {
             let delay_ms = (new_group_stagger_idx.min(4)) * 32;
             new_group_stagger_idx += 1;
             EntranceTrigger::PopWithHeight { delay_ms }
@@ -2233,11 +2166,7 @@ impl RenderOnce for AnimatedGroupList {
         for spec in self.groups {
             let group_present = !spec.hide_when_empty || !spec.rows.is_empty() || drag_is_active;
             let newly_appeared = group_present && newly_appeared_groups.contains(&spec.group_id);
-            let trigger = if !was_initialized && group_present {
-                let delay_ms = (mount_stagger_idx.min(4)) * 22;
-                mount_stagger_idx += 1;
-                EntranceTrigger::InitialMount { delay_ms }
-            } else if newly_appeared {
+            let trigger = if newly_appeared {
                 let delay_ms = (new_group_stagger_idx.min(4)) * 32;
                 new_group_stagger_idx += 1;
                 EntranceTrigger::PopWithHeight { delay_ms }

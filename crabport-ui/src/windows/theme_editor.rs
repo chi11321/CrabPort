@@ -35,6 +35,7 @@ use crate::components::button::Button;
 use crate::components::color_picker::{ColorPickerPopover, render_color_swatch_trigger};
 use crate::components::input::StyledInput;
 use crate::components::settings_section::Section;
+use crate::components::tab_transition::TabContentTransition;
 use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::components::window_layout::{
     SidebarTabEntry, render_sidebar_window, render_tab_sidebar,
@@ -415,11 +416,17 @@ impl ThemeEditorWindow {
             .gap_4()
             .child(self.render_header(cx))
             .child(
-                crate::components::scroll::ScrollView::new("theme-editor-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .content_style(|d| d.flex().flex_col().gap_6())
-                    .child(section),
+                TabContentTransition::vertical(
+                    "theme-editor-group-content",
+                    self.group_idx as u64,
+                    self.group_idx,
+                    crate::components::scroll::ScrollView::new("theme-editor-scroll")
+                        .size_full()
+                        .content_style(|d| d.flex().flex_col().gap_6())
+                        .child(section),
+                )
+                .flex_1()
+                .min_h_0(),
             )
     }
 }

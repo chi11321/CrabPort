@@ -5,9 +5,9 @@ use crate::motion::{
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_animation::animation::TransitionExt;
+use gpui_animation::presence::{Presence, PresencePhase};
 use gpui_animation::preset::pop::{PopOriginExt, PopTarget};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Animated morphing label (inactive <-> active expand/collapse)
@@ -20,49 +20,6 @@ struct AnimatedLabelCache {
     inactive_w: f32,
     active_w: f32,
     suffix_w: f32,
-}
-
-struct AnimatedLabelState {
-    active: bool,
-    from: f32,
-    to: f32,
-    cur: f32,
-    started_at: Instant,
-    duration: Duration,
-    running: bool,
-    cache: Option<AnimatedLabelCache>,
-}
-
-impl AnimatedLabelState {
-    fn new(active: bool) -> Self {
-        let v = if active { 1.0 } else { 0.0 };
-        Self {
-            active,
-            from: v,
-            to: v,
-            cur: v,
-            started_at: Instant::now(),
-            duration: Duration::ZERO,
-            running: false,
-            cache: None,
-        }
-    }
-
-    fn advance(&mut self, now: Instant) {
-        if !self.running {
-            return;
-        }
-        let elapsed = now.saturating_duration_since(self.started_at);
-        if self.duration.is_zero() || elapsed >= self.duration {
-            self.cur = self.to;
-            self.running = false;
-            return;
-        }
-        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
-        // EaseOutCubic: crisp initial reveal, silky settle.
-        let eased = 1.0 - (1.0 - t).powi(3);
-        self.cur = self.from + (self.to - self.from) * eased;
-    }
 }
 
 fn measure_label_width(
@@ -114,34 +71,29 @@ pub struct AnimatedButtonLabel {
 
 impl RenderOnce for AnimatedButtonLabel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let init_active = self.is_active;
-        let state = window.use_keyed_state(self.id, cx, |_, _| AnimatedLabelState::new(init_active));
+        let sample = Presence::new(
+            self.id.clone(),
+            self.is_active,
+            duration_moderate(),
+            EASE_FLUID,
+        )
+        .sample(window, cx);
+        let p = sample.progress.clamp(0.0, 1.0);
+        let running = matches!(
+            sample.phase,
+            PresencePhase::Entering | PresencePhase::Exiting
+        );
+
+        let cache_key = ElementId::NamedChild(self.id.into(), "__label_cache".into());
+        let cache_state = window.use_keyed_state(cache_key, cx, |_, _| Option::<AnimatedLabelCache>::None);
         let font_size = self.font_size;
         let font_weight = self.font_weight;
         let inactive = self.inactive;
         let active = self.active;
         let font_size_bits = f32::from(font_size).to_bits();
 
-        let (p, running, inactive_w, active_w, suffix_w) = state.update(cx, |s, _| {
-            let now = Instant::now();
-            s.advance(now);
-            if s.active != self.is_active {
-                s.active = self.is_active;
-                s.from = s.cur;
-                s.to = if self.is_active { 1.0 } else { 0.0 };
-                s.started_at = now;
-                let frac = (s.to - s.from).abs().clamp(0.0, 1.0);
-                let base_dur = duration_moderate();
-                s.duration = Duration::from_secs_f32(
-                    (base_dur.as_secs_f32() * frac.max(0.1)).max(0.0),
-                );
-                s.running = frac > f32::EPSILON && !s.duration.is_zero();
-                if !s.running {
-                    s.cur = s.to;
-                }
-            }
-
-            let cache_hit = s.cache.as_ref().is_some_and(|c| {
+        let (inactive_w, active_w, suffix_w) = cache_state.update(cx, |cache, _| {
+            let cache_hit = cache.as_ref().is_some_and(|c| {
                 c.inactive == inactive
                     && c.active == active
                     && c.font_size_bits == font_size_bits
@@ -159,7 +111,7 @@ impl RenderOnce for AnimatedButtonLabel {
                 } else {
                     0.0
                 };
-                s.cache = Some(AnimatedLabelCache {
+                *cache = Some(AnimatedLabelCache {
                     inactive: inactive.clone(),
                     active: active.clone(),
                     font_size_bits,
@@ -168,19 +120,9 @@ impl RenderOnce for AnimatedButtonLabel {
                     suffix_w: sw,
                 });
             }
-            let c = s.cache.as_ref().unwrap();
-            (
-                s.cur.clamp(0.0, 1.0),
-                s.running,
-                c.inactive_w,
-                c.active_w,
-                c.suffix_w,
-            )
+            let c = cache.as_ref().unwrap();
+            (c.inactive_w, c.active_w, c.suffix_w)
         });
-
-        if running {
-            window.request_animation_frame();
-        }
 
         // Compute leading gap beside the icon:
         // - If both states have text, always keep full `icon_gap`.
