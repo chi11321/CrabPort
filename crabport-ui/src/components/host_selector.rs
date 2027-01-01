@@ -349,6 +349,7 @@ fn render_items_list(
         .child(host_item(
             local_id,
             local_icon,
+            None,
             local_label,
             local_desc,
             is_open,
@@ -369,6 +370,7 @@ fn render_items_list(
                         let on_select = on_select.clone();
                         let host_id = host.id;
                         let is_favorite = host.favorite;
+                        let os_icon = host.os_id.as_deref().and_then(crate::icons::os_icon);
                         let desc = match host.kind {
                             ConnectionKind::Serial => host.host.clone(),
                             ConnectionKind::Telnet if host.username.is_empty() => {
@@ -379,6 +381,7 @@ fn render_items_list(
                         host_item(
                             ElementId::Name(format!("{id_prefix}-host-{i}").into()),
                             "icons/server.svg",
+                            os_icon,
                             host.name.clone(),
                             Some(desc),
                             is_open,
@@ -400,9 +403,11 @@ fn render_items_list(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn host_item(
     id: ElementId,
     icon_path: &'static str,
+    color_icon_path: Option<&'static str>,
     label: impl Into<SharedString>,
     description: Option<impl Into<SharedString>>,
     enabled: bool,
@@ -436,13 +441,16 @@ fn host_item(
                 el.bg(rgb(command_bg()))
             }
         })
-        .child(
+        .child(if let Some(path) = color_icon_path {
+            crate::icons::color_icon(path, px(16.0)).into_any_element()
+        } else {
             svg()
                 .path(icon_path)
                 .size_4()
                 .text_color(rgb(text_muted()))
-                .flex_shrink_0(),
-        )
+                .flex_shrink_0()
+                .into_any_element()
+        })
         .child(
             div()
                 .flex_1()
