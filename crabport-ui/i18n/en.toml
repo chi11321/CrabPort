@@ -395,6 +395,10 @@ transfer_paused = "Paused"
 transfer_cancelling = "Cancelling"
 transfer_cancelled = "Cancelled"
 transfer_waiting = "Waiting"
+transfer_pause_all = "Pause All"
+transfer_resume_all = "Resume All"
+transfer_cancel_all = "Cancel All"
+transfer_clear_history = "Clear transfer history"
 
 [sftp.progress]
 download = "Download"

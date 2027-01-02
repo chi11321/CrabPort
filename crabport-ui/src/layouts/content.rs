@@ -314,8 +314,10 @@ pub fn render_content(
                 let transfers_for_drop = ctx.transfers.clone();
                 let on_download_for_drop = term_entity_for_drop.clone().map(|entity| {
                     move |drag: &SftpDragValue, cx: &mut App| {
-                        let remote_path = drag.remote_path.clone();
-                        let name = drag.name.clone();
+                        let items = drag.items.clone();
+                        if items.is_empty() {
+                            return;
+                        }
                         let transfers = transfers_for_drop.clone();
                         let rx = cx.prompt_for_paths(PathPromptOptions {
                             files: false,
@@ -330,29 +332,31 @@ pub fn render_content(
                                 _ => None,
                             };
                             let Some(dest_dir) = picked else { return };
-                            let local_path = dest_dir.join(&name).to_string_lossy().into_owned();
                             let _ = cx.update(|cx| {
-                                // Same job registration as the SFTP panel's
-                                // download callback, so a dropped file is
-                                // pause/cancel-able from the transfer panel.
-                                let control = crabport_sftp::TransferControl::new();
-                                let label = crate::views::sftp::transfer_label(&remote_path);
-                                let job_control = control.clone();
-                                let _ = transfers.update(cx, |center, cx| {
-                                    center.start_job(
-                                        SftpTransferKind::Download,
-                                        label,
-                                        job_control,
-                                        cx,
-                                    );
-                                });
-                                entity.read_with(cx, |view, _cx| {
-                                    view.sftp_download_controlled(
-                                        &remote_path,
-                                        &local_path,
-                                        control,
-                                    );
-                                });
+                                // Register a transfer job per dragged entry so
+                                // every file can be paused / cancelled cleanly.
+                                for item in &items {
+                                    let local_path =
+                                        dest_dir.join(&item.name).to_string_lossy().into_owned();
+                                    let control = crabport_sftp::TransferControl::new();
+                                    let label = crate::views::sftp::transfer_label(&item.path);
+                                    let job_control = control.clone();
+                                    let _ = transfers.update(cx, |center, cx| {
+                                        center.start_job(
+                                            SftpTransferKind::Download,
+                                            label,
+                                            job_control,
+                                            cx,
+                                        );
+                                    });
+                                    entity.read_with(cx, |view, _cx| {
+                                        view.sftp_download_controlled(
+                                            &item.path,
+                                            &local_path,
+                                            control,
+                                        );
+                                    });
+                                }
                             });
                         })
                         .detach();
@@ -885,15 +889,20 @@ pub fn render_content(
                 //   they never overlap shell output).
                 if is_sftp_tab {
                     let transfers = ctx.transfers.clone();
-                    let on = transfers.read_with(cx, |c, _| c.is_open());
+                    let (on, active_count) =
+                        transfers.read_with(cx, |c, _| (c.is_open(), c.active_count()));
                     vec![
                         ToolbarSlideItem::new(
                             "toolbar-sftp-transfers-slide",
                             true,
                             0.0,
                             Some(
-                                crate::views::sftp::render_transfers_toggle(transfers, on)
-                                    .into_any_element(),
+                                crate::views::sftp::render_transfers_toggle(
+                                    transfers,
+                                    on,
+                                    active_count,
+                                )
+                                .into_any_element(),
                             ),
                         )
                         .into_any_element(),

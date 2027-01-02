@@ -36,7 +36,6 @@ use crate::components::color_picker::{ColorPickerPopover, render_color_swatch_tr
 use crate::components::input::StyledInput;
 use crate::components::settings_section::Section;
 use crate::components::tab_transition::TabContentTransition;
-use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::components::window_layout::{
     SidebarTabEntry, render_sidebar_window, render_tab_sidebar,
 };
@@ -446,15 +445,8 @@ impl Render for ThemeEditorWindow {
 
         let content: AnyElement = self.render_group_pane(cx).into_any_element();
 
-        // Same client-controls top offset as Settings/About: on Windows and
-        // Linux the 44px window-controls strip overlaps the content pane.
-        let content = if HAS_CLIENT_CONTROLS {
-            div().pt_6().h_full().child(content).into_any_element()
-        } else {
-            content
-        };
-
         render_sidebar_window(
+            "theme-editor",
             render_tab_sidebar(entries, px(170.0), self.group_idx, move |idx, _w, cx| {
                 handle.update(cx, |view, cx| {
                     view.group_idx = idx;
@@ -465,19 +457,6 @@ impl Render for ThemeEditorWindow {
             }),
             content,
         )
-        .when(HAS_CLIENT_CONTROLS, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .h_11()
-                    .flex()
-                    .items_center()
-                    .pr_2()
-                    .child(WindowControls::new("theme-editor")),
-            )
-        })
         .child(self.color_picker.clone())
     }
 }

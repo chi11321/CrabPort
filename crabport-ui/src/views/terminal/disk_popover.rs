@@ -22,13 +22,13 @@ use crate::color::*;
 use crate::components::active_pill::ActivePill;
 use crate::components::list_row::mono_font;
 use crate::components::scroll::ScrollbarOverlay;
-use crate::layouts::toolbar::human_bytes;
+use crate::layouts::toolbar::{color_accent, human_bytes};
 use crate::motion::{EASE_FLUID, RADIUS_LG, RADIUS_SM, duration_moderate, duration_popover};
 use crate::views::terminal::toolbar::disk_pressure_color;
 
 const PANEL_W: f32 = 328.0;
 const MAX_PANEL_H: f32 = 360.0;
-const HEADER_H: f32 = 34.0;
+const HEADER_H: f32 = 40.0;
 const ROW_H: f32 = 50.0;
 const DIVIDER_H: f32 = 9.0;
 const LIST_PAD_Y: f32 = 8.0;
@@ -489,11 +489,12 @@ impl Render for DiskPopover {
                         })
                     })
                     // Compact header
-                    .child(
+                    .child({
+                        let accent = color_accent();
                         div()
                             .h(px(HEADER_H))
                             .flex_shrink_0()
-                            .px_3()
+                            .px_3p5()
                             .border_b_1()
                             .border_color(rgb(border()))
                             .flex()
@@ -505,16 +506,25 @@ impl Render for DiskPopover {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .child(
-                                        svg()
-                                            .path("icons/hard-drive.svg")
-                                            .size(px(13.0))
-                                            .text_color(rgb(text_muted())),
+                                        div()
+                                            .size(px(22.0))
+                                            .rounded(RADIUS_SM)
+                                            .bg(rgba((accent << 8) | 0x1E))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                svg()
+                                                    .path("icons/hard-drive.svg")
+                                                    .size(px(13.0))
+                                                    .text_color(rgb(accent)),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(text_primary()))
                                             .child(t!("toolbar.disk_usage").to_string()),
@@ -526,8 +536,8 @@ impl Render for DiskPopover {
                                     .text_size(px(11.0))
                                     .text_color(rgb(text_muted()))
                                     .child(format_ratio(disk.used, disk.total)),
-                            ),
-                    )
+                            )
+                    })
                     // Scrollable volume list
                     .child(
                         div()

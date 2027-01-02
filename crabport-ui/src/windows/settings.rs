@@ -34,7 +34,6 @@ use crate::components::number_input::{StyledNumberInput, subscribe_number_filter
 use crate::components::segmented_control::{Segment, SegmentedControl};
 use crate::components::settings_section::Section;
 use crate::components::tab_transition::TabContentTransition;
-use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::components::window_layout::{
     SidebarTabEntry, render_sidebar_window, render_tab_sidebar,
 };
@@ -2092,16 +2091,6 @@ impl Render for SettingsWindow {
             SettingsTab::Sync => self.render_sync_pane(cx).into_any_element(),
         };
 
-        // The content pane is overlapped at the top by the `h_11` (44px)
-        // client-side window controls strip on Windows/Linux. Push content
-        // down by that height so the first section header isn't hidden under
-        // the buttons. macOS uses the native title bar and renders no
-        // overlap, so no padding is added there.
-        let content = if HAS_CLIENT_CONTROLS {
-            div().pt_6().h_full().child(content).into_any_element()
-        } else {
-            content
-        };
         let sub_key: u64 = match self.ai_sub_page {
             None => 0,
             Some(AiSubPage::Providers) => 1,
@@ -2116,6 +2105,7 @@ impl Render for SettingsWindow {
         );
 
         render_sidebar_window(
+            "settings",
             render_tab_sidebar(
                 SettingsTab::sidebar_entries(),
                 px(180.0),
@@ -2156,19 +2146,6 @@ impl Render for SettingsWindow {
                 }))
             },
         )
-        .when(HAS_CLIENT_CONTROLS, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .h_11()
-                    .flex()
-                    .items_center()
-                    .pr_2()
-                    .child(WindowControls::new("settings")),
-            )
-        })
     }
 }
 

@@ -7,11 +7,12 @@ The UI SVG icons under `crabport-ui/assets/icons/*.svg` are sourced from
 the lucide icon set (https://lucide.dev), licensed under the ISC License.
 See `lucide-icons-ISC.txt`.
 
-## Catppuccin VSCode Icons (file-type icons)
+## Material Icon Theme (file-type icons)
 
 The file-type SVG icons under `crabport-ui/assets/icons/file-types/` are
-sourced from Catppuccin VSCode Icons (https://github.com/catppuccin/vscode-icons),
-licensed under the MIT License. See `catppuccin-vscode-icons-MIT.txt`.
+sourced from Material Icon Theme
+(https://github.com/material-extensions/vscode-material-icon-theme),
+licensed under the MIT License. See `material-icon-theme-MIT.txt`.
 
 ## Lobe Icons (AI model & provider icons)
 

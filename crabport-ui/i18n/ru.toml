@@ -395,6 +395,10 @@ transfer_paused = "Пауза"
 transfer_cancelling = "Отмена"
 transfer_cancelled = "Отменено"
 transfer_waiting = "Ожидание"
+transfer_pause_all = "Пауза все"
+transfer_resume_all = "Продолжить все"
+transfer_cancel_all = "Отменить все"
+transfer_clear_history = "Очистить историю передач"
 
 [sftp.progress]
 download = "Скачивание"

@@ -785,7 +785,7 @@ pub(super) fn file_row_visuals(
             .into_any_element()
     } else {
         let icon_path = crate::icons::file_type_icon(&name, is_dir);
-        crate::icons::color_icon(icon_path, px(15.0))
+        crate::icons::color_icon(icon_path, px(16.0))
             .when(is_hidden && !is_selected, |el| el.opacity(0.6))
             .into_any_element()
     };
@@ -1066,6 +1066,19 @@ pub(crate) fn apply_selection_click(
         selected.insert(clicked_name.to_string());
         *anchor = Some(clicked_name.to_string());
     }
+}
+
+/// Returns `true` when a plain left `mouse_down` landed on a row that is
+/// already part of a multi-selection (`selected.len() > 1`). Callers should
+/// defer collapsing the selection until `on_click` (mouse-up without drag) so
+/// dragging any selected row carries the entire multi-selection.
+pub(crate) fn should_defer_multiselect_collapse(
+    selected: &FxHashSet<String>,
+    clicked_name: &str,
+    shift: bool,
+    secondary: bool,
+) -> bool {
+    !shift && !secondary && selected.len() > 1 && selected.contains(clicked_name)
 }
 
 #[cfg(test)]

@@ -24,7 +24,6 @@ use crate::color::*;
 use crate::components::button::Button;
 use crate::components::scroll::ScrollbarOverlay;
 use crate::components::tab_transition::TabContentTransition;
-use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::components::window_layout::{
     SidebarTabEntry, render_sidebar_window, render_tab_sidebar,
 };
@@ -38,11 +37,11 @@ use crate::version_check::{UpdateController, UpdateStatus, format_download_progr
 const LICENSE_NAME: &str = "Apache License 2.0";
 
 // In-app icons under `assets/icons/` are sourced from open-source icon sets:
-// lucide (ISC), Catppuccin VSCode Icons (MIT), Lobe Icons (MIT), Simple Icons
+// lucide (ISC), Material Icon Theme (MIT), Lobe Icons (MIT), Simple Icons
 // (CC0-1.0), and Devicon (MIT). Full license texts ship under
 // `THIRD-PARTY-LICENSES/`.
 const ICONS_NAME: &str =
-    "lucide (ISC) · Catppuccin Icons (MIT) · Lobe Icons (MIT) · Simple Icons (CC0) · Devicon (MIT)";
+    "lucide (ISC) · Material Icon Theme (MIT) · Lobe Icons (MIT) · Simple Icons (CC0) · Devicon (MIT)";
 
 // Build-time-generated dependency table. See `crabport-ui/build.rs`.
 include!(concat!(env!("OUT_DIR"), "/about_dependencies.rs"));
@@ -654,16 +653,6 @@ impl Render for AboutWindow {
             AboutTab::License => self.render_license_pane(cx).into_any_element(),
         };
 
-        // The content pane is overlapped at the top by the `h_11` (44px)
-        // client-side window controls strip on Windows/Linux. Push content
-        // down by that height so the first row of text/controls isn't
-        // hidden under the buttons. macOS uses the native title bar and
-        // renders no overlap, so no padding is added there.
-        let content = if HAS_CLIENT_CONTROLS {
-            div().pt_6().h_full().child(content).into_any_element()
-        } else {
-            content
-        };
         let content = TabContentTransition::vertical(
             "about-tab-content",
             selected_idx as u64,
@@ -672,6 +661,7 @@ impl Render for AboutWindow {
         );
 
         render_sidebar_window(
+            "about",
             render_tab_sidebar(
                 AboutTab::sidebar_entries(),
                 px(160.0),
@@ -685,18 +675,5 @@ impl Render for AboutWindow {
             ),
             content,
         )
-        .when(HAS_CLIENT_CONTROLS, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .h_11()
-                    .flex()
-                    .items_center()
-                    .pr_2()
-                    .child(WindowControls::new("about")),
-            )
-        })
     }
 }
