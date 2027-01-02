@@ -1313,6 +1313,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabport-file-drag"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "tracing",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+]
+
+[[package]]
 name = "crabport-proxy"
 version = "0.2.2"
 dependencies = [
@@ -1432,6 +1442,7 @@ dependencies = [
  "crabport-ai",
  "crabport-blocks",
  "crabport-core",
+ "crabport-file-drag",
  "crabport-serial",
  "crabport-sftp",
  "crabport-ssh",

@@ -129,6 +129,20 @@ pub struct SftpTransferBytes {
     pub total: u64,
 }
 
+/// One entry returned by [`CrabPortTerminal::sftp_list_tree`] when expanding
+/// remote directories for OS-native outbound file drag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpTreeEntry {
+    /// Relative path rooted at the dragged directory's basename
+    /// (e.g. `"logs"`, `"logs/app.log"`, `"logs/2027/err.log"`).
+    pub relative_path: String,
+    /// Full remote path on the server.
+    pub remote_path: String,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+    pub modified: Option<i64>,
+}
+
 /// Which direction an SFTP transfer ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SftpTransferKind {
@@ -333,6 +347,33 @@ pub trait CrabPortTerminal: Send + Sync {
         _control: std::sync::Arc<crabport_sftp::TransferControl>,
     ) {
         self.sftp_upload_batch(_items);
+    }
+
+    /// Stream a single remote file directly to a synchronous [`std::io::Read`]
+    /// handle (used by Windows OLE virtual-file drag `IStream` so File Explorer
+    /// writes straight to the drop folder without a temporary file).
+    fn sftp_download_stream_controlled(
+        &self,
+        _remote_path: &str,
+        _control: std::sync::Arc<crabport_sftp::TransferControl>,
+    ) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "SFTP streaming download not supported by this backend",
+        ))
+    }
+
+    /// Recursively list a remote directory (bounded) for OS-native outbound
+    /// folder drags. The returned receiver resolves once with the flattened
+    /// tree (directories before their children).
+    fn sftp_list_tree(
+        &self,
+        _remote_path: &str,
+        _root_name: &str,
+    ) -> async_channel::Receiver<std::result::Result<Vec<SftpTreeEntry>, String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = tx.try_send(Err("SFTP tree listing not supported".to_string()));
+        rx
     }
 
     /// Create a directory on the remote host at `remote_path`. Parent
@@ -2002,6 +2043,25 @@ impl TerminalSession {
         control: std::sync::Arc<crabport_sftp::TransferControl>,
     ) {
         self.backend.sftp_upload_batch_controlled(items, control);
+    }
+
+    /// See [`CrabPortTerminal::sftp_download_stream_controlled`].
+    pub fn sftp_download_stream_controlled(
+        &self,
+        remote_path: &str,
+        control: std::sync::Arc<crabport_sftp::TransferControl>,
+    ) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        self.backend
+            .sftp_download_stream_controlled(remote_path, control)
+    }
+
+    /// See [`CrabPortTerminal::sftp_list_tree`].
+    pub fn sftp_list_tree(
+        &self,
+        remote_path: &str,
+        root_name: &str,
+    ) -> async_channel::Receiver<std::result::Result<Vec<SftpTreeEntry>, String>> {
+        self.backend.sftp_list_tree(remote_path, root_name)
     }
 
     /// Delete a remote file or directory.

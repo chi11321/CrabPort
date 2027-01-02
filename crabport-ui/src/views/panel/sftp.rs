@@ -597,7 +597,9 @@ impl Render for SftpPanel {
         let on_upload = self.on_upload.clone();
         let on_upload_for_drop = on_upload.clone();
         let cwd_for_drop = cwd.clone();
-        let drag_over = self.drag_over;
+        let drag_over = self.drag_over
+            && _cx.has_active_drag()
+            && !crabport_file_drag::is_external_drag_active();
         let entity_for_drop = _cx.entity().downgrade();
         let entity_for_list = entity_for_drop.clone();
 
@@ -735,12 +737,17 @@ impl Render for SftpPanel {
                             let on_upload = on_upload_for_drop.clone();
                             let cwd = cwd_for_drop.clone();
                             let entity = entity_for_drop.clone();
-                            if let Some(cwd) = cwd {
-                                let cwd_str = cwd.as_str().to_string();
-                                let _ = entity.update(cx, |view, cx| {
+                            let _ = entity.update(cx, |view, cx| {
+                                if view.drag_over {
                                     view.drag_over = false;
                                     cx.notify();
-                                });
+                                }
+                            });
+                            if crabport_file_drag::is_external_drag_active() {
+                                return;
+                            }
+                            if let Some(cwd) = cwd {
+                                let cwd_str = cwd.as_str().to_string();
                                 for local in paths.paths() {
                                     let name = local
                                         .file_name()
@@ -763,7 +770,8 @@ impl Render for SftpPanel {
                         let entity = entity_for_list.clone();
                         move |e, _w, cx| {
                             let _ = entity.update(cx, |view, cx| {
-                                let should = e.bounds.contains(&e.event.position);
+                                let should = !crabport_file_drag::is_external_drag_active()
+                                    && e.bounds.contains(&e.event.position);
                                 if view.drag_over != should {
                                     view.drag_over = should;
                                     cx.notify();
@@ -822,6 +830,8 @@ impl Render for SftpPanel {
                                             collect_drag_items(
                                                 &name,
                                                 is_dir,
+                                                entry_size,
+                                                entry.modified,
                                                 target_path.clone(),
                                                 all_entries,
                                                 &this.selected,

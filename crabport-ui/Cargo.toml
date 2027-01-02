@@ -10,6 +10,7 @@ crabport-core = { path = "../crabport-core" }
 crabport-ai = { path = "../crabport-ai" }
 crabport-terminal = { path = "../crabport-terminal" }
 crabport-blocks = { path = "../crabport-blocks" }
+crabport-file-drag = { path = "../crabport-file-drag" }
 crabport-ssh = { path = "../crabport-ssh" }
 crabport-sftp = { path = "../crabport-sftp" }
 crabport-telnet = { path = "../crabport-telnet" }

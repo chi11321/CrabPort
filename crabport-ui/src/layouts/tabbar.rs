@@ -23,6 +23,14 @@ const TAB_REORDER_FLIP_DURATION: Duration = Duration::from_millis(240);
 /// Horizontal margin between adjacent tabs in `#tabbar-scroll`.
 const TAB_SLOT_GAP: f32 = 4.0;
 
+/// Width and height (in logical pixels) of the `+` new-tab button.
+/// Matches the `h_8` (`32px`) tab chips so it aligns cleanly beside them.
+const ADD_TAB_BTN_SIZE: f32 = 32.0;
+
+/// Width (in logical pixels) of the soft left fade mask shown beside the `+`
+/// button when overflowing tabs tuck underneath it.
+const ADD_TAB_FADE_WIDTH: f32 = 16.0;
+
 /// Minimum pointer travel (in logical pixels) before a press on a top tab chip
 /// promotes into a drag gesture. GPUI's built-in `div` drag threshold is only
 /// 2px, which frequently fires on micro-jitter during normal clicks.
@@ -173,9 +181,6 @@ struct TabSlot {
 struct AnimatedTabStripState {
     initialized: bool,
     slots: Vec<TabSlot>,
-    /// Previous frame's steady-state layout X per slot (excluding FLIP offset),
-    /// used to detect discrete slot swaps without re-triggering mid-glide.
-    last_layout_x: HashMap<u64, f32>,
     /// When a split pane is dropped onto its live synthetic preview slot,
     /// rekey that slot to the newly detached real tab ID in place so there is
     /// zero exit collapse or enter bounce.
@@ -212,6 +217,102 @@ fn tab_base_width(kind: TabKind) -> f32 {
         TabKind::Home => 98.0,
         TabKind::Sftp => 100.0,
         TabKind::Terminal => 168.0,
+    }
+}
+
+/// Animated width and trailing margin for a single tab slot in `#tabbar-scroll`.
+/// Shared between slot rendering and `+` button positioning so the `+` button
+/// moves in exact lockstep with tab enter/exit animations.
+#[inline]
+fn tab_slot_anim_metrics(slot: &TabSlot) -> (f32, f32) {
+    let base_w = tab_base_width(slot.kind);
+    let p = slot.cur;
+    let p_clamped = p.clamp(0.0, 1.0);
+    // Allow subtle spring overshoot on width while clamping gap.
+    let anim_w = (base_w * p.clamp(0.0, 1.04)).max(0.0);
+    let anim_mr = TAB_SLOT_GAP * p_clamped;
+    (anim_w, anim_mr)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AddButtonLayout {
+    /// Horizontal offset inside `#tabbar-scroll-region` (in logical pixels).
+    x: f32,
+    /// True once tabs reach the right edge of the scroll region and the `+`
+    /// button clamps in place instead of moving further right.
+    pinned: bool,
+    /// How many logical pixels of tab content currently extend behind the `+`
+    /// button's left edge (`0.0` when unpinned or scrolled to the far right).
+    overlap_px: f32,
+}
+
+/// Compute the `+` new-tab button's position and pinning state inside
+/// `#tabbar-scroll-region`.
+///
+/// - When tabs fit within the viewport (`tabs_content_w + btn_size <= viewport_w`),
+///   the button hugs the rightmost tab at `x = tabs_content_w` (gliding smoothly
+///   with tab enter/exit animations).
+/// - Once tabs hit the right boundary, the button pins at
+///   `x = viewport_w - btn_size` above the tab layer; `overlap_px` tracks how
+///   much tab content currently sits underneath it so the opaque backing and
+///   left fade mask appear smoothly only while tabs tuck behind `+`.
+fn compute_add_button_layout(
+    tabs_content_w: f32,
+    scroll_offset_x: f32,
+    viewport_w: f32,
+    btn_size: f32,
+) -> AddButtonLayout {
+    let content_w = tabs_content_w.max(0.0);
+    if viewport_w <= 1.0 {
+        return AddButtonLayout {
+            x: content_w,
+            pinned: false,
+            overlap_px: 0.0,
+        };
+    }
+
+    let max_x = (viewport_w - btn_size).max(0.0);
+    let max_scroll = (content_w + btn_size - viewport_w).max(0.0);
+    let effective_scroll_x = scroll_offset_x.clamp(-max_scroll, 0.0);
+    let natural_x = (content_w + effective_scroll_x).max(0.0);
+
+    let pinned = content_w > max_x + 0.5;
+    let x = natural_x.min(max_x);
+    let overlap_px = (natural_x - max_x).max(0.0);
+
+    AddButtonLayout {
+        x,
+        pinned,
+        overlap_px,
+    }
+}
+
+/// Forward wheel scroll events into `#tabbar-scroll` and notify the parent view
+/// so the `+` overlay's overlap mask updates in lockstep with scrolling.
+fn handle_tabbar_wheel_scroll(
+    scroll_handle: &ScrollHandle,
+    view_id: EntityId,
+    event: &ScrollEvent,
+    window: &Window,
+    cx: &mut App,
+) {
+    let max_x: f32 = scroll_handle.max_offset().x.into();
+    if max_x <= 0.5 {
+        return;
+    }
+    let delta = event.delta.pixel_delta(window.line_height());
+    let dx: f32 = delta.x.into();
+    let dy: f32 = delta.y.into();
+    let step = if dx.abs() > 0.01 { dx } else { dy };
+    if step.abs() <= 0.01 {
+        return;
+    }
+    let offset = scroll_handle.offset();
+    let next_x = (f32::from(offset.x) + step).clamp(-max_x, 0.0);
+    if (next_x - f32::from(offset.x)).abs() > 0.01 {
+        scroll_handle.set_offset(point(px(next_x), offset.y));
+        cx.stop_propagation();
+        cx.notify(view_id);
     }
 }
 
@@ -275,7 +376,6 @@ impl AnimatedTabStripState {
                     x_offset: MotionScalar::scalar(0.0),
                 })
                 .collect();
-            self.seed_steady_layout_x();
             let display = self
                 .slots
                 .iter()
@@ -299,9 +399,6 @@ impl AnimatedTabStripState {
             slot.id = new_tab.id;
             slot.title = new_tab.title.clone().into();
             slot.kind = new_tab.kind;
-            if let Some(prev_x) = self.last_layout_x.remove(&preview_id) {
-                self.last_layout_x.insert(new_tab.id, prev_x);
-            }
         }
 
         // 1. Advance existing enter/exit & FLIP X transitions first so any
@@ -366,6 +463,21 @@ impl AnimatedTabStripState {
             }
         }
 
+        // Snapshot each existing slot's actual flexbox X *before* reordering
+        // (using live animated widths of all slots, including exiting ones).
+        // Comparing this against post-reorder flexbox X isolates true discrete
+        // reorder jumps from continuous enter/exit width animations so closing
+        // or opening a tab never double-animates or kicks trailing tabs.
+        let mut pre_reorder_x: HashMap<u64, f32> = HashMap::with_capacity(self.slots.len());
+        {
+            let mut cursor_x = 0.0_f32;
+            for slot in &self.slots {
+                pre_reorder_x.insert(slot.id, cursor_x);
+                let (w, mr) = tab_slot_anim_metrics(slot);
+                cursor_x += w + mr;
+            }
+        }
+
         // 3. Reconcile slot order to `effective_tabs` and insert new slots.
         let mut live_by_id: HashMap<u64, TabSlot> = HashMap::new();
         let mut exiting_slots: Vec<(usize, TabSlot)> = Vec::new();
@@ -412,31 +524,30 @@ impl AnimatedTabStripState {
         // 4. Prune tabs whose exit animation has finished.
         self.slots.retain(|slot| !(slot.exiting && !slot.running));
 
-        // 5. Unified FLIP X-glide for every non-exiting slot (both real tabs
-        //    and any dragged pane preview slot).
+        // 5. Unified FLIP X-glide for every non-exiting slot whose actual
+        //    flexbox X jumped discontinuously during Step 3 (tab reorder or
+        //    pane-detach preview moving across siblings).
         let mut cursor_x = 0.0_f32;
-        let mut new_layout_x: HashMap<u64, f32> = HashMap::with_capacity(self.slots.len());
         for slot in &mut self.slots {
+            let new_x = cursor_x;
+            let (w, mr) = tab_slot_anim_metrics(slot);
+            cursor_x += w + mr;
             if slot.exiting {
                 continue;
             }
-            let new_x = cursor_x;
-            if let Some(&prev_x) = self.last_layout_x.get(&slot.id)
+            if let Some(&prev_x) = pre_reorder_x.get(&slot.id)
                 && (prev_x - new_x).abs() > 0.5
             {
                 let prev_visual_x = prev_x + slot.x_offset.value();
                 let jump = prev_visual_x - new_x;
-                if jump.abs() > 0.5 && !flip_duration.is_zero() {
+                if jump.abs() > 0.5 && animate && !flip_duration.is_zero() {
                     slot.x_offset
                         .start_from([jump], [0.0], flip_duration, EASE_FLUID, now, true);
                 } else {
                     slot.x_offset.snap_value(0.0);
                 }
             }
-            new_layout_x.insert(slot.id, new_x);
-            cursor_x += tab_base_width(slot.kind) + TAB_SLOT_GAP;
         }
-        self.last_layout_x = new_layout_x;
 
         let display: Vec<(TabSlot, bool)> = self
             .slots
@@ -452,17 +563,6 @@ impl AnimatedTabStripState {
             .iter()
             .any(|s| s.running || s.x_offset.is_running());
         (display, animating)
-    }
-
-    fn seed_steady_layout_x(&mut self) {
-        self.last_layout_x.clear();
-        let mut cursor_x = 0.0_f32;
-        for slot in &self.slots {
-            if !slot.exiting {
-                self.last_layout_x.insert(slot.id, cursor_x);
-                cursor_x += tab_base_width(slot.kind) + TAB_SLOT_GAP;
-            }
-        }
     }
 }
 
@@ -560,11 +660,8 @@ fn render_animated_tab_slot(
     drag_gate: &Rc<Cell<Option<Point<Pixels>>>>,
 ) -> impl IntoElement + use<> {
     let base_w = tab_base_width(slot.kind);
-    let p = slot.cur;
-    let p_clamped = p.clamp(0.0, 1.0);
-    // Allow subtle spring overshoot on width while clamping opacity & gap.
-    let anim_w = (base_w * p.clamp(0.0, 1.04)).max(0.0);
-    let anim_mr = TAB_SLOT_GAP * p_clamped;
+    let p_clamped = slot.cur.clamp(0.0, 1.0);
+    let (anim_w, anim_mr) = tab_slot_anim_metrics(slot);
     let y_offset = (1.0 - p_clamped) * 3.0;
     let x_offset = slot.x_offset.value();
     let is_synthetic_pane = (slot.id & DETACH_PREVIEW_ID_BIT) != 0;
@@ -711,24 +808,7 @@ fn render_animated_tab_slot(
             cx.stop_propagation();
         })
         .on_scroll(move |event: &ScrollEvent, window, cx| {
-            let max_x: f32 = scroll_handle.max_offset().x.into();
-            if max_x <= 0.5 {
-                return;
-            }
-            let delta = event.delta.pixel_delta(window.line_height());
-            let dx: f32 = delta.x.into();
-            let dy: f32 = delta.y.into();
-            let step = if dx.abs() > 0.01 { dx } else { dy };
-            if step.abs() <= 0.01 {
-                return;
-            }
-            let offset = scroll_handle.offset();
-            let next_x = (f32::from(offset.x) + step).clamp(-max_x, 0.0);
-            if (next_x - f32::from(offset.x)).abs() > 0.01 {
-                scroll_handle.set_offset(point(px(next_x), offset.y));
-                cx.stop_propagation();
-                cx.notify(view_id);
-            }
+            handle_tabbar_wheel_scroll(&scroll_handle, view_id, event, window, cx);
         })
         .child(inner);
 
@@ -897,11 +977,31 @@ impl RenderOnce for TabBarElement {
             px(0.0)
         };
 
+        // Reserve only the platform window controls on Win/Linux (3 × 36px
+        // buttons + 2 × 4px gaps + 4px left + 4px right = 124px). On macOS
+        // leave 6px so the 32px pinned `+` button's center sits 22px from the
+        // right edge, aligned with the bottom toolbar's rightmost button.
         let right_reserve = if HAS_CLIENT_CONTROLS {
-            px(36.0 * 4.0 + 4.0 * 3.0 + 8.0)
+            px(36.0 * 3.0 + 4.0 * 2.0 + 8.0)
         } else {
-            px(36.0 + 4.0 + 8.0)
+            px(6.0)
         };
+
+        let tabs_content_w: f32 = display_slots
+            .iter()
+            .map(|(slot, _)| {
+                let (w, mr) = tab_slot_anim_metrics(slot);
+                w + mr
+            })
+            .sum();
+        let scroll_viewport_w = f32::from(scroll_bounds_cell.get().size.width);
+        let scroll_offset_x = f32::from(scroll_handle.offset().x);
+        let add_layout = compute_add_button_layout(
+            tabs_content_w,
+            scroll_offset_x,
+            scroll_viewport_w,
+            ADD_TAB_BTN_SIZE,
+        );
 
         let backdrop = attach_tabbar_drop_handlers(
             div()
@@ -930,23 +1030,35 @@ impl RenderOnce for TabBarElement {
             .clone();
         let drag_gate_paint = drag_gate.clone();
 
+        let scroll_handle_for_strip = scroll_handle.clone();
         let scroll_strip = attach_tabbar_drop_handlers(
             div()
                 .id("tabbar-scroll")
                 .relative()
-                .flex_1()
-                .min_w_0()
-                .h_full()
+                .size_full()
                 .flex()
                 .items_center()
-                .pr_2()
                 .overflow_x_scroll()
                 .overflow_y_hidden()
                 .track_scroll(&scroll_handle)
+                .on_scroll(move |event: &ScrollEvent, window, cx| {
+                    handle_tabbar_wheel_scroll(
+                        &scroll_handle_for_strip,
+                        view_id,
+                        event,
+                        window,
+                        cx,
+                    );
+                })
                 .child(
                     canvas(
-                        move |bounds, _window, _cx| {
+                        move |bounds, window, _cx| {
+                            let prev_w = f32::from(scroll_bounds_cell.get().size.width);
                             scroll_bounds_cell.set(bounds);
+                            let new_w = f32::from(bounds.size.width);
+                            if (new_w - prev_w).abs() > 0.5 {
+                                window.request_animation_frame();
+                            }
                         },
                         move |_bounds, (), window, _cx| {
                             // Capture-phase drag gate: suppress GPUI's built-in 2px
@@ -1005,9 +1117,101 @@ impl RenderOnce for TabBarElement {
                         &drop_ctx,
                         &drag_gate,
                     )
-                })),
+                }))
+                // Explicit trailing spacer guarantees `#tabbar-scroll` can always
+                // scroll far enough to clear the pinned `+` button completely.
+                .child(div().w(px(ADD_TAB_BTN_SIZE)).h_px().flex_shrink_0()),
             &drop_ctx,
         );
+
+        let bar_bg = bg_tab_bar();
+        let show_overlap_chrome = add_layout.overlap_px > 0.5;
+        let fade_opacity = (add_layout.overlap_px / ADD_TAB_FADE_WIDTH).clamp(0.0, 1.0);
+        let fade_w = ADD_TAB_FADE_WIDTH.min(add_layout.x);
+        let scroll_handle_for_add = scroll_handle.clone();
+
+        let add_button_overlay = attach_tabbar_drop_handlers(
+            div()
+                .id("tabbar-add-overlay")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(add_layout.x))
+                .w(px(ADD_TAB_BTN_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(show_overlap_chrome, |el| el.bg(rgb(bar_bg)))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_scroll(move |event: &ScrollEvent, window, cx| {
+                    handle_tabbar_wheel_scroll(
+                        &scroll_handle_for_add,
+                        view_id,
+                        event,
+                        window,
+                        cx,
+                    );
+                })
+                .child(
+                    Button::new("tab-add")
+                        .tab()
+                        .centered(true)
+                        .child(
+                            svg()
+                                .path("icons/plus.svg")
+                                .size_4()
+                                .text_color(rgb(text_muted())),
+                        )
+                        .h(px(ADD_TAB_BTN_SIZE))
+                        .w(px(ADD_TAB_BTN_SIZE))
+                        .border_0()
+                        .px_0()
+                        .text_sm()
+                        .occlude_mouse()
+                        .on_click(move |_e, w, cx| {
+                            h.update(cx, |app, cx| {
+                                let cmd = app.app_ctx.command_palette.clone();
+                                cmd.update(cx, |cmd, cx| {
+                                    cmd.open(w, cx);
+                                });
+                                cx.notify();
+                            });
+                        }),
+                ),
+            &drop_ctx,
+        );
+
+        let scroll_region = div()
+            .id("tabbar-scroll-region")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(scroll_strip)
+            .when(show_overlap_chrome && fade_w > 0.5, |el| {
+                let fade_mask = linear_gradient(
+                    90.0,
+                    linear_color_stop(rgba((bar_bg << 8) | 0x00), 0.0),
+                    linear_color_stop(rgb(bar_bg), 1.0),
+                );
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px((add_layout.x - fade_w).max(0.0)))
+                        .w(px(fade_w))
+                        .opacity(fade_opacity)
+                        .bg(fade_mask),
+                )
+            })
+            .child(add_button_overlay);
 
         div()
             .id("tabbar")
@@ -1073,56 +1277,31 @@ impl RenderOnce for TabBarElement {
                                     .bg(rgb(border())),
                             )
                     })
-                    .child(scroll_strip),
+                    .child(scroll_region),
             )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .bottom_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .pr_1()
-                    .py_1()
-                    .bg(rgb(bg_tab_bar()))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        Button::new("tab-add")
-                            .tab()
-                            .centered(true)
-                            .child(
-                                svg()
-                                    .path("icons/plus.svg")
-                                    .size_4()
-                                    .text_color(rgb(text_muted())),
-                            )
-                            .h_9()
-                            .w_9()
-                            .border_0()
-                            .px_0()
-                            .text_sm()
-                            .occlude_mouse()
-                            .on_click(move |_e, w, cx| {
-                                h.update(cx, |app, cx| {
-                                    let cmd = app.app_ctx.command_palette.clone();
-                                    cmd.update(cx, |cmd, cx| {
-                                        cmd.open(w, cx);
-                                    });
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .when(HAS_CLIENT_CONTROLS, |el| {
-                        el.child(WindowControls::new("main"))
-                    }),
-            )
+            .when(HAS_CLIENT_CONTROLS, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .pl_1()
+                        .pr_1()
+                        .py_1()
+                        .bg(rgb(bar_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(WindowControls::new("main")),
+                )
+            })
     }
 }
 
@@ -1267,5 +1446,75 @@ mod tests {
             origin,
             point(px(100.0), px(26.5))
         ));
+    }
+
+    #[core::prelude::v1::test]
+    fn add_button_hugs_rightmost_tab_and_pins_on_overflow() {
+        let viewport_w = 500.0;
+        let btn = ADD_TAB_BTN_SIZE; // 32.0 -> max_x = 468.0
+
+        // 0 scroll tabs: sits directly at the start of the scroll region.
+        let empty = compute_add_button_layout(0.0, 0.0, viewport_w, btn);
+        assert_eq!(empty.x, 0.0);
+        assert!(!empty.pinned);
+        assert_eq!(empty.overlap_px, 0.0);
+
+        // Unpinned tabs: hugs the rightmost tab's animated width + gap.
+        let hugging = compute_add_button_layout(276.0, 0.0, viewport_w, btn);
+        assert!((hugging.x - 276.0).abs() < 1e-3);
+        assert!(!hugging.pinned);
+        assert_eq!(hugging.overlap_px, 0.0);
+
+        // Stale negative scroll offset after closing tabs must not pull `+` left.
+        let stale_scroll = compute_add_button_layout(276.0, -120.0, viewport_w, btn);
+        assert!((stale_scroll.x - 276.0).abs() < 1e-3);
+        assert!(!stale_scroll.pinned);
+        assert_eq!(stale_scroll.overlap_px, 0.0);
+
+        // Overflowing tabs at scroll=0: pins at right edge with positive overlap.
+        let overflow = compute_add_button_layout(620.0, 0.0, viewport_w, btn);
+        assert!((overflow.x - 468.0).abs() < 1e-3);
+        assert!(overflow.pinned);
+        assert!((overflow.overlap_px - 152.0).abs() < 1e-3);
+
+        // Overflowing tabs scrolled partially right: stays pinned, overlap shrinks.
+        let mid_scroll = compute_add_button_layout(620.0, -100.0, viewport_w, btn);
+        assert!((mid_scroll.x - 468.0).abs() < 1e-3);
+        assert!(mid_scroll.pinned);
+        assert!((mid_scroll.overlap_px - 52.0).abs() < 1e-3);
+
+        // Scrolled all the way to the right: stays pinned, zero tab overlap behind `+`.
+        let end_scroll = compute_add_button_layout(620.0, -152.0, viewport_w, btn);
+        assert!((end_scroll.x - 468.0).abs() < 1e-3);
+        assert!(end_scroll.pinned);
+        assert!(end_scroll.overlap_px.abs() < 1e-3);
+    }
+
+    #[core::prelude::v1::test]
+    fn closing_middle_tab_does_not_kick_trailing_tabs_with_flip_offset() {
+        let mut state = AnimatedTabStripState::default();
+        let tabs = vec![
+            mk_tab(1, TabKind::Sftp),
+            mk_tab(2, TabKind::Terminal),
+            mk_tab(3, TabKind::Terminal),
+        ];
+        let t0 = Instant::now() - Duration::from_secs(1);
+        let dur = Duration::from_millis(200);
+
+        let _ = state.sync_and_step(&tabs, None, t0, dur, dur, dur);
+
+        // Close middle tab 2: trailing tab 3 already slides left via tab 2's
+        // shrinking width and must NOT receive a spurious +172px FLIP offset.
+        let after_close = vec![mk_tab(1, TabKind::Sftp), mk_tab(3, TabKind::Terminal)];
+        for step_ms in [0u64, 16, 80, 160, 250] {
+            let t = t0 + Duration::from_millis(step_ms);
+            let (display, _) = state.sync_and_step(&after_close, None, t, dur, dur, dur);
+            let tab3 = &display.iter().find(|(s, _)| s.id == 3).unwrap().0;
+            assert!(
+                tab3.x_offset.value().abs() < 1e-3,
+                "trailing tab 3 jumped with x_offset={} at +{step_ms}ms",
+                tab3.x_offset.value()
+            );
+        }
     }
 }

@@ -5,11 +5,89 @@ use async_broadcast::Receiver as BroadcastReceiver;
 use crabport_sftp::CrabPortSftp;
 use crabport_terminal::terminal::{
     BackendEvent, CrabPortMonitor, CrabPortTerminal, ExecCallback, ExecCancel, ExecOutput,
-    RemoteMetrics, RemoteStatus, SftpTransferKind,
+    RemoteMetrics, RemoteStatus, SftpTransferKind, SftpTransferStage, SftpTreeEntry,
 };
 
 use crate::TOKIO;
 use crate::backend::{Command, SshBackend};
+
+/// Synchronous [`std::io::Read`] adapter backed by a bounded Tokio channel.
+///
+/// Used by OS-native outbound virtual file drag (`IStream::Read` on Explorer's
+/// background copy thread): dropping this reader closes the channel and
+/// immediately aborts the remote SFTP transfer.
+struct SftpStreamReader {
+    rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    control: Arc<crabport_sftp::TransferControl>,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl SftpStreamReader {
+    fn new(
+        rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+        control: Arc<crabport_sftp::TransferControl>,
+    ) -> Self {
+        Self {
+            rx,
+            control,
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+        }
+    }
+
+    fn cancelled_err() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "transfer cancelled")
+    }
+}
+
+impl std::io::Read for SftpStreamReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.control.is_cancelled() {
+            self.eof = true;
+            return Err(Self::cancelled_err());
+        }
+        if out.is_empty() || self.eof {
+            return Ok(0);
+        }
+        while self.pos >= self.buf.len() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    if self.control.is_cancelled() {
+                        self.eof = true;
+                        return Err(Self::cancelled_err());
+                    }
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Some(Err(msg)) => {
+                    self.eof = true;
+                    if self.control.is_cancelled() {
+                        return Err(Self::cancelled_err());
+                    }
+                    return Err(std::io::Error::other(msg));
+                }
+                None => {
+                    self.eof = true;
+                    if self.control.is_cancelled() {
+                        return Err(Self::cancelled_err());
+                    }
+                    return Ok(0);
+                }
+            }
+        }
+        let avail = self.buf.len() - self.pos;
+        let to_copy = avail.min(out.len());
+        out[..to_copy].copy_from_slice(&self.buf[self.pos..self.pos + to_copy]);
+        self.pos += to_copy;
+        Ok(to_copy)
+    }
+}
 
 impl CrabPortTerminal for SshBackend {
     fn write(&self, data: &[u8]) {
@@ -261,6 +339,155 @@ impl CrabPortTerminal for SshBackend {
                 })
                 .await;
         });
+    }
+
+    fn sftp_download_stream_controlled(
+        &self,
+        remote_path: &str,
+        control: Arc<crabport_sftp::TransferControl>,
+    ) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(8);
+        let backend = self.sftp_transfer_handle(Some(control.clone()));
+        let event_tx = self.event_tx.clone();
+        let remote_path = remote_path.to_string();
+        let display_name = remote_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&remote_path)
+            .to_string();
+
+        let control_for_reader = control.clone();
+        self.spawn_transfer(async move {
+            let result: anyhow::Result<()> = async {
+                let sftp = backend.take_or_open_sftp().await?;
+                let total = sftp
+                    .metadata(&remote_path)
+                    .await
+                    .ok()
+                    .and_then(|m| m.size)
+                    .unwrap_or(0);
+                control.set_stage(crabport_sftp::STAGE_TRANSFER);
+                control.set_progress(0, total);
+                let progress_cb = backend.make_byte_progress_cb(
+                    SftpTransferKind::Download,
+                    SftpTransferStage::Transfer,
+                    display_name.clone(),
+                    total,
+                );
+                let res = sftp
+                    .download_file_stream(
+                        &remote_path,
+                        tx.clone(),
+                        Some(progress_cb),
+                        Some(&control),
+                    )
+                    .await
+                    .map(|_| ());
+                backend.return_sftp(sftp, res).await
+            }
+            .await;
+
+            let (success, message) = match &result {
+                Ok(()) => (true, display_name.clone()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if !control.is_cancelled() {
+                        let _ = tx.try_send(Err(msg.clone()));
+                    }
+                    (false, format!("download failed: {msg}"))
+                }
+            };
+            drop(tx);
+            control.finish(success, message.clone());
+            let _ = event_tx
+                .broadcast(BackendEvent::SftpTransferFinished {
+                    kind: SftpTransferKind::Download,
+                    success,
+                    message,
+                })
+                .await;
+        });
+
+        Ok(Box::new(SftpStreamReader::new(rx, control_for_reader)))
+    }
+
+    fn sftp_list_tree(
+        &self,
+        remote_path: &str,
+        root_name: &str,
+    ) -> async_channel::Receiver<Result<Vec<SftpTreeEntry>, String>> {
+        const MAX_ENTRIES: usize = 2000;
+        const MAX_DEPTH: usize = 16;
+
+        let (tx, rx) = async_channel::bounded(1);
+        let backend = self.sftp_transfer_handle(None);
+        let remote_root = remote_path.to_string();
+        let root_name = root_name.to_string();
+
+        self.spawn_transfer(async move {
+            let outcome: anyhow::Result<Vec<SftpTreeEntry>> = async {
+                let sftp = backend.take_or_open_sftp().await?;
+                let mut entries = Vec::new();
+                entries.push(SftpTreeEntry {
+                    relative_path: root_name.clone(),
+                    remote_path: remote_root.clone(),
+                    is_dir: true,
+                    size: None,
+                    modified: None,
+                });
+
+                let mut stack: Vec<(String, String, usize)> = vec![(remote_root, root_name, 0)];
+                let walk_res: anyhow::Result<()> = async {
+                    while let Some((cur_remote, cur_rel, depth)) = stack.pop() {
+                        if depth >= MAX_DEPTH || entries.len() >= MAX_ENTRIES {
+                            continue;
+                        }
+                        let mut children = sftp.read_dir(&cur_remote).await?;
+                        children.sort_by(|a, b| a.name.cmp(&b.name));
+                        let mut subdirs = Vec::new();
+                        for child in children {
+                            if child.name == "." || child.name == ".." {
+                                continue;
+                            }
+                            if entries.len() >= MAX_ENTRIES {
+                                break;
+                            }
+                            let child_remote = if cur_remote.ends_with('/') {
+                                format!("{cur_remote}{}", child.name)
+                            } else {
+                                format!("{cur_remote}/{}", child.name)
+                            };
+                            let child_rel = format!("{cur_rel}/{}", child.name);
+                            entries.push(SftpTreeEntry {
+                                relative_path: child_rel.clone(),
+                                remote_path: child_remote.clone(),
+                                is_dir: child.is_dir,
+                                size: child.size,
+                                modified: child.modified,
+                            });
+                            if child.is_dir {
+                                subdirs.push((child_remote, child_rel, depth + 1));
+                            }
+                        }
+                        // Push in reverse so top-down alphabetical order is preserved.
+                        for sub in subdirs.into_iter().rev() {
+                            stack.push(sub);
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+
+                backend.return_sftp(sftp, walk_res).await?;
+                Ok(entries)
+            }
+            .await;
+
+            let _ = tx.send(outcome.map_err(|e| e.to_string())).await;
+        });
+
+        rx
     }
 
     fn sftp_delete(&self, remote_path: &str) {

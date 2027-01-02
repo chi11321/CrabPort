@@ -75,6 +75,48 @@ impl SftpBackend {
         Ok(())
     }
 
+    /// Stream `remote_path` in 256 KiB chunks into an async bounded channel.
+    ///
+    /// Used by OS-native outbound virtual file drags (Windows OLE `IStream`)
+    /// so the OS drop target reads directly from SFTP without staging a
+    /// temporary file on disk. Stops early if the receiver is dropped (e.g.
+    /// user cancelled in File Explorer) or `control` is cancelled.
+    pub async fn download_file_stream(
+        &self,
+        remote_path: &str,
+        tx: tokio::sync::mpsc::Sender<std::result::Result<Vec<u8>, String>>,
+        progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        control: Option<&TransferControl>,
+    ) -> Result<u64> {
+        tracing::info!("SFTP download_file_stream: remote={remote_path}");
+        let session = self.session();
+        let mut file = session.open(remote_path).await?;
+        let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
+        let mut total: u64 = 0;
+
+        loop {
+            if let Some(c) = control {
+                c.checkpoint().await?;
+            }
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if tx.send(Ok(buf[..n].to_vec())).await.is_err() {
+                if let Some(c) = control {
+                    c.cancel();
+                }
+                return Err(anyhow!("transfer cancelled"));
+            }
+            total += n as u64;
+            if let Some(ref cb) = progress {
+                cb(total);
+            }
+        }
+        tracing::info!("SFTP download_file_stream: streamed {total} bytes");
+        Ok(total)
+    }
+
     /// Upload a local file to `remote_path` using chunked streaming writes.
     ///
     /// The SFTP layer pipelines writes internally (up to

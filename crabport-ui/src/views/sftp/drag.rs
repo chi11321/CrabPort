@@ -12,6 +12,7 @@ use rustc_hash::FxHashSet;
 use crate::color::*;
 use crate::components::host_selector::PanelSide;
 use crate::components::list_row::mono_font;
+use crate::views::terminal::TerminalView;
 
 /// One file or directory entry carried inside a drag payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub struct DragFileItem {
     pub path: String,
     pub name: String,
     pub is_dir: bool,
+    pub size: Option<u64>,
+    pub modified: Option<i64>,
 }
 
 /// Build the list of entries to drag when dragging `clicked_name`.
@@ -27,9 +30,12 @@ pub struct DragFileItem {
 /// returns every selected entry in `all_entries` (placing the dragged row first
 /// so the floating drag chip reflects the item under the cursor). Otherwise
 /// returns just the single dragged row.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_drag_items(
     clicked_name: &str,
     clicked_is_dir: bool,
+    clicked_size: Option<u64>,
+    clicked_modified: Option<i64>,
     clicked_path: String,
     all_entries: &[crabport_sftp::FileEntry],
     selected: &FxHashSet<String>,
@@ -41,6 +47,8 @@ pub(crate) fn collect_drag_items(
             path: clicked_path,
             name: clicked_name.to_string(),
             is_dir: clicked_is_dir,
+            size: clicked_size,
+            modified: clicked_modified,
         });
         for entry in all_entries {
             if entry.name == "." || entry.name == ".." || entry.name == clicked_name {
@@ -51,6 +59,8 @@ pub(crate) fn collect_drag_items(
                     path: make_path(&entry.name),
                     name: entry.name.clone(),
                     is_dir: entry.is_dir,
+                    size: entry.size,
+                    modified: entry.modified,
                 });
             }
         }
@@ -60,6 +70,8 @@ pub(crate) fn collect_drag_items(
             path: clicked_path,
             name: clicked_name.to_string(),
             is_dir: clicked_is_dir,
+            size: clicked_size,
+            modified: clicked_modified,
         }]
     }
 }
@@ -133,6 +145,9 @@ pub struct SftpDragValue {
     /// Which panel originated the drag, so `on_drop` handlers can
     /// short-circuit same-panel drops.
     pub source_side: PanelSide,
+    /// Backing terminal entity for the source remote panel, used when the drag
+    /// crosses outside the window to promote into an OS-native virtual drag.
+    pub terminal: Option<WeakEntity<TerminalView>>,
 }
 
 impl Render for SftpDragValue {
@@ -173,6 +188,8 @@ mod tests {
         let items = collect_drag_items(
             "beta",
             true,
+            None,
+            None,
             "/srv/beta".to_string(),
             &rows,
             &selected,
@@ -185,16 +202,22 @@ mod tests {
                     path: "/srv/beta".to_string(),
                     name: "beta".to_string(),
                     is_dir: true,
+                    size: None,
+                    modified: None,
                 },
                 DragFileItem {
                     path: "/srv/alpha.txt".to_string(),
                     name: "alpha.txt".to_string(),
                     is_dir: false,
+                    size: None,
+                    modified: None,
                 },
                 DragFileItem {
                     path: "/srv/gamma.rs".to_string(),
                     name: "gamma.rs".to_string(),
                     is_dir: false,
+                    size: None,
+                    modified: None,
                 },
             ]
         );
@@ -210,6 +233,8 @@ mod tests {
         let items = collect_drag_items(
             "c.txt",
             false,
+            None,
+            None,
             "/srv/c.txt".to_string(),
             &rows,
             &selected,

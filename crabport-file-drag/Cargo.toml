@@ -1,0 +1,27 @@
+[package]
+name = "crabport-file-drag"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "OS-native outbound file drag-and-drop (local files and async virtual streams) isolated from GPUI"
+
+[dependencies]
+anyhow = "1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.61"
