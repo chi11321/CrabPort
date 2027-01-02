@@ -29,6 +29,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crabport_core::t;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_animation::animation::TransitionExt;
@@ -36,14 +37,16 @@ use gpui_animation::preset::popover::{
     Popover, PopoverAlign, PopoverConfig, PopoverExt, PopoverSample,
 };
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
-use crabport_core::t;
 
-use crate::components::scroll::ScrollbarOverlay;
 use crate::color::*;
+use crate::components::button::Button;
 use crate::components::list_row::mono_font;
+use crate::components::scroll::ScrollbarOverlay;
+use crate::components::tooltip::TooltipController;
+use crate::icons::{color_icon, file_type_icon};
 use crate::layouts::toolbar::color_accent;
 use crate::motion::{
-    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_SM, duration_fast, duration_popover,
+    EASE_FLUID, EASE_STANDARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, duration_fast, duration_popover,
 };
 use crabport_sftp::TransferControl;
 use crabport_terminal::terminal::SftpTransferKind;
@@ -54,24 +57,28 @@ const MAX_RECORDS: usize = 200;
 /// without bound. Transfers past the cap still run; they just aren't listed.
 const MAX_JOBS: usize = 32;
 
-/// Panel width in px. Wide enough for a two-line job row with two trailing
-/// buttons, narrow enough to read as a popover anchored to the toolbar.
-const PANEL_W: f32 = 420.0;
+/// Panel width in px. Roomy enough for file-type badges, progress track,
+/// byte counters, and trailing pause/cancel controls without crowding.
+const PANEL_W: f32 = 440.0;
 /// Panel height in px. Fixed so the popover doesn't jump as jobs start and
 /// finish; the list inside scrolls instead.
-const PANEL_H: f32 = 380.0;
+const PANEL_H: f32 = 400.0;
 
-/// Row heights. The list is virtualized (`v_virtual_list`), which needs a
-/// height per item up front; active jobs are two-line rows with buttons,
-/// history rows are single-line.
-const JOB_ROW_HEIGHT: f32 = 52.0;
-const RECORD_ROW_HEIGHT: f32 = 30.0;
+/// Row heights for the virtualized list (`v_virtual_list` requires upfront
+/// per-item sizes).
+const SECTION_ROW_HEIGHT: f32 = 28.0;
+const JOB_ROW_HEIGHT: f32 = 68.0;
+const RECORD_ROW_HEIGHT: f32 = 46.0;
 
-/// One row of the merged transfer list: an in-flight job or a finished
-/// record. Both share one virtualized scroll area so the history stays
-/// visible while a transfer runs.
+/// One row of the merged transfer list: section header, in-flight job card,
+/// or completed history entry. All share one virtualized scroll area.
 #[derive(Clone)]
 enum TransferRow {
+    Section {
+        label: SharedString,
+        count: Option<usize>,
+        accent: Option<u32>,
+    },
     Job(TransferJob),
     Record(TransferRecord),
 }
@@ -117,6 +124,8 @@ pub struct TransferCenter {
     /// Scroll position for the virtualized list. Persisted across renders so
     /// reopening the panel lands where the user left off.
     scroll_handle: VirtualListScrollHandle,
+    /// Shared app-wide tooltip controller for popover header icon tooltips.
+    tooltip: Entity<TooltipController>,
     /// Where to anchor the panel (button's window-relative position).
     anchor: Option<Point<Pixels>>,
     open: bool,
@@ -125,11 +134,12 @@ pub struct TransferCenter {
 }
 
 impl TransferCenter {
-    pub fn new() -> Self {
+    pub fn new(tooltip: Entity<TooltipController>) -> Self {
         Self {
             records: Vec::new(),
             jobs: Vec::new(),
             scroll_handle: VirtualListScrollHandle::new(),
+            tooltip,
             anchor: None,
             open: false,
             next_id: 1,
@@ -145,6 +155,53 @@ impl TransferCenter {
             self.records.truncate(MAX_RECORDS);
         }
         cx.notify();
+    }
+
+    /// Clear all completed history records (in-flight jobs remain untouched).
+    pub fn clear_history(&mut self, cx: &mut Context<Self>) {
+        if self.records.is_empty() {
+            return;
+        }
+        self.records.clear();
+        cx.notify();
+    }
+
+    /// Pause all active transfers if any is still running; otherwise resume
+    /// all paused transfers. Cancelled jobs are ignored.
+    pub fn toggle_pause_all(&mut self, cx: &mut Context<Self>) {
+        let should_pause = self
+            .jobs
+            .iter()
+            .any(|j| !j.control.is_cancelled() && !j.control.is_paused());
+        let mut changed = false;
+        for job in &self.jobs {
+            if job.control.is_cancelled() {
+                continue;
+            }
+            if should_pause {
+                job.control.pause();
+            } else {
+                job.control.resume();
+            }
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Cancel every in-flight transfer that isn't already cancelling.
+    pub fn cancel_all(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for job in &self.jobs {
+            if !job.control.is_cancelled() {
+                job.control.cancel();
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Register a job and hand back its id. Called *before* the backend
@@ -187,18 +244,19 @@ impl TransferCenter {
                 kept.push(job);
                 continue;
             }
-            // A cancelled job reports `success == false`; use a dedicated
-            // "Cancelled" label rather than the backend's echoed error text
-            // (which reads like a failure the user didn't ask for). Successful
-            // jobs keep their file name so the row doesn't change wording the
-            // moment it slides from the active block into history; failures
-            // keep the backend's error text because that is the useful part.
+            // Keep the file name visible for cancelled jobs too so the user
+            // can tell which transfer was aborted.
             let message = if job.control.is_cancelled() {
-                t!("sftp.transfer_cancelled").to_string()
+                format!("{} · {}", job.label, t!("sftp.transfer_cancelled"))
             } else if job.control.success() {
                 job.label.clone()
             } else {
-                job.control.message()
+                let err = job.control.message();
+                if err.is_empty() {
+                    job.label.clone()
+                } else {
+                    err
+                }
             };
             self.records.insert(
                 0,
@@ -238,6 +296,7 @@ impl TransferCenter {
             return;
         }
         self.open = false;
+        self.tooltip.update(cx, |t, cx| t.dismiss(cx));
         cx.notify();
     }
 
@@ -290,39 +349,66 @@ impl Render for TransferCenter {
         let open = self.open;
         let entity = cx.entity().downgrade();
         let active = self.jobs.len();
+        let record_count = self.records.len();
+        let controllable_jobs = self
+            .jobs
+            .iter()
+            .filter(|j| !j.control.is_cancelled())
+            .count();
+        let all_paused = controllable_jobs > 0
+            && self
+                .jobs
+                .iter()
+                .filter(|j| !j.control.is_cancelled())
+                .all(|j| j.control.is_paused());
 
-        // Snapshot the merged row list (active jobs first, then history) plus
-        // the per-item heights the virtual list needs. Copying handles here
-        // keeps the `Fn` render closure independent of `self`.
-        let mut rows: Vec<TransferRow> = Vec::with_capacity(self.jobs.len() + self.records.len());
-        let mut sizes: Vec<Size<Pixels>> = Vec::with_capacity(self.jobs.len() + self.records.len());
-        for job in &self.jobs {
-            rows.push(TransferRow::Job(job.clone()));
+        // Snapshot the merged row list (active section + jobs, then history
+        // section + records) plus the per-item heights the virtual list needs.
+        let mut rows: Vec<TransferRow> = Vec::with_capacity(active + record_count + 2);
+        let mut sizes: Vec<Size<Pixels>> = Vec::with_capacity(active + record_count + 2);
+
+        if active > 0 {
+            rows.push(TransferRow::Section {
+                label: t!("sftp.progress.transfer").to_string().into(),
+                count: Some(active),
+                accent: Some(color_accent()),
+            });
             sizes.push(Size {
                 width: px(0.0),
-                height: px(JOB_ROW_HEIGHT),
+                height: px(SECTION_ROW_HEIGHT),
             });
+            for job in &self.jobs {
+                rows.push(TransferRow::Job(job.clone()));
+                sizes.push(Size {
+                    width: px(0.0),
+                    height: px(JOB_ROW_HEIGHT),
+                });
+            }
         }
-        for record in &self.records {
-            rows.push(TransferRow::Record(record.clone()));
+
+        if record_count > 0 {
+            rows.push(TransferRow::Section {
+                label: t!("sftp.history_title").to_string().into(),
+                count: None,
+                accent: None,
+            });
             sizes.push(Size {
                 width: px(0.0),
-                height: px(RECORD_ROW_HEIGHT),
+                height: px(SECTION_ROW_HEIGHT),
             });
+            for record in &self.records {
+                rows.push(TransferRow::Record(record.clone()));
+                sizes.push(Size {
+                    width: px(0.0),
+                    height: px(RECORD_ROW_HEIGHT),
+                });
+            }
         }
+
         let rows = Rc::new(rows);
 
         let body: AnyElement = if rows.is_empty() {
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(rgb(text_muted()))
-                .child(t!("sftp.history_empty").to_string())
-                .into_any_element()
+            render_empty_state().into_any_element()
         } else {
             let scroll_handle = self.scroll_handle.clone();
             let list = v_virtual_list(cx.entity(), "sftp-transfer-list", Rc::new(sizes), {
@@ -331,6 +417,12 @@ impl Render for TransferCenter {
                     let entity = cx.entity().downgrade();
                     range
                         .map(|i| match &rows[i] {
+                            TransferRow::Section {
+                                label,
+                                count,
+                                accent,
+                            } => render_section_header(label.clone(), *count, *accent)
+                                .into_any_element(),
                             TransferRow::Job(job) => render_job_row(job.clone(), entity.clone()),
                             TransferRow::Record(record) => {
                                 render_history_row(i, record.clone()).into_any_element()
@@ -345,6 +437,7 @@ impl Render for TransferCenter {
                 .w_full()
                 .flex_1()
                 .min_h_0()
+                .py_1()
                 .child(list)
                 .child(ScrollbarOverlay::vertical(
                     "sftp-transfer-center-scrollbar",
@@ -353,18 +446,34 @@ impl Render for TransferCenter {
                 .into_any_element()
         };
 
-        render_panel(popover, open, body, active, entity).into_any_element()
+        render_panel(
+            popover,
+            open,
+            body,
+            active,
+            controllable_jobs > 0,
+            all_paused,
+            record_count,
+            self.tooltip.clone(),
+            entity,
+        )
+        .into_any_element()
     }
 }
 
 /// Render the transfer panel anchored near the clicked trigger using
 /// `gpui_animation::preset::popover` (opacity fade + directional vertical
 /// slide without scaling).
+#[allow(clippy::too_many_arguments)]
 fn render_panel(
     popover: PopoverSample,
     open: bool,
     body: AnyElement,
     active: usize,
+    has_controllable_jobs: bool,
+    all_paused: bool,
+    record_count: usize,
+    tooltip: Entity<TooltipController>,
     entity: WeakEntity<TransferCenter>,
 ) -> impl IntoElement {
     let overlay_id = ElementId::Name("sftp-transfer-overlay".into());
@@ -401,22 +510,35 @@ fn render_panel(
                         cx.stop_propagation();
                     })
                 })
-                .child(render_header(active, entity.clone()))
-                // One virtualized list, not two sections: in-flight jobs sit on
-                // top of the recent records so a transfer stays visible next to
-                // the history it is about to join.
+                .child(render_header(
+                    active,
+                    has_controllable_jobs,
+                    all_paused,
+                    record_count,
+                    tooltip,
+                    entity,
+                ))
                 .child(body),
         )
 }
 
-fn render_header(active: usize, entity: WeakEntity<TransferCenter>) -> impl IntoElement {
+fn render_header(
+    active: usize,
+    has_controllable_jobs: bool,
+    all_paused: bool,
+    record_count: usize,
+    tooltip: Entity<TooltipController>,
+    entity: WeakEntity<TransferCenter>,
+) -> impl IntoElement {
+    let accent = color_accent();
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .px_3()
-        .py_2()
+        .gap_2()
+        .px_3p5()
+        .py_2p5()
         .border_b_1()
         .border_color(rgb(border()))
         .child(
@@ -425,11 +547,29 @@ fn render_header(active: usize, entity: WeakEntity<TransferCenter>) -> impl Into
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .size(px(22.0))
+                        .flex_shrink_0()
+                        .rounded(RADIUS_SM)
+                        .bg(rgba((accent << 8) | 0x1E))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path("icons/arrow-up-down.svg")
+                                .size(px(13.0))
+                                .text_color(rgb(accent)),
+                        ),
+                )
                 .child(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(text_primary()))
+                        .whitespace_nowrap()
                         .child(t!("sftp.transfers_title").to_string()),
                 )
                 .when(active > 0, |el| {
@@ -438,39 +578,342 @@ fn render_header(active: usize, entity: WeakEntity<TransferCenter>) -> impl Into
                             .px_1p5()
                             .py_0p5()
                             .rounded_full()
-                            .bg(rgba((color_accent() << 8) | 0x33))
+                            .bg(rgba((accent << 8) | 0x2B))
+                            .font_family(mono_font())
                             .text_xs()
-                            .text_color(rgb(color_accent()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(accent))
                             .child(active.to_string()),
                     )
                 }),
         )
         .child(
             div()
-                .id("sftp-transfer-close")
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .size(px(20.0))
-                .rounded(RADIUS_SM)
-                .cursor_pointer()
-                .on_click(move |_e, _w, cx| {
-                    let _ = entity.update(cx, |this, cx| this.hide(cx));
+                .gap_1()
+                .flex_shrink_0()
+                .when(has_controllable_jobs, |el| {
+                    let pause_entity = entity.clone();
+                    let cancel_entity = entity.clone();
+                    el.child(render_pause_all_button(all_paused, move |_w, cx| {
+                        let _ = pause_entity.update(cx, |this, cx| this.toggle_pause_all(cx));
+                    }))
+                    .child(header_pill_button(
+                        "sftp-transfer-cancel-all",
+                        "icons/x.svg",
+                        t!("sftp.transfer_cancel_all").to_string(),
+                        text_muted(),
+                        Some(term_red()),
+                        move |_e, _w, cx| {
+                            let _ = cancel_entity.update(cx, |this, cx| this.cancel_all(cx));
+                        },
+                    ))
                 })
-                .child(
-                    svg()
-                        .path("icons/close.svg")
-                        .size(px(12.0))
-                        .text_color(rgb(text_muted())),
-                ),
+                .when(record_count > 0, |el| {
+                    let entity = entity.clone();
+                    el.child(header_icon_button(
+                        "sftp-transfer-clear",
+                        "icons/trash.svg",
+                        text_muted(),
+                        Some(term_red()),
+                        t!("sftp.transfer_clear_history").to_string(),
+                        tooltip,
+                        move |_e, _w, cx| {
+                            let _ = entity.update(cx, |this, cx| this.clear_history(cx));
+                        },
+                    ))
+                }),
         )
 }
 
-/// One active transfer: icon + label + state/progress on the left, pause and
-/// cancel buttons on the right, and the progress fill riding on the row's
-/// bottom rule.
+/// Pause-all / Resume-all toggle button in the transfer popover header.
+/// Mirrors the Sync Input toolbar button (`Button::animated_label` + amber
+/// `selected` state) so switching between "Pause All" and "Resume All" smoothly
+/// morphs width, cross-fades the label, and eases bg/border/text colors.
+fn render_pause_all_button(
+    all_paused: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let rest_bg = ((surface_hover() & 0x00FF_FFFF) << 8) | 0x00;
+    let active_bg = ((term_yellow() & 0x00FF_FFFF) << 8) | 0x2B;
+    let hover_bg = if all_paused {
+        ((term_yellow() & 0x00FF_FFFF) << 8) | 0x42
+    } else {
+        ((surface_hover() & 0x00FF_FFFF) << 8) | 0xFF
+    };
+    let rest_border = ((term_yellow() & 0x00FF_FFFF) << 8) | 0x00;
+    let active_border = ((term_yellow() & 0x00FF_FFFF) << 8) | 0x99;
+
+    Button::new("sftp-transfer-pause-all")
+        .tab()
+        .icon(if all_paused {
+            "icons/play.svg"
+        } else {
+            "icons/pause.svg"
+        })
+        .icon_size(px(11.5))
+        .icon_color(if all_paused {
+            term_yellow()
+        } else {
+            text_muted()
+        })
+        .text_selected_color(term_yellow())
+        .selected(all_paused)
+        .animated_label(
+            t!("sftp.transfer_pause_all").to_string(),
+            t!("sftp.transfer_resume_all").to_string(),
+        )
+        .bg(rest_bg)
+        .bg_hover(hover_bg)
+        .bg_selected(active_bg)
+        .border_color(rest_border)
+        .border_selected_color(active_border)
+        .centered(true)
+        .w_auto()
+        .h(px(24.0))
+        .px_2()
+        .rounded(RADIUS_SM)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .on_click(move |_e, w, cx| {
+            on_click(w, cx);
+        })
+}
+
+/// Per-job Pause / Resume toggle button using the same eased amber selection
+/// transition as [`render_pause_all_button`].
+fn render_job_pause_button(
+    id: String,
+    paused: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let rest_bg = ((surface_active() & 0x00FF_FFFF) << 8) | 0x00;
+    let active_bg = ((term_yellow() & 0x00FF_FFFF) << 8) | 0x2B;
+    let hover_bg = if paused {
+        ((term_yellow() & 0x00FF_FFFF) << 8) | 0x42
+    } else {
+        ((surface_active() & 0x00FF_FFFF) << 8) | 0xFF
+    };
+    let rest_border = ((term_yellow() & 0x00FF_FFFF) << 8) | 0x00;
+    let active_border = ((term_yellow() & 0x00FF_FFFF) << 8) | 0x99;
+
+    Button::new(ElementId::Name(id.into()))
+        .tab()
+        .icon(if paused {
+            "icons/play.svg"
+        } else {
+            "icons/pause.svg"
+        })
+        .icon_size(px(12.5))
+        .icon_color(if paused { term_yellow() } else { text_muted() })
+        .selected(paused)
+        .bg(rest_bg)
+        .bg_hover(hover_bg)
+        .bg_selected(active_bg)
+        .border_color(rest_border)
+        .border_selected_color(active_border)
+        .centered(true)
+        .size(px(24.0))
+        .px_0()
+        .rounded(RADIUS_SM)
+        .on_click(on_click)
+        .into_any_element()
+}
+
+fn header_pill_button(
+    id: &'static str,
+    icon: &'static str,
+    label: String,
+    rest_color: u32,
+    hover_accent: Option<u32>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let btn_id = ElementId::Name(id.into());
+    let group_name: SharedString = id.into();
+    let hover_bg = hover_accent
+        .map(|c| rgba((c << 8) | 0x24))
+        .unwrap_or_else(|| rgb(surface_hover()).into());
+    let hover_fg = hover_accent.unwrap_or_else(text_primary);
+    div()
+        .id(btn_id.clone())
+        .group(group_name.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .h(px(24.0))
+        .px_2()
+        .rounded(RADIUS_SM)
+        .cursor_pointer()
+        .bg(rgba(0x00000000))
+        .with_transition(btn_id)
+        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+            if *hovered {
+                el.bg(hover_bg)
+            } else {
+                el.bg(rgba(0x00000000))
+            }
+        })
+        .on_click(on_click)
+        .child(
+            svg()
+                .path(icon)
+                .size(px(11.5))
+                .flex_shrink_0()
+                .text_color(rgb(rest_color))
+                .group_hover(group_name.clone(), move |s| s.text_color(rgb(hover_fg))),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(rest_color))
+                .whitespace_nowrap()
+                .group_hover(group_name, move |s| s.text_color(rgb(hover_fg)))
+                .child(label),
+        )
+}
+
+fn header_icon_button(
+    id: &'static str,
+    icon: &'static str,
+    rest_color: u32,
+    hover_accent: Option<u32>,
+    tooltip_text: String,
+    tooltip: Entity<TooltipController>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let btn_id = ElementId::Name(id.into());
+    let group_name: SharedString = id.into();
+    let hover_bg = hover_accent
+        .map(|c| rgba((c << 8) | 0x24))
+        .unwrap_or_else(|| rgb(surface_hover()).into());
+    let hover_fg = hover_accent.unwrap_or_else(text_primary);
+    let tooltip_for_click = tooltip.clone();
+    div()
+        .id(btn_id.clone())
+        .group(group_name.clone())
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.0))
+        .rounded(RADIUS_SM)
+        .cursor_pointer()
+        .bg(rgba(0x00000000))
+        .with_transition(btn_id)
+        .on_hover(move |hovered, w, cx| {
+            if *hovered {
+                tooltip.update(cx, |t, cx| {
+                    t.show(tooltip_text.clone(), w.mouse_position(), cx);
+                });
+            } else {
+                tooltip.update(cx, |t, cx| t.hide(cx));
+            }
+        })
+        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+            if *hovered {
+                el.bg(hover_bg)
+            } else {
+                el.bg(rgba(0x00000000))
+            }
+        })
+        .on_click(move |e, w, cx| {
+            tooltip_for_click.update(cx, |t, cx| t.dismiss(cx));
+            on_click(e, w, cx);
+        })
+        .child(
+            svg()
+                .path(icon)
+                .size(px(13.0))
+                .text_color(rgb(rest_color))
+                .group_hover(group_name, move |s| s.text_color(rgb(hover_fg))),
+        )
+}
+
+fn render_empty_state() -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2p5()
+        .px_6()
+        .child(
+            div()
+                .size(px(40.0))
+                .rounded_full()
+                .bg(rgba((surface_hover() << 8) | 0x99))
+                .border_1()
+                .border_color(rgb(border()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .path("icons/arrow-up-down.svg")
+                        .size(px(18.0))
+                        .text_color(rgb(text_muted())),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(text_muted()))
+                .child(t!("sftp.history_empty").to_string()),
+        )
+}
+
+fn render_section_header(
+    label: SharedString,
+    count: Option<usize>,
+    accent: Option<u32>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(SECTION_ROW_HEIGHT))
+        .px_3p5()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .when_some(accent, |el, color| {
+                    el.child(div().size(px(6.0)).rounded_full().bg(rgb(color)))
+                })
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(text_muted()))
+                        .child(label),
+                ),
+        )
+        .when_some(count, |el, n| {
+            el.child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(11.0))
+                    .text_color(rgb(text_muted()))
+                    .opacity(0.75)
+                    .child(n.to_string()),
+            )
+        })
+}
+
+/// One active transfer card: Material file-type icon with a corner direction
+/// badge on the left, filename + pill progress bar + stage/bytes in the
+/// middle, and pause / cancel buttons on the right.
 fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyElement {
-    let (icon_path, kind_color) = kind_icon(job.kind);
+    let (dir_icon, kind_color) = kind_icon(job.kind);
     let paused = job.control.is_paused();
     let cancelled = job.control.is_cancelled();
     let (done, total) = job.control.progress();
@@ -479,9 +922,16 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
     } else {
         (done as f64 / total as f64).clamp(0.0, 1.0)
     };
+    let bar_color = if cancelled {
+        term_red()
+    } else if paused {
+        term_yellow()
+    } else {
+        kind_color
+    };
 
-    // What the row says under the file name. Cancelled wins over paused so a
-    // paused-then-cancelled job reads as "cancelling", not "paused".
+    // Cancelled wins over paused so a paused-then-cancelled job reads as
+    // "cancelling", not "paused".
     let state_label = if cancelled {
         t!("sftp.transfer_cancelling").to_string()
     } else if paused {
@@ -489,40 +939,313 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
     } else {
         stage_label(job.control.stage())
     };
-    let percent_label = if total > 0 {
-        format!(
-            "{} · {}%",
-            crate::layouts::toolbar::format_byte_ratio(done, total),
-            (ratio * 100.0).round() as u32
-        )
+    let byte_label = if total > 0 {
+        Some(crate::layouts::toolbar::format_byte_ratio(done, total))
     } else {
-        String::new()
+        None
+    };
+    let pct_label = if total > 0 {
+        Some(format!("{}%", (ratio * 100.0).round() as u32))
+    } else {
+        None
     };
 
+    let file_icon_path = file_type_icon(&job.label, false);
+
     div()
-        .relative()
         .w_full()
         .h(px(JOB_ROW_HEIGHT))
-        .px_3()
-        .border_b_1()
-        .border_color(rgb(border()))
-        .flex()
-        .flex_col()
-        .justify_center()
+        .px_2p5()
+        .py_1()
         .child(
             div()
-                .w_full()
+                .size_full()
+                .px_2p5()
+                .py_1p5()
+                .rounded(RADIUS_MD)
+                .bg(rgba((surface_hover() << 8) | 0x66))
+                .border_1()
+                .border_color(rgb(border()))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_2p5()
+                // File-type icon well + directional badge
                 .child(
-                    svg()
-                        .path(icon_path)
-                        .size(px(14.0))
+                    div()
+                        .relative()
+                        .size(px(32.0))
                         .flex_shrink_0()
-                        .text_color(rgb(kind_color)),
+                        .rounded(RADIUS_SM)
+                        .bg(rgb(bg_base()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(color_icon(file_icon_path, px(18.0)))
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(-3.0))
+                                .right(px(-3.0))
+                                .size(px(14.0))
+                                .rounded_full()
+                                .bg(rgb(bar_color))
+                                .border_1()
+                                .border_color(rgb(command_bg()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path(dir_icon)
+                                        .size(px(8.5))
+                                        .text_color(rgb(bg_base())),
+                                ),
+                        ),
                 )
+                // Filename + pill progress bar + stage / bytes footer
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(text_primary()))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(job.label.clone()),
+                                )
+                                .when_some(pct_label, |el, pct| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(mono_font())
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(bar_color))
+                                            .child(pct),
+                                    )
+                                }),
+                        )
+                        // Rounded pill progress track
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(rgba((border() << 8) | 0xDD))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .w(DefiniteLength::Fraction(if total > 0 {
+                                            ratio as f32
+                                        } else {
+                                            0.25
+                                        }))
+                                        .bg(rgb(bar_color))
+                                        .when(total == 0, |el| el.opacity(0.45)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(if cancelled {
+                                            term_red()
+                                        } else if paused {
+                                            term_yellow()
+                                        } else {
+                                            text_muted()
+                                        }))
+                                        .child(state_label),
+                                )
+                                .when_some(byte_label, |el, bytes| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(mono_font())
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(text_muted()))
+                                            .child(bytes),
+                                    )
+                                }),
+                        ),
+                )
+                // Pause / resume and cancel controls (hidden once cancelled)
+                .when(!cancelled, |el| {
+                    let pause_control = job.control.clone();
+                    let pause_entity = entity.clone();
+                    let cancel_control = job.control.clone();
+                    let cancel_entity = entity.clone();
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(render_job_pause_button(
+                                format!("sftp-job-pause-{}", job.id),
+                                paused,
+                                move |_e, _w, cx| {
+                                    pause_control.toggle_pause();
+                                    let _ = pause_entity.update(cx, |_, cx| cx.notify());
+                                },
+                            ))
+                            .child(action_button(
+                                format!("sftp-job-cancel-{}", job.id),
+                                "icons/close.svg",
+                                text_muted(),
+                                Some(term_red()),
+                                move |_e, _w, cx| {
+                                    cancel_control.cancel();
+                                    let _ = cancel_entity.update(cx, |_, cx| cx.notify());
+                                },
+                            )),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+/// Ghost icon button used by active transfer cards.
+fn action_button(
+    id: String,
+    icon: &'static str,
+    rest_color: u32,
+    hover_accent: Option<u32>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let group_name: SharedString = id.clone().into();
+    let btn_id = ElementId::Name(id.into());
+    let hover_bg = hover_accent
+        .map(|c| rgba((c << 8) | 0x26))
+        .unwrap_or_else(|| rgb(surface_active()).into());
+    let hover_fg = hover_accent.unwrap_or_else(text_primary);
+    div()
+        .id(btn_id.clone())
+        .group(group_name.clone())
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.0))
+        .flex_shrink_0()
+        .rounded(RADIUS_SM)
+        .cursor_pointer()
+        .bg(rgba(0x00000000))
+        .with_transition(btn_id)
+        .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+            if *hovered {
+                el.bg(hover_bg)
+            } else {
+                el.bg(rgba(0x00000000))
+            }
+        })
+        .on_click(on_click)
+        .child(
+            svg()
+                .path(icon)
+                .size(px(12.5))
+                .text_color(rgb(rest_color))
+                .group_hover(group_name, move |s| s.text_color(rgb(hover_fg))),
+        )
+        .into_any_element()
+}
+
+fn render_history_row(idx: usize, record: TransferRecord) -> impl IntoElement {
+    let (op_icon, kind_color) = kind_icon(record.kind);
+    let kind_text = kind_label(record.kind);
+    let (status_icon, status_color) = if record.success {
+        ("icons/circle-check.svg", term_green())
+    } else {
+        ("icons/circle-x.svg", term_red())
+    };
+    let message = crate::layouts::toolbar::truncate_path_middle(&record.message, 46);
+    let time_label = format_local_time(record.finished_at);
+    let row_id = ElementId::Name(format!("history-row-{}", idx).into());
+
+    let is_folder_op = matches!(
+        record.kind,
+        SftpTransferKind::Mkdir | SftpTransferKind::Navigate
+    );
+    let subject_name = extract_subject_name(&record.message);
+    let leading_icon: AnyElement = if record.success || is_folder_op {
+        color_icon(file_type_icon(subject_name, is_folder_op), px(16.0)).into_any_element()
+    } else {
+        svg()
+            .path(op_icon)
+            .size(px(14.0))
+            .text_color(rgb(term_red()))
+            .into_any_element()
+    };
+
+    let hover_bg = rgba((surface_hover() << 8) | 0x88);
+    let rest_bg = rgba((surface_hover() << 8) | 0x00);
+
+    div()
+        .w_full()
+        .h(px(RECORD_ROW_HEIGHT))
+        .px_2p5()
+        .py_0p5()
+        .child(
+            div()
+                .id(row_id.clone())
+                .size_full()
+                .px_2()
+                .rounded(RADIUS_MD)
+                .bg(rest_bg)
+                .with_transition(row_id)
+                .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+                    if *hovered {
+                        el.bg(hover_bg)
+                    } else {
+                        el.bg(rest_bg)
+                    }
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                // Material file-type icon in a soft rounded well
+                .child(
+                    div()
+                        .size(px(26.0))
+                        .flex_shrink_0()
+                        .rounded(RADIUS_SM)
+                        .bg(rgba((surface_hover() << 8) | 0x77))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(leading_icon),
+                )
+                // Two-line file name + operation metadata
                 .child(
                     div()
                         .flex_1()
@@ -533,193 +1256,79 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(text_primary()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if record.success {
+                                    text_primary()
+                                } else {
+                                    term_red()
+                                }))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .child(job.label.clone()),
+                                .child(message),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(if paused { term_yellow() } else { text_muted() }))
-                                .child(if percent_label.is_empty() {
-                                    state_label
-                                } else {
-                                    format!("{state_label} · {percent_label}")
-                                }),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(px(11.0))
+                                .text_color(rgb(text_muted()))
+                                .child(
+                                    svg()
+                                        .path(op_icon)
+                                        .size(px(10.5))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(kind_color)),
+                                )
+                                .child(kind_text)
+                                .child("·")
+                                .child(div().font_family(mono_font()).child(time_label)),
                         ),
                 )
-                // Pause / resume — hidden once cancelled (the transfer is
-                // already on its way out).
-                .when(!cancelled, |el| {
-                    let control = job.control.clone();
-                    let entity = entity.clone();
-                    el.child(action_button(
-                        format!("sftp-job-pause-{}", job.id),
-                        if paused {
-                            "icons/play.svg"
-                        } else {
-                            "icons/pause.svg"
-                        },
-                        if paused { term_yellow() } else { text_muted() },
-                        move |_e, _w, cx| {
-                            control.toggle_pause();
-                            let _ = entity.update(cx, |_, cx| cx.notify());
-                        },
-                    ))
-                })
-                .when(!cancelled, |el| {
-                    let control = job.control.clone();
-                    let entity = entity.clone();
-                    el.child(action_button(
-                        format!("sftp-job-cancel-{}", job.id),
-                        "icons/close.svg",
-                        text_muted(),
-                        move |_e, _w, cx| {
-                            control.cancel();
-                            let _ = entity.update(cx, |_, cx| cx.notify());
-                        },
-                    ))
-                }),
-        )
-        // Progress rides *on* the row's bottom rule: a 2px fill that grows
-        // from the left edge, flush with the row's full width. The 1px
-        // `border_b` underneath acts as the empty track, so there is no
-        // separate bar geometry to align.
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                // `-1px` so the 2px fill sits *on* the 1px bottom rule
-                // (0 would place it just above it, leaving the muted line
-                // visible underneath).
-                .bottom(px(-1.0))
-                .h(px(2.0))
-                .w(DefiniteLength::Fraction(ratio as f32))
-                .bg(rgb(if cancelled {
-                    term_red()
-                } else if paused {
-                    term_yellow()
-                } else {
-                    kind_color
-                })),
-        )
-        .into_any_element()
-}
-
-/// Small ghost icon button used by job rows. Sized for a popover (18px), not
-/// the 24px toolbar variant.
-fn action_button(
-    id: String,
-    icon: &'static str,
-    color: u32,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let btn_id = ElementId::Name(id.into());
-    div()
-        .id(btn_id.clone())
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(18.0))
-        .flex_shrink_0()
-        .rounded(RADIUS_SM)
-        .cursor_pointer()
-        .bg(rgba(0x00000000))
-        .with_transition(btn_id)
-        .transition_on_hover(duration_fast(), EASE_STANDARD, |hovered, el| {
-            if *hovered {
-                el.bg(rgb(surface_hover()))
-            } else {
-                el.bg(rgba(0x00000000))
-            }
-        })
-        .on_click(on_click)
-        .child(svg().path(icon).size(px(12.0)).text_color(rgb(color)))
-        .into_any_element()
-}
-
-fn render_history_row(idx: usize, record: TransferRecord) -> impl IntoElement {
-    let (icon_path, kind_color) = kind_icon(record.kind);
-    // Status is conveyed by icon + color only, so a mixed-locale / narrow
-    // panel stays readable and the row doesn't spend width on a word.
-    let (status_icon, status_color) = if record.success {
-        ("icons/check.svg", term_green())
-    } else {
-        ("icons/close.svg", term_red())
-    };
-    let message = crate::layouts::toolbar::truncate_path_middle(&record.message, 44);
-    let time_label = format_local_time(record.finished_at);
-
-    div()
-        .id(ElementId::Name(format!("history-row-{}", idx).into()))
-        .w_full()
-        .h(px(RECORD_ROW_HEIGHT))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .border_b_1()
-        .border_color(rgb(border()))
-        // Leading affordance: direction icon only (no "Download" / "Upload"
-        // label) so the eye lands on the file name.
-        .child(
-            svg()
-                .path(icon_path)
-                .size(px(14.0))
-                .flex_shrink_0()
-                .text_color(rgb(kind_color)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(text_muted()))
-                .min_w_0()
-                .flex_1()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(message),
-        )
-        // Right-aligned timestamp + success/failure icon cluster.
-        .child(
-            div()
-                .flex_shrink_0()
-                .ml_auto()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .font_family(mono_font())
-                        .text_xs()
-                        .text_color(rgb(text_muted()))
-                        .child(time_label),
-                )
+                // Crisp trailing status icon
                 .child(
                     svg()
                         .path(status_icon)
-                        .size(px(13.0))
+                        .size(px(14.5))
                         .flex_shrink_0()
                         .text_color(rgb(status_color)),
                 ),
         )
 }
 
+/// Extract the best filename candidate from a transfer record message so
+/// Material file-type icon resolution works for bare names, full paths, and
+/// `"foo.zip · Cancelled"` messages alike.
+fn extract_subject_name(message: &str) -> &str {
+    let head = message.split(" · ").next().unwrap_or(message).trim();
+    head.rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(head)
+}
+
 fn kind_icon(kind: SftpTransferKind) -> (&'static str, u32) {
     match kind {
-        SftpTransferKind::Download => {
-            ("icons/terminal-toolbar/arrow-down-to-line.svg", term_blue())
-        }
-        SftpTransferKind::Upload => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_green()),
-        SftpTransferKind::Rename => ("icons/terminal-toolbar/edit.svg", term_yellow()),
-        SftpTransferKind::Edit => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_green()),
-        SftpTransferKind::Delete => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_red()),
-        SftpTransferKind::Mkdir => ("icons/terminal-toolbar/arrow-up-to-line.svg", term_yellow()),
+        SftpTransferKind::Download => ("icons/download.svg", term_blue()),
+        SftpTransferKind::Upload => ("icons/upload.svg", term_green()),
+        SftpTransferKind::Rename => ("icons/square-pen.svg", term_yellow()),
+        SftpTransferKind::Edit => ("icons/square-pen.svg", term_blue()),
+        SftpTransferKind::Delete => ("icons/trash.svg", term_red()),
+        SftpTransferKind::Mkdir => ("icons/folder.svg", term_yellow()),
         SftpTransferKind::Navigate => ("icons/folder.svg", term_red()),
+    }
+}
+
+fn kind_label(kind: SftpTransferKind) -> String {
+    match kind {
+        SftpTransferKind::Download => t!("sftp.progress.download").to_string(),
+        SftpTransferKind::Upload => t!("sftp.progress.upload").to_string(),
+        SftpTransferKind::Rename => t!("sftp.rename").to_string(),
+        SftpTransferKind::Edit => t!("sftp.edit").to_string(),
+        SftpTransferKind::Delete => t!("sftp.delete").to_string(),
+        SftpTransferKind::Mkdir => t!("sftp.mkdir").to_string(),
+        SftpTransferKind::Navigate => t!("sftp.enter").to_string(),
     }
 }
 
@@ -767,5 +1376,18 @@ fn format_local_time(secs: i64) -> String {
     match chrono::Local.timestamp_opt(secs, 0) {
         chrono::LocalResult::Single(t) => t.format("%H:%M:%S").to_string(),
         _ => "--:--:--".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_subject_name;
+
+    #[core::prelude::v1::test]
+    fn extracts_filename_from_paths_and_cancelled_labels() {
+        assert_eq!(extract_subject_name("/var/log/nginx/access.log"), "access.log");
+        assert_eq!(extract_subject_name("C:\\Users\\demo\\archive.tar.gz"), "archive.tar.gz");
+        assert_eq!(extract_subject_name("deploy.sh · Cancelled"), "deploy.sh");
+        assert_eq!(extract_subject_name("package.json"), "package.json");
     }
 }

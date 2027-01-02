@@ -25,8 +25,7 @@ use crate::motion::{EASE_STANDARD, RADIUS_LG, RADIUS_SM, duration_fast};
 use crate::views::panel::scaffold;
 use gpui_animation::animation::TransitionExt;
 
-use super::drag::LocalFileDragValue;
-use super::drag::SftpDragValue;
+use super::drag::{LocalFileDragValue, SftpDragValue, collect_drag_items};
 use super::helpers::render_panel_ellipsis_button;
 use super::helpers::{
     trigger_batch_download, trigger_remote_to_remote_transfer, trigger_upload,
@@ -37,7 +36,8 @@ use super::pane::{
     cmp_dirs_first, cmp_remote_listing, file_row_visuals, join_remote_path,
     open_host_selector_handler, other_side, panel_drag_over_tracker, remote_target_path,
     render_drag_exit_canvas, render_scrollbar_overlay, render_sftp_mkdir_row,
-    render_sftp_parent_row, render_sftp_status_footer, tab_id_prefix,
+    render_sftp_parent_row, render_sftp_status_footer, should_defer_multiselect_collapse,
+    tab_id_prefix,
 };
 use super::view::{PanelHost, SftpTabView};
 
@@ -448,14 +448,16 @@ impl SftpTabView {
                         }
                         // The drag came from a remote panel (the other
                         // panel). Use the source panel's on_download to
-                        // download the file to this local panel's cwd.
+                        // download every dragged file to this local panel's cwd.
                         if let Some(cb) = on_download {
-                            let local_dest = local_cwd.join(&drag.name);
-                            cb(
-                                drag.remote_path.clone(),
-                                local_dest.to_string_lossy().into_owned(),
-                                cx,
-                            );
+                            for item in &drag.items {
+                                let local_dest = local_cwd.join(&item.name);
+                                cb(
+                                    item.path.clone(),
+                                    local_dest.to_string_lossy().into_owned(),
+                                    cx,
+                                );
+                            }
                         }
                     })
                     .on_drag_move::<SftpDragValue>(panel_drag_over_tracker(
@@ -516,10 +518,23 @@ impl SftpTabView {
                                         );
                                         let row_id_for_transition = row_id.clone();
                                         let draggable = name != "..";
-                                        let drag_local_path = target_path.to_string_lossy()
-                                            .into_owned();
-                                        let drag_name = name.clone();
-                                        let drag_is_dir = is_dir;
+                                        let drag_items = if draggable {
+                                            collect_drag_items(
+                                                &name,
+                                                is_dir,
+                                                target_path.to_string_lossy().into_owned(),
+                                                all_entries,
+                                                &this.panel(side).selected,
+                                                |entry_name| {
+                                                    cwd_ref
+                                                        .join(entry_name)
+                                                        .to_string_lossy()
+                                                        .into_owned()
+                                                },
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        };
                                         let drag_source_side = side;
 
                                         let row = div()
@@ -536,9 +551,7 @@ impl SftpTabView {
                                             .when(draggable, |el| {
                                                 el.on_drag(
                                                     LocalFileDragValue {
-                                                        local_path: drag_local_path.clone(),
-                                                        name: drag_name.clone(),
-                                                        is_dir: drag_is_dir,
+                                                        items: drag_items.clone(),
                                                         source_side: drag_source_side,
                                                     },
                                                     |drag_value, _offset, _w, cx| {
@@ -565,6 +578,14 @@ impl SftpTabView {
                                                     }
                                                     let _ = entity.update(cx, |view, cx| {
                                                         let panel = view.panel_mut(side);
+                                                        if should_defer_multiselect_collapse(
+                                                            &panel.selected,
+                                                            &name,
+                                                            event.modifiers.shift,
+                                                            event.modifiers.secondary(cx),
+                                                        ) {
+                                                            return;
+                                                        }
                                                         apply_selection_click(
                                                             &mut panel.selected,
                                                             &mut panel.selection_anchor,
@@ -574,6 +595,29 @@ impl SftpTabView {
                                                             event.modifiers.secondary(cx),
                                                         );
                                                         cx.notify();
+                                                    });
+                                                }
+                                            })
+                                            .on_click({
+                                                let name = name.clone();
+                                                let entity = entity.clone();
+                                                move |event, _w, cx| {
+                                                    if name == ".."
+                                                        || event.modifiers().shift
+                                                        || event.modifiers().secondary(cx)
+                                                    {
+                                                        return;
+                                                    }
+                                                    let _ = entity.update(cx, |view, cx| {
+                                                        let panel = view.panel_mut(side);
+                                                        if panel.selected.len() > 1
+                                                            && panel.selected.contains(name.as_str())
+                                                        {
+                                                            panel.selected.clear();
+                                                            panel.selected.insert(name.clone());
+                                                            panel.selection_anchor = Some(name.clone());
+                                                            cx.notify();
+                                                        }
                                                     });
                                                 }
                                             })
@@ -858,6 +902,7 @@ impl SftpTabView {
         let _on_rename = panel.on_rename.clone();
         let _on_edit = panel.on_edit.clone();
         let on_upload_for_drop = on_upload.clone();
+        let on_upload_batch_for_local_drop = on_upload_batch.clone();
         let on_upload_batch_for_drop = on_upload_batch.clone();
         let on_upload_for_r2r = on_upload.clone();
         let on_upload_batch_for_r2r = on_upload_batch.clone();
@@ -1057,6 +1102,7 @@ impl SftpTabView {
                     // Drop zone for local→remote drag (upload) + external files.
                     .on_drop::<LocalFileDragValue>(move |drag, w, cx| {
                         let on_upload = on_upload.clone();
+                        let on_upload_batch = on_upload_batch_for_local_drop.clone();
                         let cwd = cwd_for_drop_1.clone();
                         let entity = entity_for_drop_1.clone();
                         let source_side = drag.source_side;
@@ -1071,12 +1117,28 @@ impl SftpTabView {
                         if drag.source_side == side {
                             return;
                         }
-                        let on_upload = on_upload.clone();
-                        let cwd = cwd.clone();
-                        if let (Some(cb), Some(rwd)) = (on_upload, cwd) {
+                        if let Some(rwd) = cwd {
                             let rwd = rwd.as_str().to_string();
-                            let remote = join_remote_path(&rwd, &drag.name);
-                            cb(drag.local_path.clone(), remote, cx);
+                            let items: Vec<(String, String)> = drag
+                                .items
+                                .iter()
+                                .map(|item| {
+                                    (item.path.clone(), join_remote_path(&rwd, &item.name))
+                                })
+                                .collect();
+                            if items.len() == 1 {
+                                if let Some(cb) = on_upload {
+                                    cb(items[0].0.clone(), items[0].1.clone(), cx);
+                                }
+                            } else if items.len() > 1 {
+                                if let Some(batch_cb) = on_upload_batch {
+                                    batch_cb(items, cx);
+                                } else if let Some(cb) = on_upload {
+                                    for (local, remote) in items {
+                                        cb(local, remote, cx);
+                                    }
+                                }
+                            }
                         }
                     })
                     .on_drop::<ExternalPaths>(move |paths, _w, cx| {
@@ -1155,11 +1217,14 @@ impl SftpTabView {
                         if !other_is_remote {
                             return;
                         }
-                        let entries = vec![(
-                            drag.name.clone(),
-                            drag.is_dir,
-                            drag.remote_path.clone(),
-                        )];
+                        let entries: Vec<(String, bool, String)> = drag
+                            .items
+                            .iter()
+                            .map(|item| (item.name.clone(), item.is_dir, item.path.clone()))
+                            .collect();
+                        if entries.is_empty() {
+                            return;
+                        }
                         trigger_remote_to_remote_transfer(
                             entries,
                             other_on_download.as_ref(),
@@ -1235,9 +1300,20 @@ impl SftpTabView {
                                         );
                                         let row_id_for_transition = row_id.clone();
                                         let draggable = name != "." && name != "..";
-                                        let drag_remote_path = target_path.clone();
-                                        let drag_name = name.clone();
-                                        let drag_is_dir = is_dir;
+                                        let drag_items = if draggable {
+                                            collect_drag_items(
+                                                &name,
+                                                is_dir,
+                                                target_path.clone(),
+                                                all_entries,
+                                                &this.panel(side).selected,
+                                                |entry_name| {
+                                                    remote_target_path(cwd_ref, entry_name)
+                                                },
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        };
                                         let drag_source_side = side;
 
                                         let row = div()
@@ -1254,9 +1330,7 @@ impl SftpTabView {
                                             .when(draggable, |el| {
                                                 el.on_drag(
                                                     SftpDragValue {
-                                                        remote_path: drag_remote_path.clone(),
-                                                        name: drag_name.clone(),
-                                                        is_dir: drag_is_dir,
+                                                        items: drag_items.clone(),
                                                         source_side: drag_source_side,
                                                     },
                                                     |drag_value, _offset, _w, cx| {
@@ -1296,6 +1370,14 @@ impl SftpTabView {
                                                     }
                                                     let _ = entity.update(cx, |view, cx| {
                                                         let panel = view.panel_mut(side);
+                                                        if should_defer_multiselect_collapse(
+                                                            &panel.selected,
+                                                            &name,
+                                                            event.modifiers.shift,
+                                                            event.modifiers.secondary(cx),
+                                                        ) {
+                                                            return;
+                                                        }
                                                         apply_selection_click(
                                                             &mut panel.selected,
                                                             &mut panel.selection_anchor,
@@ -1305,6 +1387,30 @@ impl SftpTabView {
                                                             event.modifiers.secondary(cx),
                                                         );
                                                         cx.notify();
+                                                    });
+                                                }
+                                            })
+                                            .on_click({
+                                                let name = name.clone();
+                                                let entity = entity.clone();
+                                                move |event, _w, cx| {
+                                                    if name == ".."
+                                                        || name == "."
+                                                        || event.modifiers().shift
+                                                        || event.modifiers().secondary(cx)
+                                                    {
+                                                        return;
+                                                    }
+                                                    let _ = entity.update(cx, |view, cx| {
+                                                        let panel = view.panel_mut(side);
+                                                        if panel.selected.len() > 1
+                                                            && panel.selected.contains(name.as_str())
+                                                        {
+                                                            panel.selected.clear();
+                                                            panel.selected.insert(name.clone());
+                                                            panel.selection_anchor = Some(name.clone());
+                                                            cx.notify();
+                                                        }
                                                     });
                                                 }
                                             })

@@ -395,6 +395,10 @@ transfer_paused = "已暫停"
 transfer_cancelling = "正在取消"
 transfer_cancelled = "已取消"
 transfer_waiting = "等待中"
+transfer_pause_all = "全部暫停"
+transfer_resume_all = "全部繼續"
+transfer_cancel_all = "全部取消"
+transfer_clear_history = "清除傳輸紀錄"
 
 [sftp.progress]
 download = "下載"

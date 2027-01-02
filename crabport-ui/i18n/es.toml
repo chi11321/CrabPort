@@ -395,6 +395,10 @@ transfer_paused = "En pausa"
 transfer_cancelling = "Cancelando"
 transfer_cancelled = "Cancelada"
 transfer_waiting = "En espera"
+transfer_pause_all = "Pausar todo"
+transfer_resume_all = "Reanudar todo"
+transfer_cancel_all = "Cancelar todo"
+transfer_clear_history = "Limpiar historial de transferencias"
 
 [sftp.progress]
 download = "Descargando"

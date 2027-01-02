@@ -19,28 +19,25 @@ use crate::components::list_row::mono_font;
 use crate::layouts::toolbar::human_bytes;
 use crate::motion::{EASE_OUT, EASE_STANDARD, RADIUS_SM, duration_fast};
 use crate::views::panel::scaffold;
-use crate::views::sftp::drag::render_drag_chip;
+use crate::views::sftp::drag::{DragFileItem, collect_drag_items, render_drag_chip};
 use crate::views::sftp::pane::{
     SFTP_ROW_HEIGHT, SftpDirTransition, SftpPathHighlight, apply_selection_click, build_entry_rows,
     cmp_remote_listing, join_remote_path, remote_target_path, render_drag_exit_canvas,
     render_scrollbar_overlay, render_selection_bar, render_sftp_mkdir_row, render_sftp_parent_row,
-    render_sftp_status_footer,
+    render_sftp_status_footer, should_defer_multiselect_collapse,
 };
 use crate::views::sftp::upload_picker_options;
 
-/// Drag payload for an SFTP row being dragged within the app.
-/// Dropped onto a terminal area to trigger a download.
+/// Drag payload for SFTP rows being dragged within the app (single or
+/// multi-selected). Dropped onto a terminal area to trigger download(s).
 #[derive(Clone, Debug)]
 pub struct SftpDragValue {
-    pub remote_path: String,
-    pub name: String,
-    pub is_dir: bool,
+    pub items: Vec<DragFileItem>,
 }
 
 impl Render for SftpDragValue {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // A small floating chip showing the file name + icon.
-        render_drag_chip(self.is_dir, self.name.clone())
+        render_drag_chip(&self.items)
     }
 }
 
@@ -821,11 +818,20 @@ impl Render for SftpPanel {
                                         // drag-out-to-download). `.` and `..` are
                                         // navigation helpers, not real entries.
                                         let draggable = name != "." && name != "..";
-                                        // Capture the drag value + download cb for
-                                        // the on_drag constructor.
-                                        let drag_remote_path = target_path.clone();
-                                        let drag_name = name.clone();
-                                        let drag_is_dir = is_dir;
+                                        let drag_items = if draggable {
+                                            collect_drag_items(
+                                                &name,
+                                                is_dir,
+                                                target_path.clone(),
+                                                all_entries,
+                                                &this.selected,
+                                                |entry_name| {
+                                                    remote_target_path(cwd_ref, entry_name)
+                                                },
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        };
 
                                         div()
                                             .id(row_id.clone())
@@ -839,17 +845,12 @@ impl Render for SftpPanel {
                                             .rounded(RADIUS_SM)
                                             .cursor_pointer()
                                             // Allow dragging real entries to
-                                            // initiate a drag-out download. The
-                                            // drag payload carries the remote
-                                            // path + name so a drop target
-                                            // (e.g. the terminal area) can
-                                            // trigger the download.
+                                            // initiate a drag-out download (single
+                                            // or multi-selected).
                                             .when(draggable, |el| {
                                                 el.on_drag(
                                                     SftpDragValue {
-                                                        remote_path: drag_remote_path.clone(),
-                                                        name: drag_name.clone(),
-                                                        is_dir: drag_is_dir,
+                                                        items: drag_items.clone(),
                                                     },
                                                     |drag_value, _offset, _w, cx| {
                                                         cx.new(|_| drag_value.clone())
@@ -896,6 +897,14 @@ impl Render for SftpPanel {
                                                         return;
                                                     }
                                                     let _ = entity.update(cx, |view, cx| {
+                                                        if should_defer_multiselect_collapse(
+                                                            &view.selected,
+                                                            &name,
+                                                            event.modifiers.shift,
+                                                            event.modifiers.secondary(cx),
+                                                        ) {
+                                                            return;
+                                                        }
                                                         apply_selection_click(
                                                             &mut view.selected,
                                                             &mut view.selection_anchor,
@@ -905,6 +914,29 @@ impl Render for SftpPanel {
                                                             event.modifiers.secondary(cx),
                                                         );
                                                         cx.notify();
+                                                    });
+                                                }
+                                            })
+                                            .on_click({
+                                                let name = name.clone();
+                                                let entity = entity.clone();
+                                                move |event, _w, cx| {
+                                                    if name == ".."
+                                                        || name == "."
+                                                        || event.modifiers().shift
+                                                        || event.modifiers().secondary(cx)
+                                                    {
+                                                        return;
+                                                    }
+                                                    let _ = entity.update(cx, |view, cx| {
+                                                        if view.selected.len() > 1
+                                                            && view.selected.contains(name.as_str())
+                                                        {
+                                                            view.selected.clear();
+                                                            view.selected.insert(name.clone());
+                                                            view.selection_anchor = Some(name.clone());
+                                                            cx.notify();
+                                                        }
                                                     });
                                                 }
                                             })
@@ -1234,7 +1266,7 @@ impl Render for SftpPanel {
                                             } else {
                                                 crate::icons::color_icon(
                                                     crate::icons::file_type_icon(&name, is_dir),
-                                                    px(15.0),
+                                                    px(16.0),
                                                 )
                                                 .when(is_hidden && !is_selected, |el| {
                                                     el.opacity(0.6)

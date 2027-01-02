@@ -460,7 +460,7 @@ impl CrabportApp {
             is_remote: false,
         };
         let sftp_view = cx.new(|_cx| SftpTabView::new());
-        let transfers = cx.new(|_cx| crate::views::sftp::TransferCenter::new());
+        let transfers = cx.new(|_cx| crate::views::sftp::TransferCenter::new(tooltip.clone()));
         let tunnels = Arc::new(crate::views::tunnels::TunnelRegistry::new());
 
         // Load persisted tunnel configs from the store. Tunnels start in the
@@ -1012,8 +1012,6 @@ impl Render for CrabportApp {
             .child(self.app_ctx.alert.clone())
             // -- Global context menu --
             .child(self.app_ctx.context_menu.clone())
-            // -- Global tooltip --
-            .child(self.app_ctx.tooltip.clone())
             // -- Global toast notifications --
             .child(self.app_ctx.notifications.clone())
             // -- Global SFTP transfer-history popover --
@@ -1038,6 +1036,8 @@ impl Render for CrabportApp {
             .when_some(self.split_host_selector.clone(), |el, selector| {
                 el.child(selector)
             })
+            // -- Global tooltip (rendered last so tooltips always float above popovers) --
+            .child(self.app_ctx.tooltip.clone())
     }
 }
 

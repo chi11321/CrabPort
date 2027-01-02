@@ -1,6 +1,6 @@
 //! Unified resolver for bundled open-source multicolor SVG icons:
 //!
-//! - **File types** (`assets/icons/file-types/*.svg`) — Catppuccin VSCode Icons (MIT)
+//! - **File types** (`assets/icons/file-types/*.svg`) — Material Icon Theme (MIT)
 //! - **AI models & providers** (`assets/icons/ai/*.svg`) — Lobe Icons (MIT)
 //! - **OS & Linux distributions** (`assets/icons/os/*.svg`) — Simple Icons (CC0) & Devicon (MIT)
 //!
@@ -62,7 +62,7 @@ pub fn color_icon(path: &'static str, size: Pixels) -> Img {
 // File-type icons (SFTP & file rows)
 // ---------------------------------------------------------------------------
 
-/// Resolve a Catppuccin file-type SVG asset path for a file or folder name.
+/// Resolve a Material Icon Theme file-type SVG asset path for a file or folder name.
 pub fn file_type_icon(name: &str, is_dir: bool) -> &'static str {
     if is_dir {
         return "icons/file-types/folder.svg";
@@ -73,9 +73,17 @@ pub fn file_type_icon(name: &str, is_dir: bool) -> &'static str {
     // 1. Exact well-known filenames
     match base {
         "cargo.toml" | "cargo.lock" => return "icons/file-types/cargo.svg",
-        "package.json" | "package-lock.json" | ".npmrc" | ".npmignore" => {
-            return "icons/file-types/npm.svg";
+        "package.json" | ".nvmrc" | ".node-version" => return "icons/file-types/nodejs.svg",
+        "package-lock.json" | ".npmrc" | ".npmignore" => return "icons/file-types/npm.svg",
+        "pnpm-lock.yaml" | "pnpm-workspace.yaml" | ".pnpmfile.cjs" => {
+            return "icons/file-types/pnpm.svg";
         }
+        "yarn.lock" | ".yarnrc" | ".yarnrc.yml" => return "icons/file-types/yarn.svg",
+        "bun.lock" | "bun.lockb" | "bunfig.toml" => return "icons/file-types/bun.svg",
+        "tsconfig.json" | "jsconfig.json" => return "icons/file-types/tsconfig.svg",
+        ".editorconfig" => return "icons/file-types/editorconfig.svg",
+        ".eslintignore" => return "icons/file-types/eslint.svg",
+        ".prettierignore" => return "icons/file-types/prettier.svg",
         "dockerfile" | "containerfile" | ".dockerignore" | "docker-compose.yml"
         | "docker-compose.yaml" | "compose.yml" | "compose.yaml" => {
             return "icons/file-types/docker.svg";
@@ -85,6 +93,9 @@ pub fn file_type_icon(name: &str, is_dir: bool) -> &'static str {
         "nginx.conf" => return "icons/file-types/nginx.svg",
         "readme" | "readme.md" | "readme.txt" | "readme.rst" => {
             return "icons/file-types/readme.svg";
+        }
+        "changelog" | "changelog.md" | "changelog.txt" | "changelog.rst" => {
+            return "icons/file-types/changelog.svg";
         }
         "license" | "license.md" | "license.txt" | "copying" | "notice" => {
             return "icons/file-types/license.svg";
@@ -98,8 +109,9 @@ pub fn file_type_icon(name: &str, is_dir: bool) -> &'static str {
         "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "authorized_keys" | "known_hosts" => {
             return "icons/file-types/key.svg";
         }
-        "yarn.lock" | "pnpm-lock.yaml" | "poetry.lock" | "composer.lock" | "gemfile.lock"
-        | "bun.lockb" | "bun.lock" | "flake.lock" => return "icons/file-types/lock.svg",
+        "poetry.lock" | "composer.lock" | "gemfile.lock" | "flake.lock" => {
+            return "icons/file-types/lock.svg";
+        }
         "gemfile" | "rakefile" => return "icons/file-types/ruby.svg",
         "go.mod" | "go.sum" => return "icons/file-types/go.svg",
         "build.gradle" | "settings.gradle" | "gradlew" => return "icons/file-types/gradle.svg",
@@ -109,6 +121,21 @@ pub fn file_type_icon(name: &str, is_dir: bool) -> &'static str {
     // Prefix / compound checks
     if base == ".env" || base.starts_with(".env.") || base.ends_with(".env") {
         return "icons/file-types/env.svg";
+    }
+    if base.starts_with("tsconfig.") && base.ends_with(".json") {
+        return "icons/file-types/tsconfig.svg";
+    }
+    if base.starts_with("eslint.config.") || base.starts_with(".eslintrc") {
+        return "icons/file-types/eslint.svg";
+    }
+    if base.starts_with("prettier.config.") || base.starts_with(".prettierrc") {
+        return "icons/file-types/prettier.svg";
+    }
+    if base.starts_with("vite.config.") || base.starts_with("vitest.config.") {
+        return "icons/file-types/vite.svg";
+    }
+    if base.starts_with("tailwind.config.") {
+        return "icons/file-types/tailwindcss.svg";
     }
     if base.starts_with("dockerfile.") || base.ends_with(".dockerfile") {
         return "icons/file-types/docker.svg";
@@ -418,6 +445,13 @@ mod tests {
         assert_eq!(file_type_icon("Dockerfile", false), "icons/file-types/docker.svg");
         assert_eq!(file_type_icon(".env.production", false), "icons/file-types/env.svg");
         assert_eq!(file_type_icon("backup.tar.gz", false), "icons/file-types/zip.svg");
+        assert_eq!(file_type_icon("CHANGELOG.md", false), "icons/file-types/changelog.svg");
+        assert_eq!(file_type_icon(".editorconfig", false), "icons/file-types/editorconfig.svg");
+        assert_eq!(file_type_icon("pnpm-lock.yaml", false), "icons/file-types/pnpm.svg");
+        assert_eq!(file_type_icon("eslint.config.js", false), "icons/file-types/eslint.svg");
+        assert_eq!(file_type_icon("package.json", false), "icons/file-types/nodejs.svg");
+        assert_eq!(file_type_icon("tsconfig.app.json", false), "icons/file-types/tsconfig.svg");
+        assert_eq!(file_type_icon("vite.config.ts", false), "icons/file-types/vite.svg");
         assert_eq!(file_type_icon("src", true), "icons/file-types/folder.svg");
         assert_eq!(file_type_icon("unknown_blob", false), "icons/file-types/file.svg");
     }

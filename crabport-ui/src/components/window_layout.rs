@@ -12,22 +12,26 @@ use gpui_animation::animation::TransitionExt;
 
 use crate::color::*;
 use crate::components::active_pill::ActivePill;
+use crate::components::window_controls::{HAS_CLIENT_CONTROLS, WindowControls};
 use crate::motion::{EASE_FLUID, RADIUS_MD, duration_moderate};
 
-/// Render the root layout: full-size bg → sidebar (left) → content (right).
+/// Render the root layout: full-size bg → sidebar (left) → content column (right).
 ///
-/// `sidebar_width` lets each window pick its own width (Settings uses 180px,
-/// About uses 160px). The content pane is `flex_1` + `overflow_hidden`.
+/// On Windows/Linux (`HAS_CLIENT_CONTROLS`), the right column starts with a
+/// dedicated non-scrolling `h_11` (44px) header strip above the content pane
+/// holding both the window-drag region ([`WindowControlArea::Drag`]) and the
+/// minimize / maximize / close [`WindowControls`]. Because the content pane
+/// lives below this strip inside `flex_1().min_h_0().overflow_hidden()`,
+/// scrollable panes (Settings, Theme Editor, About) clip cleanly beneath the
+/// header bar and never scroll under or overlap the window-control buttons.
 ///
-/// On Windows/Linux a `h_11` overlay at the top of the **content pane**
-/// (right of the sidebar — not full-width) is registered as a window-drag
-/// region (see [`WindowControlArea::Drag`]) so the user can move the window
-/// by grabbing any empty area of that strip, mirroring a native title bar.
-/// The window-control buttons (rendered by each window on top of this strip)
-/// call [`InteractiveElement::occlude_mouse`] so they keep working under
-/// Windows' `WM_NCHITTEST`. macOS is excluded — it already provides drag via
-/// the transparent system title bar.
-pub fn render_sidebar_window(sidebar: impl IntoElement, content: impl IntoElement) -> Div {
+/// On macOS the native transparent title bar handles dragging and traffic
+/// lights, so no extra strip is added and the content pane fills the full height.
+pub fn render_sidebar_window(
+    window_controls_prefix: &'static str,
+    sidebar: impl IntoElement,
+    content: impl IntoElement,
+) -> Div {
     div()
         .size_full()
         .bg(bg_base_rgba())
@@ -40,65 +44,73 @@ pub fn render_sidebar_window(sidebar: impl IntoElement, content: impl IntoElemen
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .flex()
+                .flex_col()
                 .overflow_hidden()
-                .relative()
-                .child(content)
-                // Top drag strip (Windows/Linux only), scoped to the
-                // content pane so the sidebar stays fully interactive.
-                // Painted behind the window-control buttons that each
-                // window overlays on top of it; those buttons
-                // `occlude_mouse` so their clicks win over this drag region
-                // under Windows' `WM_NCHITTEST`.
-                //
-                // `on_mouse_down`/`on_mouse_up` are only used on Linux
-                // (via `start_window_move` / `toggle_maximize`) — Windows
-                // handles drag + double-click-maximize natively once
-                // `WM_NCHITTEST` returns `HTCAPTION`. macOS isn't reached
-                // at all (see the `cfg` below).
-                .when(cfg!(not(target_os = "macos")), |el| {
+                .when(HAS_CLIENT_CONTROLS, |el| {
                     el.child(
                         div()
-                            .id("window-drag-strip")
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
+                            .w_full()
                             .h_11()
-                            .window_control_area(WindowControlArea::Drag)
-                            // `occlude_mouse` makes this hitbox
-                            // `HitboxBehavior::BlockMouse`, so GPUI's
-                            // `hit_test` stops collecting hitboxes *after*
-                            // it (i.e. ancestors like the window root).
-                            // Without this, a parent `track_focus`
-                            // handler (Settings / main window roots both
-                            // use `.track_focus(...)`) would see its own
-                            // hitbox as hovered and call
-                            // `window.prevent_default()` on the mouse-down —
-                            // which gpui's `WM_NCLBUTTONDOWN` handler
-                            // treats as "handled" and returns `Some(0)`,
-                            // cancelling the native `HTCAPTION` drag and
-                            // the double-click maximize.
-                            //
-                            // Drag-region buttons (minimize / maximize /
-                            // close) and the `+` / tab buttons are painted
-                            // *above* this strip and already call
-                            // `occlude_mouse` themselves, so they still win
-                            // the hit-test (reverse iteration) and their
-                            // clicks fire as before.
-                            .occlude()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_: &MouseDownEvent, window, _cx| {
-                                    crate::components::window_controls::start_window_move(window);
-                                },
+                            .flex_shrink_0()
+                            .relative()
+                            .bg(bg_base_rgba())
+                            .border_b_1()
+                            .border_color(border_rgba())
+                            // Drag strip fills the entire header bar behind the
+                            // window-control buttons. `occlude` stops ancestor
+                            // `track_focus` roots from cancelling Windows'
+                            // native `HTCAPTION` drag / double-click maximize;
+                            // the buttons painted after this strip call
+                            // `occlude_mouse` so their clicks still win.
+                            .child(
+                                div()
+                                    .id("window-drag-strip")
+                                    .absolute()
+                                    .inset_0()
+                                    .window_control_area(WindowControlArea::Drag)
+                                    .occlude()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_: &MouseDownEvent, window, _cx| {
+                                            crate::components::window_controls::start_window_move(
+                                                window,
+                                            );
+                                        },
+                                    )
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        |event: &MouseUpEvent, window, _| {
+                                            if event.click_count == 2 {
+                                                crate::components::window_controls::toggle_maximize(
+                                                    window,
+                                                );
+                                            }
+                                        },
+                                    ),
                             )
-                            .on_mouse_up(MouseButton::Left, |event: &MouseUpEvent, window, _| {
-                                if event.click_count == 2 {
-                                    crate::components::window_controls::toggle_maximize(window);
-                                }
-                            }),
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .flex()
+                                    .items_center()
+                                    .pr_2()
+                                    .child(WindowControls::new(window_controls_prefix)),
+                            ),
                     )
-                }),
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .relative()
+                        .child(content),
+                ),
         )
 }
 

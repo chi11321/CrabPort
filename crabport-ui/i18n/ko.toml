@@ -395,6 +395,10 @@ transfer_paused = "일시 중지됨"
 transfer_cancelling = "취소 중"
 transfer_cancelled = "취소됨"
 transfer_waiting = "대기 중"
+transfer_pause_all = "모두 일시 중지"
+transfer_resume_all = "모두 재개"
+transfer_cancel_all = "모두 취소"
+transfer_clear_history = "전송 기록 지우기"
 
 [sftp.progress]
 download = "다운로드"
