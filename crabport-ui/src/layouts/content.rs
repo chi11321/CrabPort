@@ -889,8 +889,8 @@ pub fn render_content(
                 //   they never overlap shell output).
                 if is_sftp_tab {
                     let transfers = ctx.transfers.clone();
-                    let (on, active_count) =
-                        transfers.read_with(cx, |c, _| (c.is_open(), c.active_count()));
+                    let (on, has_active) =
+                        transfers.read_with(cx, |c, _| (c.is_open(), c.active_count() > 0));
                     vec![
                         ToolbarSlideItem::new(
                             "toolbar-sftp-transfers-slide",
@@ -900,7 +900,8 @@ pub fn render_content(
                                 crate::views::sftp::render_transfers_toggle(
                                     transfers,
                                     on,
-                                    active_count,
+                                    has_active,
+                                    ctx.tooltip.clone(),
                                 )
                                 .into_any_element(),
                             ),
@@ -1006,39 +1007,73 @@ pub fn render_content(
                                 }),
                             ))
                             .child(div().w_px().h(px(14.0)).mx_0p5().bg(rgb(border())))
-                            .child({
-                                let blocks_active = crabport_core::config::with(|cfg| {
-                                    cfg.appearance.terminal.block_mode
-                                });
-                                let handle_blocks = handle.clone();
-                                render_toolbar_action_button(
-                                    "term-block-mode",
-                                    "icons/wand-sparkles.svg",
-                                    t!("terminal.block_mode").to_string(),
-                                    blocks_active,
-                                    ctx.tooltip.clone(),
-                                    move |_w, cx| {
-                                        let _ = crabport_core::config::update(|cfg| {
-                                            cfg.appearance.terminal.block_mode =
-                                                !cfg.appearance.terminal.block_mode;
+                            .child(
+                                div()
+                                    .h_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child({
+                                        let blocks_active = crabport_core::config::with(|cfg| {
+                                            cfg.appearance.terminal.block_mode
                                         });
-                                        handle_blocks.update(cx, |_, cx| cx.notify());
-                                        cx.refresh_windows();
-                                    },
-                                )
-                            })
-                            .child(render_toolbar_action_button(
-                                "term-toggle-panel",
-                                "icons/panel-right.svg",
-                                t!("terminal.toggle_panel").to_string(),
-                                panel_show,
-                                ctx.tooltip.clone(),
-                                move |_w, cx| {
-                                    handle_panel.update(cx, |app, cx| {
-                                        app.toggle_right_panel(active_tab_id, panel_show, cx);
-                                    });
-                                },
-                            ))
+                                        let handle_blocks = handle.clone();
+                                        div().mr_1().child(render_toolbar_action_button(
+                                            "term-block-mode",
+                                            "icons/wand-sparkles.svg",
+                                            t!("terminal.block_mode").to_string(),
+                                            blocks_active,
+                                            ctx.tooltip.clone(),
+                                            move |_w, cx| {
+                                                let _ = crabport_core::config::update(|cfg| {
+                                                    cfg.appearance.terminal.block_mode =
+                                                        !cfg.appearance.terminal.block_mode;
+                                                });
+                                                handle_blocks.update(cx, |_, cx| cx.notify());
+                                                cx.refresh_windows();
+                                            },
+                                        ))
+                                    })
+                                    .child({
+                                        let transfers = ctx.transfers.clone();
+                                        let (transfers_open, has_active_transfers) = transfers
+                                            .read_with(cx, |c, _| {
+                                                (c.is_open(), c.active_count() > 0)
+                                            });
+                                        let show_transfers = cap_sftp || has_active_transfers;
+                                        ToolbarSlideItem::new(
+                                            "toolbar-term-transfers-slide",
+                                            show_transfers,
+                                            4.0,
+                                            Some(
+                                                crate::views::sftp::render_transfers_toggle(
+                                                    transfers,
+                                                    transfers_open,
+                                                    has_active_transfers,
+                                                    ctx.tooltip.clone(),
+                                                )
+                                                .into_any_element(),
+                                            ),
+                                        )
+                                        .animate_x(true)
+                                    })
+                                    .child(render_toolbar_action_button(
+                                        "term-toggle-panel",
+                                        "icons/panel-right.svg",
+                                        t!("terminal.toggle_panel").to_string(),
+                                        panel_show,
+                                        ctx.tooltip.clone(),
+                                        move |_w, cx| {
+                                            handle_panel.update(cx, |app, cx| {
+                                                app.toggle_right_panel(
+                                                    active_tab_id,
+                                                    panel_show,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )),
+                            )
                             .into_any_element(),
                     ]
                 } else {

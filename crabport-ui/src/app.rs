@@ -973,21 +973,34 @@ impl Render for CrabportApp {
             });
         });
 
+        let active_sftp_terminal = self
+            .split_trees
+            .get(&self.active_tab_id)
+            .and_then(|tree| self.pane_views.get(&tree.active_pane))
+            .or_else(|| self.terminal_views.get(&self.active_tab_id))
+            .map(|e| e.downgrade());
+
         // ---- Root ----
         // Full-width top titlebar / tab bar spans edge-to-edge so the pinned
         // Home tab stays anchored next to the macOS traffic lights (or the
         // Windows/Linux app logo) with zero horizontal slide when switching
         // tabs. The Home navigation sidebar slides smoothly beneath it.
-        div()
-            .id("app-root")
-            .size_full()
-            .bg(bg_base_rgba())
-            .flex()
-            .flex_col()
-            .key_context("App")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::toggle_command))
-            .on_action(cx.listener(Self::toggle_block_mode))
+        crate::views::sftp::external_drag::attach_external_sftp_drag(
+            div()
+                .id("app-root")
+                .size_full()
+                .bg(bg_base_rgba())
+                .flex()
+                .flex_col()
+                .key_context("App")
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(Self::toggle_command))
+                .on_action(cx.listener(Self::toggle_block_mode)),
+            self.app_ctx.transfers.clone(),
+            active_sftp_terminal,
+            _window,
+            cx,
+        )
             // -- Full-width top tab bar --
             .child(render_tab_bar(
                 &handle,

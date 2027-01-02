@@ -90,6 +90,7 @@ members = [
     "crabport-ui",
     "crabport-terminal",
     "crabport-blocks",
+    "crabport-file-drag",
     "crabport-tunnel",
     "crabport-proxy",
     "crabport-telnet",

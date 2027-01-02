@@ -433,17 +433,20 @@ fn render_metadata_columns(
 // ---------------------------------------------------------------------------
 
 /// `on_drag_move` listener that keeps a panel's `drag_over` flag in sync
-/// with whether the cursor is inside the list bounds. Generic over the
-/// drag payload type `T`.
+/// with whether the cursor is inside the list bounds AND the drag payload is
+/// eligible for this target panel (e.g. came from the opposite panel, not this
+/// panel itself, and not a self-originated OS outbound drag).
 pub(super) fn panel_drag_over_tracker<T: 'static>(
     entity: &WeakEntity<SftpTabView>,
     side: PanelSide,
+    allow_drag: impl Fn(&T) -> bool + 'static,
 ) -> impl Fn(&DragMoveEvent<T>, &mut Window, &mut App) + 'static {
     let entity = entity.clone();
     move |e, _w, cx| {
+        let allowed = allow_drag(e.drag(cx));
         let _ = entity.update(cx, |view, cx| {
             let panel = view.panel_mut(side);
-            let should = e.bounds.contains(&e.event.position);
+            let should = allowed && e.bounds.contains(&e.event.position);
             if panel.drag_over != should {
                 panel.drag_over = should;
                 cx.notify();

@@ -447,13 +447,16 @@ impl RenderOnce for ToolbarElement {
                         .text_color(rgb(text_muted()))
                         // Base layer: left-aligned metric & progress slots (each
                         // manages its own slide-up/down presence + trailing gap).
+                        // Left inset aligns visually with the titlebar's leftmost
+                        // element (brand icon on Win/Linux, traffic light on macOS).
                         .child(
                             div()
                                 .size_full()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .px_3()
+                                .pl(px(if cfg!(target_os = "macos") { 14.0 } else { 16.0 }))
+                                .pr_3()
                                 .overflow_hidden()
                                 .children(slot_items),
                         )
@@ -482,7 +485,10 @@ impl RenderOnce for ToolbarElement {
                                         div()
                                             .h_full()
                                             .pl_1()
-                                            .pr_3()
+                                            // `11px` + half of the 22px trailing button = 22px from
+                                            // the right edge, aligning its icon center directly beneath
+                                            // the titlebar's rightmost button (`pr_1` 4px + 18px = 22px).
+                                            .pr(px(11.0))
                                             .bg(rgb(bar_bg))
                                             .occlude()
                                             .flex()

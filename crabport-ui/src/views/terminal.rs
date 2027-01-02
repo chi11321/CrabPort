@@ -1413,6 +1413,34 @@ impl TerminalView {
         self.session.sftp_upload_batch_controlled(items, control);
     }
 
+    /// Clone the underlying `Send + Sync` backend handle (used by OS-native
+    /// outbound SFTP file drag so Explorer's background copy thread can stream
+    /// bytes without touching GPUI entities).
+    pub fn backend_handle(&self) -> Arc<dyn crabport_terminal::terminal::CrabPortTerminal> {
+        self.backend.clone()
+    }
+
+    /// Stream a remote file into a blocking [`std::io::Read`] handle (used by
+    /// Windows OLE outbound virtual file drag).
+    pub fn sftp_download_stream_controlled(
+        &self,
+        remote_path: &str,
+        control: std::sync::Arc<crabport_sftp::TransferControl>,
+    ) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        self.session
+            .sftp_download_stream_controlled(remote_path, control)
+    }
+
+    /// Recursively list a remote directory for OS-native outbound folder drag.
+    pub fn sftp_list_tree(
+        &self,
+        remote_path: &str,
+        root_name: &str,
+    ) -> async_channel::Receiver<std::result::Result<Vec<crabport_terminal::terminal::SftpTreeEntry>, String>>
+    {
+        self.session.sftp_list_tree(remote_path, root_name)
+    }
+
     /// Snapshot of this session's command history, most-recent-first.
     /// Returns an empty vec for local terminals or sessions without a
     /// backend that tracks history.

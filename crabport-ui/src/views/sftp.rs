@@ -8,6 +8,7 @@
 //! by a hidden `TerminalView` (passed in via `set_state` each render).
 
 pub(crate) mod drag;
+pub(crate) mod external_drag;
 mod helpers;
 pub(crate) mod pane;
 mod panel;

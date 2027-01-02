@@ -67,8 +67,8 @@ const PANEL_H: f32 = 400.0;
 /// Row heights for the virtualized list (`v_virtual_list` requires upfront
 /// per-item sizes).
 const SECTION_ROW_HEIGHT: f32 = 28.0;
-const JOB_ROW_HEIGHT: f32 = 68.0;
-const RECORD_ROW_HEIGHT: f32 = 46.0;
+const JOB_ROW_HEIGHT: f32 = 60.0;
+const RECORD_ROW_HEIGHT: f32 = 48.0;
 
 /// One row of the merged transfer list: section header, in-flight job card,
 /// or completed history entry. All share one virtualized scroll area.
@@ -76,7 +76,6 @@ const RECORD_ROW_HEIGHT: f32 = 46.0;
 enum TransferRow {
     Section {
         label: SharedString,
-        count: Option<usize>,
         accent: Option<u32>,
     },
     Job(TransferJob),
@@ -370,7 +369,6 @@ impl Render for TransferCenter {
         if active > 0 {
             rows.push(TransferRow::Section {
                 label: t!("sftp.progress.transfer").to_string().into(),
-                count: Some(active),
                 accent: Some(color_accent()),
             });
             sizes.push(Size {
@@ -389,7 +387,6 @@ impl Render for TransferCenter {
         if record_count > 0 {
             rows.push(TransferRow::Section {
                 label: t!("sftp.history_title").to_string().into(),
-                count: None,
                 accent: None,
             });
             sizes.push(Size {
@@ -417,12 +414,9 @@ impl Render for TransferCenter {
                     let entity = cx.entity().downgrade();
                     range
                         .map(|i| match &rows[i] {
-                            TransferRow::Section {
-                                label,
-                                count,
-                                accent,
-                            } => render_section_header(label.clone(), *count, *accent)
-                                .into_any_element(),
+                            TransferRow::Section { label, accent } => {
+                                render_section_header(label.clone(), *accent).into_any_element()
+                            }
                             TransferRow::Job(job) => render_job_row(job.clone(), entity.clone()),
                             TransferRow::Record(record) => {
                                 render_history_row(i, record.clone()).into_any_element()
@@ -450,7 +444,6 @@ impl Render for TransferCenter {
             popover,
             open,
             body,
-            active,
             controllable_jobs > 0,
             all_paused,
             record_count,
@@ -469,7 +462,6 @@ fn render_panel(
     popover: PopoverSample,
     open: bool,
     body: AnyElement,
-    active: usize,
     has_controllable_jobs: bool,
     all_paused: bool,
     record_count: usize,
@@ -511,7 +503,6 @@ fn render_panel(
                     })
                 })
                 .child(render_header(
-                    active,
                     has_controllable_jobs,
                     all_paused,
                     record_count,
@@ -523,7 +514,6 @@ fn render_panel(
 }
 
 fn render_header(
-    active: usize,
     has_controllable_jobs: bool,
     all_paused: bool,
     record_count: usize,
@@ -571,21 +561,7 @@ fn render_header(
                         .text_color(rgb(text_primary()))
                         .whitespace_nowrap()
                         .child(t!("sftp.transfers_title").to_string()),
-                )
-                .when(active > 0, |el| {
-                    el.child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(rgba((accent << 8) | 0x2B))
-                            .font_family(mono_font())
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(accent))
-                            .child(active.to_string()),
-                    )
-                }),
+                ),
         )
         .child(
             div()
@@ -867,11 +843,7 @@ fn render_empty_state() -> impl IntoElement {
         )
 }
 
-fn render_section_header(
-    label: SharedString,
-    count: Option<usize>,
-    accent: Option<u32>,
-) -> impl IntoElement {
+fn render_section_header(label: SharedString, accent: Option<u32>) -> impl IntoElement {
     div()
         .w_full()
         .h(px(SECTION_ROW_HEIGHT))
@@ -879,7 +851,6 @@ fn render_section_header(
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
         .child(
             div()
                 .flex()
@@ -897,16 +868,6 @@ fn render_section_header(
                         .child(label),
                 ),
         )
-        .when_some(count, |el, n| {
-            el.child(
-                div()
-                    .font_family(mono_font())
-                    .text_size(px(11.0))
-                    .text_color(rgb(text_muted()))
-                    .opacity(0.75)
-                    .child(n.to_string()),
-            )
-        })
 }
 
 /// One active transfer card: Material file-type icon with a corner direction
@@ -951,21 +912,30 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
     };
 
     let file_icon_path = file_type_icon(&job.label, false);
+    let card_id = ElementId::Name(format!("transfer-job-card-{}", job.id).into());
+    let rest_bg = rgba((surface_hover() << 8) | 0x00);
+    let hover_bg = rgba((surface_hover() << 8) | 0x88);
 
     div()
         .w_full()
         .h(px(JOB_ROW_HEIGHT))
         .px_2p5()
-        .py_1()
+        .py_0p5()
         .child(
             div()
+                .id(card_id.clone())
                 .size_full()
-                .px_2p5()
-                .py_1p5()
+                .px_2()
                 .rounded(RADIUS_MD)
-                .bg(rgba((surface_hover() << 8) | 0x66))
-                .border_1()
-                .border_color(rgb(border()))
+                .bg(rest_bg)
+                .with_transition(card_id)
+                .transition_on_hover(duration_fast(), EASE_STANDARD, move |hovered, el| {
+                    if *hovered {
+                        el.bg(hover_bg)
+                    } else {
+                        el.bg(rest_bg)
+                    }
+                })
                 .flex()
                 .flex_row()
                 .items_center()
@@ -974,22 +944,20 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
                 .child(
                     div()
                         .relative()
-                        .size(px(32.0))
+                        .size(px(28.0))
                         .flex_shrink_0()
                         .rounded(RADIUS_SM)
-                        .bg(rgb(bg_base()))
-                        .border_1()
-                        .border_color(rgb(border()))
+                        .bg(rgba((surface_hover() << 8) | 0x77))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(color_icon(file_icon_path, px(18.0)))
+                        .child(color_icon(file_icon_path, px(16.0)))
                         .child(
                             div()
                                 .absolute()
-                                .bottom(px(-3.0))
-                                .right(px(-3.0))
-                                .size(px(14.0))
+                                .bottom(px(-2.0))
+                                .right(px(-2.0))
+                                .size(px(13.0))
                                 .rounded_full()
                                 .bg(rgb(bar_color))
                                 .border_1()
@@ -1000,7 +968,7 @@ fn render_job_row(job: TransferJob, entity: WeakEntity<TransferCenter>) -> AnyEl
                                 .child(
                                     svg()
                                         .path(dir_icon)
-                                        .size(px(8.5))
+                                        .size(px(8.0))
                                         .text_color(rgb(bg_base())),
                                 ),
                         ),
@@ -1206,8 +1174,8 @@ fn render_history_row(idx: usize, record: TransferRecord) -> impl IntoElement {
             .into_any_element()
     };
 
-    let hover_bg = rgba((surface_hover() << 8) | 0x88);
     let rest_bg = rgba((surface_hover() << 8) | 0x00);
+    let hover_bg = rgba((surface_hover() << 8) | 0x88);
 
     div()
         .w_full()
@@ -1233,10 +1201,10 @@ fn render_history_row(idx: usize, record: TransferRecord) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2p5()
-                // Material file-type icon in a soft rounded well
+                // Matching Material file-type icon well
                 .child(
                     div()
-                        .size(px(26.0))
+                        .size(px(28.0))
                         .flex_shrink_0()
                         .rounded(RADIUS_SM)
                         .bg(rgba((surface_hover() << 8) | 0x77))

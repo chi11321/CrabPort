@@ -281,7 +281,9 @@ impl SftpTabView {
         let on_upload = panel.on_upload.clone();
         let _on_download = panel.on_download.clone();
         let _on_upload_for_drop = on_upload.clone();
-        let drag_over = panel.drag_over;
+        let drag_over = panel.drag_over
+            && cx.has_active_drag()
+            && !crabport_file_drag::is_external_drag_active();
         let entity_for_drop = entity.clone();
         let entity_for_list = entity.clone();
         let renaming_entry = panel.renaming.clone();
@@ -463,6 +465,7 @@ impl SftpTabView {
                     .on_drag_move::<SftpDragValue>(panel_drag_over_tracker(
                         &entity_for_list,
                         side,
+                        move |drag: &SftpDragValue| drag.source_side != side,
                     ))
                     .child(SftpDirTransition::new(
                         SharedString::from(format!("{id_prefix}-local-dir-nav")),
@@ -522,6 +525,8 @@ impl SftpTabView {
                                             collect_drag_items(
                                                 &name,
                                                 is_dir,
+                                                entry_size,
+                                                entry_modified,
                                                 target_path.to_string_lossy().into_owned(),
                                                 all_entries,
                                                 &this.panel(side).selected,
@@ -909,7 +914,9 @@ impl SftpTabView {
         let cwd_for_drop_1 = cwd.clone();
         let cwd_for_drop_2 = cwd.clone();
         let cwd_for_r2r_drop = cwd.clone();
-        let drag_over = panel.drag_over;
+        let drag_over = panel.drag_over
+            && cx.has_active_drag()
+            && !crabport_file_drag::is_external_drag_active();
         let connect_count = panel.connect_count;
         let entity_for_drop_1 = entity.clone();
         let entity_for_drop_2 = entity.clone();
@@ -1146,13 +1153,18 @@ impl SftpTabView {
                         let on_upload_batch = on_upload_batch_for_drop.clone();
                         let cwd = cwd_for_drop_2.clone();
                         let entity = entity_for_drop_2.clone();
-                        if let Some(cwd) = cwd {
-                            let cwd_str = cwd.as_str().to_string();
-                            let _ = entity.update(cx, |view, cx| {
-                                let panel = view.panel_mut(side);
+                        let _ = entity.update(cx, |view, cx| {
+                            let panel = view.panel_mut(side);
+                            if panel.drag_over {
                                 panel.drag_over = false;
                                 cx.notify();
-                            });
+                            }
+                        });
+                        if crabport_file_drag::is_external_drag_active() {
+                            return;
+                        }
+                        if let Some(cwd) = cwd {
+                            let cwd_str = cwd.as_str().to_string();
                             let items: Vec<(String, String)> = paths
                                 .paths()
                                 .into_iter()
@@ -1186,10 +1198,12 @@ impl SftpTabView {
                     .on_drag_move::<LocalFileDragValue>(panel_drag_over_tracker(
                         &entity_for_list,
                         side,
+                        move |drag: &LocalFileDragValue| drag.source_side != side,
                     ))
                     .on_drag_move::<ExternalPaths>(panel_drag_over_tracker(
                         &entity_for_list,
                         side,
+                        |_: &ExternalPaths| !crabport_file_drag::is_external_drag_active(),
                     ))
                     // Drop zone for remote→remote drag: download from
                     // source remote to temp, then upload to this remote.
@@ -1237,6 +1251,7 @@ impl SftpTabView {
                     .on_drag_move::<SftpDragValue>(panel_drag_over_tracker(
                         &entity_for_list,
                         side,
+                        move |drag: &SftpDragValue| drag.source_side != side,
                     ))
                     // Hidden terminal view (zero size, keeps frame pump alive)
                     .when_some(terminal_entity.clone(), |el, term| {
@@ -1304,6 +1319,8 @@ impl SftpTabView {
                                             collect_drag_items(
                                                 &name,
                                                 is_dir,
+                                                entry_size,
+                                                entry_modified,
                                                 target_path.clone(),
                                                 all_entries,
                                                 &this.panel(side).selected,
@@ -1315,6 +1332,11 @@ impl SftpTabView {
                                             Vec::new()
                                         };
                                         let drag_source_side = side;
+                                        let drag_terminal = this
+                                            .panel(side)
+                                            .host
+                                            .terminal()
+                                            .map(|e| e.downgrade());
 
                                         let row = div()
                                             .id(row_id.clone())
@@ -1332,6 +1354,7 @@ impl SftpTabView {
                                                     SftpDragValue {
                                                         items: drag_items.clone(),
                                                         source_side: drag_source_side,
+                                                        terminal: drag_terminal.clone(),
                                                     },
                                                     |drag_value, _offset, _w, cx| {
                                                         cx.new(|_| drag_value.clone())
